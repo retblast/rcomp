@@ -9,6 +9,13 @@ use smithay::{
 		viewporter::ViewportCachedState,
 	},
 };
+use smithay::{
+	reexports::{
+		wayland_protocols::xdg::shell::server::xdg_toplevel::{ResizeEdge as Edge, State},
+		wayland_server::protocol::wl_seat::WlSeat,
+	},
+	utils::Serial,
+};
 
 #[derive(Default)]
 pub struct Floating {
@@ -18,6 +25,8 @@ pub struct Floating {
 struct Drag {
 	surface: WlSurface,
 	button: u32,
+	edge: Edge,
+	client: bool,
 	start: (f64, f64),
 	rect: Rect,
 }
@@ -42,13 +51,40 @@ impl Rect {
 		self.y = self.y.clamp(0, (h - self.h).max(0));
 		self
 	}
-	fn dragged(mut self, resize: bool, delta: (i32, i32), size: (i32, i32)) -> Self {
-		if resize {
-			self.w = (self.w + delta.0).max(64).min(size.0 - self.x);
-			self.h = (self.h + delta.1).max(48).min(size.1 - self.y);
-		} else {
+	fn dragged(mut self, edge: Edge, delta: (i32, i32), size: (i32, i32)) -> Self {
+		if edge == Edge::None {
 			self.x += delta.0;
 			self.y += delta.1;
+		} else {
+			if matches!(edge, Edge::Left | Edge::TopLeft | Edge::BottomLeft) {
+				self.w = (self.w - delta.0).max(64);
+			}
+			if matches!(edge, Edge::Right | Edge::TopRight | Edge::BottomRight) {
+				self.w = (self.w + delta.0).max(64);
+			}
+			if matches!(edge, Edge::Top | Edge::TopLeft | Edge::TopRight) {
+				self.h = (self.h - delta.1).max(48);
+			}
+			if matches!(edge, Edge::Bottom | Edge::BottomLeft | Edge::BottomRight) {
+				self.h = (self.h + delta.1).max(48);
+			}
+		}
+		self.fit(size)
+	}
+	fn anchored(mut self, start: Self, edge: Edge, size: (i32, i32)) -> Self {
+		if matches!(edge, Edge::Left | Edge::TopLeft | Edge::BottomLeft) {
+			self.w = self.w.min(start.x + start.w);
+			self.x = start.x + start.w - self.w;
+		} else {
+			self.x = start.x;
+			self.w = self.w.min(size.0 - self.x);
+		}
+		if matches!(edge, Edge::Top | Edge::TopLeft | Edge::TopRight) {
+			self.h = self.h.min(start.y + start.h);
+			self.y = start.y + start.h - self.h;
+		} else {
+			self.y = start.y;
+			self.h = self.h.min(size.1 - self.y);
 		}
 		self.fit(size)
 	}
@@ -147,17 +183,66 @@ impl App {
 		}
 		self.refresh_pointer();
 	}
+	pub fn client_drag(&mut self, surface: &WlSurface, seat: WlSeat, serial: Serial, edge: Edge) {
+		if !self.standalone || !self.seat.owns(&seat) || self.floating.drag.is_some() {
+			return;
+		}
+		let Some(pointer) = self.seat.get_pointer().filter(|p| p.has_grab(serial)) else {
+			return;
+		};
+		let Some(grab) = pointer.grab_start_data() else {
+			return;
+		};
+		if grab.focus.as_ref().map(|(s, _)| s) != Some(surface) {
+			return;
+		}
+		let scene = &self.scenes[self.scene_index(surface)];
+		if !scene.floating {
+			return;
+		}
+		let Some((_, rect)) = scene.tiles.iter().find(|(s, _)| s == surface) else {
+			return;
+		};
+		self.begin_drag(Drag {
+			surface: surface.clone(),
+			rect: *rect,
+			button: grab.button,
+			start: (grab.location.x, grab.location.y),
+			client: true,
+			edge,
+		});
+	}
+	fn resizing(&self, surface: &WlSurface, active: bool) {
+		if let Some(top) = self
+			.xdg_shell_state
+			.toplevel_surfaces()
+			.iter()
+			.find(|t| t.wl_surface() == surface)
+		{
+			top.with_pending_state(|s| {
+				if active {
+					s.states.set(State::Resizing);
+				} else {
+					s.states.unset(State::Resizing);
+				}
+			});
+			top.send_pending_configure();
+		}
+	}
+	fn begin_drag(&mut self, drag: Drag) {
+		if drag.edge != Edge::None {
+			self.resizing(&drag.surface, true);
+		}
+		self.floating.drag = Some(drag);
+	}
 	pub fn float_button(&mut self, button: u32, pressed: bool) -> bool {
 		if !pressed {
-			if self
-				.floating
-				.drag
-				.as_ref()
-				.is_some_and(|d| d.button == button)
-			{
-				self.floating.drag = None;
+			if let Some(drag) = self.floating.drag.take_if(|d| d.button == button) {
+				if drag.edge != Edge::None {
+					self.resizing(&drag.surface, false);
+				}
 				self.refresh_pointer();
-				return true;
+				return !drag.client;
 			}
 			return false;
 		}
@@ -182,7 +267,13 @@ impl App {
 		}) && self.seat.get_pointer().is_some_and(|p| !p.is_grabbed());
 		self.raise_float(&surface);
 		if grab {
-			self.floating.drag = Some(Drag {
+			self.begin_drag(Drag {
+				client: false,
+				edge: if button == 273 {
+					Edge::BottomRight
+				} else {
+					Edge::None
+				},
 				surface,
 				button,
 				start,
@@ -204,12 +295,12 @@ impl App {
 			(position.0 - drag.start.0).round() as i32,
 			(position.1 - drag.start.1).round() as i32,
 		);
-		let resize = drag.button == 273;
-		let mut next = drag.rect.dragged(resize, delta, scene.size);
+		let resize = drag.edge != Edge::None;
+		let mut next = drag.rect.dragged(drag.edge, delta, scene.size);
 		if resize {
-			next = next.constrained(&drag.surface);
-			next.w = next.w.min(scene.size.0 - next.x);
-			next.h = next.h.min(scene.size.1 - next.y);
+			next = next
+				.constrained(&drag.surface)
+				.anchored(drag.rect, drag.edge, scene.size);
 		}
 		if let Some((_, rect)) = self
 			.floating
@@ -237,11 +328,29 @@ fn test_floating_move_resize_clamps_to_output() {
 		w: 200,
 		h: 200,
 	};
-	let moved = r.dragged(false, (900, 600), (768, 480));
+	let moved = r.dragged(Edge::None, (900, 600), (768, 480));
 	assert_eq!((moved.x, moved.y), (568, 280));
-	let small = moved.dragged(true, (-900, -600), (768, 480));
+	let small = moved.dragged(Edge::BottomRight, (-900, -600), (768, 480));
 	assert_eq!((small.w, small.h), (64, 48));
-	assert_eq!(moved.dragged(true, (200, 200), (768, 480)), moved);
+	let size = (768, 480);
+	assert_eq!(
+		moved
+			.dragged(Edge::BottomRight, (200, 200), size)
+			.anchored(moved, Edge::BottomRight, size),
+		moved
+	);
+	for (edge, expected) in [
+		(Edge::TopLeft, (0, 0, 216, 216)),
+		(Edge::Left, (0, 16, 216, 200)),
+		(Edge::Top, (16, 0, 200, 216)),
+		(Edge::Right, (16, 16, 64, 200)),
+		(Edge::Bottom, (16, 16, 200, 48)),
+		(Edge::TopRight, (16, 0, 64, 216)),
+		(Edge::BottomLeft, (0, 16, 216, 48)),
+	] {
+		let n = r.dragged(edge, (-500, -500), size).anchored(r, edge, size);
+		assert_eq!((n.x, n.y, n.w, n.h), expected);
+	}
 	assert_eq!(
 		moved.fit((80, 60)),
 		Rect {

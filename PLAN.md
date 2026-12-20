@@ -378,6 +378,15 @@ moves a window. Super+right drag resizes from the lower right. RComp applies
 the client's size hints within the output bounds. The default drag minimum
 is 64 × 48 logical pixels. Overlapping windows repaint together.
 
+An XDG toplevel can start a move or resize with a pointer press on its own
+surface. RComp checks the seat and active grab serial. A resize keeps the
+opposite edge or corner fixed. The client receives the resizing state until
+button release. Super drags consume both button events. Client drags keep
+the matching release.
+
 The tiled VM suite checks stacking, movement, resizing, keyboard focus after
-a workspace switch, fullscreen restoration and return to tiling. Cross-output
-dragging, shell drag events and client-initiated move and resize remain open.
+a workspace switch, fullscreen restoration and return to tiling. Run
+`RCOMP_TEST_TILES=1 RCOMP_TEST_CLIENT_DRAG=1 scripts/test-kms` to repeat
+the drag sequence through XDG requests. The probe sends a stale serial
+before each valid request and checks the resize state transitions.
+Cross-output dragging and shell drag events remain open.

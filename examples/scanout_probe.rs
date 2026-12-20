@@ -37,6 +37,8 @@ impl Device for Card {}
 
 #[derive(Default)]
 struct State {
+	drag: Option<(wl_seat::WlSeat, xdg_toplevel::XdgToplevel)>,
+	resizing: bool,
 	resize: Option<bool>,
 	cursor: Option<wl_surface::WlSurface>,
 	closed: bool,
@@ -143,13 +145,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let viewporter: wp_viewporter::WpViewporter = globals.bind(q, 1..=1, ())?;
 	let viewport = viewporter.get_viewport(&surface, q, ());
 	let xdg = shell.get_xdg_surface(&surface, q, ());
-	let _top = xdg.get_toplevel(q, ());
+	let top = xdg.get_toplevel(q, ());
 	surface.commit();
 	while !state.configured {
 		queue.blocking_dispatch(&mut state)?;
 	}
 	if let Some(color) = std::env::args().nth(1) {
 		let seat: wl_seat::WlSeat = globals.bind(q, 5..=5, ())?;
+		if std::env::args().any(|a| a == "--drag") {
+			state.drag = Some((seat.clone(), top));
+		}
 		let _keyboard = seat.get_keyboard(q, ());
 		let _pointer = seat.get_pointer(
 			q,
@@ -314,7 +319,21 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
 		if let xdg_toplevel::Event::Close = event {
 			s.closed = true;
 		}
-		if let xdg_toplevel::Event::Configure { width, height, .. } = event {
+		if let xdg_toplevel::Event::Configure {
+			width,
+			height,
+			states,
+		} = event
+		{
+			let resizing = states
+				.as_chunks::<4>()
+				.0
+				.iter()
+				.any(|b| *b == (xdg_toplevel::State::Resizing as u32).to_ne_bytes());
+			if resizing != s.resizing {
+				eprintln!("probe resizing={resizing}");
+				s.resizing = resizing;
+			}
 			s.logical = (width, height);
 		}
 	}
@@ -354,6 +373,24 @@ impl Dispatch<wl_pointer::WlPointer, bool> for State {
 		_: &Connection,
 		_: &QueueHandle<Self>,
 	) {
+		if let wl_pointer::Event::Button {
+			serial,
+			button,
+			state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
+			..
+		} = event && let Some((seat, top)) = &state.drag
+		{
+			// An invalid serial must not reserve the drag before the real request.
+			let stale = serial.wrapping_sub(1);
+			let edge = xdg_toplevel::ResizeEdge::BottomRight;
+			if button == 272 {
+				top.resize(seat, stale, edge);
+				top._move(seat, serial);
+			} else {
+				top._move(seat, stale);
+				top.resize(seat, serial, edge);
+			}
+		}
 		if let wl_pointer::Event::Enter { serial, .. } = event {
 			if let Some(cursor) = &state.cursor {
 				pointer.set_cursor(serial, Some(cursor), 6, 6);

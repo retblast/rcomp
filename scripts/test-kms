@@ -97,7 +97,9 @@ done
 cat /run/log
 if test -f /tiles; then
  trap 'if [ "$?" != 0 ]; then tail -20 /run/log /run/a /run/b; fi; poweroff -f' EXIT
- WAYLAND_DEBUG=client scanout_probe ff123456 --resize 2>/run/a &
+ drag=
+ if test -f /client-drag; then drag=--drag; fi
+ WAYLAND_DEBUG=client scanout_probe ff123456 --resize $drag 2>/run/a &
  first=$!
  sleep .7
  WAYLAND_DEBUG=client scanout_probe ff654321 2>/run/b &
@@ -127,7 +129,14 @@ if test -f /tiles; then
   echo FLOAT_$stage
  done
  grep -q 'xdg_toplevel.*configure(64, 48,' /run/a
- if grep -Eq 'wl_pointer.*button\(.*, (272|273), [01]\)|wl_keyboard.*key\(.*, 57, [01]\)' /run/a /run/b; then exit 1; fi
+ test "$(grep -c 'probe resizing=true' /run/a)" = 1
+ test "$(grep -c 'probe resizing=false' /run/a)" = 1
+ if test -f /client-drag; then
+  for button in 272 273; do
+   for edge in 0 1; do grep -q "wl_pointer.*button(.*, $button, $edge)" /run/a; done
+  done
+ elif grep -Eq 'wl_pointer.*button\(.*, (272|273), [01]\)' /run/a /run/b; then exit 1; fi
+ if grep -Eq 'wl_keyboard.*key\(.*, 57, [01]\)' /run/a /run/b; then exit 1; fi
  for i in $(seq 1 60); do grep -q 'wl_keyboard.*key(.*, 37, 1)' /run/a && break; sleep .1; done
  grep -q 'wl_keyboard.*key(.*, 37, 1)' /run/a
  sleep .4
@@ -358,6 +367,7 @@ fi
 if [[ ${RCOMP_TEST_TILES:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
  touch "$root/tiles"
+ if [[ ${RCOMP_TEST_CLIENT_DRAG:-0} == 1 ]]; then touch "$root/client-drag"; fi
 fi
 chmod +x "$root/init"
 (cd "$root" && find . -print0 | cpio --null -o -H newc --quiet) > "$work/initrd"
@@ -383,7 +393,7 @@ echo "Guest diagnostics in $work"
      FLOAT_INITIAL) echo "sendkey alt-tab"; sleep .2; echo "sendkey s" ;;
      FLOAT_CYCLE|FLOAT_MOVE)
       if [[ $state == FLOAT_CYCLE ]]; then button=1; delta=100; key=d; else button=2; delta=-100; key=f; fi
-      echo "sendkey meta_l 1200"; sleep .15
+      if [[ ! -f root/client-drag ]]; then echo "sendkey meta_l 1200"; sleep .15; fi
       echo "mouse_button $button"; sleep .15
       for _ in {1..24}; do echo "mouse_move $delta $delta"; sleep .02; done
       echo "mouse_button 0"; sleep .6; echo "sendkey $key" ;;

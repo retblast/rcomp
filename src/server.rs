@@ -63,6 +63,25 @@ impl XdgShellHandler for App {
 		surface.send_configure();
 	}
 
+	fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+		self.client_drag(
+			surface.wl_surface(),
+			seat,
+			serial,
+			xdg_toplevel::ResizeEdge::None,
+		);
+	}
+	fn resize_request(
+		&mut self,
+		surface: ToplevelSurface,
+		seat: wl_seat::WlSeat,
+		serial: Serial,
+		edges: xdg_toplevel::ResizeEdge,
+	) {
+		if edges != xdg_toplevel::ResizeEdge::None {
+			self.client_drag(surface.wl_surface(), seat, serial, edges);
+		}
+	}
 	fn fullscreen_request(
 		&mut self,
 		surface: ToplevelSurface,
