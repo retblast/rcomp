@@ -38,6 +38,7 @@ done | sort -u | while read -r lib; do install -D -m 755 "$lib" "$root$lib"; don
 extra_modules=()
 if [[ ${RCOMP_TEST_SWIPE:-0} == 1 ]]; then
  extra_modules+=(uinput)
+ if [[ ${RCOMP_TEST_PREFERENCES:-0} == 1 ]]; then touch "$root/preferences"; fi
  if [[ ${RCOMP_REDUCED_MOTION:-0} == 1 ]]; then touch "$root/reduced"; fi
  cc -Wall -Wextra -Werror -O2 scripts/swipe-probe.c -o "$root/bin/swipe-probe"
 fi
@@ -369,8 +370,21 @@ swipe() {
 for stage in SHIFTED TRAILING RESTORED MOVED RETURNED WHEEL BACK; do
  if test -x /bin/swipe-probe; then
   case "$stage" in
-   WHEEL) swipe short SHORT; swipe left LEFT ;;
-   BACK) swipe right RIGHT ;;
+   WHEEL)
+    if test -f /preferences; then
+     mkdir -p /tmp/.config/rshell /etc/meniscus
+     echo '{"appearance":{"reduced_motion":true}}' >/tmp/.config/rshell/shell.json.tmp
+     mv /tmp/.config/rshell/shell.json.tmp /tmp/.config/rshell/shell.json
+    fi
+    swipe short SHORT
+    if test -f /preferences; then
+     echo '{"reducedMotion":false}' >/etc/meniscus/policy.json.tmp
+     mv /etc/meniscus/policy.json.tmp /etc/meniscus/policy.json
+    fi
+    swipe left LEFT ;;
+   BACK)
+    if test -f /preferences; then rm /etc/meniscus/policy.json; fi
+    swipe right RIGHT ;;
   esac
  fi
  case "$stage" in
@@ -754,7 +768,14 @@ grep -q 'xdg_toplevel.*configure(768, 576,' "$work/console"
 if [[ -x "$root/bin/swipe-probe" ]]; then
  cmp "$work/LEFT.ppm" "$work/RETURNED_L.ppm"
  cmp "$work/RIGHT.ppm" "$work/RETURNED_R.ppm"
- if [[ -f "$root/reduced" ]]; then
+ if [[ -f "$root/preferences" ]]; then
+  awk -F= '/KMS settle offset=/ {
+   value=$2+0
+   if(value<0 || done)exit 1
+   if(value==0)done++
+   else frames++
+  } END {if(done!=1 || frames<2)exit 1}' "$work/console"
+ elif [[ -f "$root/reduced" ]]; then
   if grep -q 'KMS settle offset' "$work/console"; then exit 1; fi
   cmp "$work/STRIP_SHIFTED_L.ppm" "$work/SETTLING.ppm"
  else

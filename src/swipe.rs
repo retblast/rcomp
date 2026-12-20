@@ -184,7 +184,8 @@ impl crate::server::App {
 		self.swipe.settle(
 			offset,
 			Instant::now(),
-			std::env::var_os("RCOMP_REDUCED_MOTION").is_some_and(|s| s == "1"),
+			self.reduced_motion
+				.load(std::sync::atomic::Ordering::Relaxed),
 		);
 	}
 }

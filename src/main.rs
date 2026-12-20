@@ -7,6 +7,7 @@ mod keyboard;
 mod kms;
 mod outputs;
 mod pointer_image;
+mod preferences;
 mod relay;
 mod renderer;
 mod scale;

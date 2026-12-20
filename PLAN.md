@@ -350,9 +350,19 @@ adjusts the preview offset by one workspace so the content stays in place.
 The remaining distance eases to zero over 180 ms using the Meniscus
 ease-out curve (0.33, 1, 0.68, 1). Short swipes return to the original
 position. Page flips drive the animation without an idle timer.
-Set `RCOMP_REDUCED_MOTION=1` to skip the release animation while keeping
-direct finger tracking. Shared preference updates and shell events remain
-open.
+Reduced motion skips the release animation and keeps direct finger tracking.
+RComp reads the first setting available in this order.
+
+1. Meniscus policy `reducedMotion` in `/etc/meniscus/policy.json`.
+2. The session override `RCOMP_REDUCED_MOTION` (`1` or `0`).
+3. RShell's `appearance.reduced_motion` in `$XDG_CONFIG_HOME/rshell/shell.json`
+   or `$HOME/.config/rshell/shell.json`.
+4. The default allows animation.
+
+After startup a worker watches directory entries with inotify. It reads
+regular files up to 1 MiB and retains the last valid value on a parse error.
+Removing a file clears its setting. Each swipe release reads the latest
+value without waiting for disk access. Shell drag events remain open.
 
 Three-finger swipes use 400 libinput units per workspace. Release commits at
 40% travel. A flick at or above 0.6 units per millisecond projects the
@@ -373,7 +383,9 @@ measures output readback or frame latency.
 
 The VM also checks a short swipe, both commit directions and the final
 stationary frames. Add `RCOMP_REDUCED_MOTION=1` to the same test to check
-immediate placement with no intermediate release frames.
+immediate placement with no intermediate release frames. Use
+`RCOMP_TEST_PREFERENCES=1` with `RCOMP_TEST_SWIPE=1` to check live RShell
+settings, managed override and policy removal in the guest.
 
 ### Standalone tiling
 

@@ -236,6 +236,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 	let mut input = crate::devices::open(devices, session.clone())?;
 	let (mut display, mut app, listener) = server::init()?;
 	app.standalone = true;
+	let _preferences = crate::preferences::start(app.reduced_motion.clone());
 	smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<server::App>(&app.dh);
 	smithay::wayland::viewporter::ViewporterState::new::<server::App>(&app.dh);
 	app.dmabuf
