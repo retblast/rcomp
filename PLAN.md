@@ -22,6 +22,13 @@ Build a standalone Wayland compositor for the R-suite (`rshell`, `rterm`, and `m
 | Compositor IPC | Typed Unix-domain socket (JSON or bincode) behind a trait in `rshell` | Lets `rshell` support `HyprlandBackend` and `RcompBackend` side by side during migration. |
 | Display scales | Logical layout coords, physical render/damage coords | Target profiles: `2560x1600 @ 5/3x` (166.7%) and `1920x1200 @ 4/3x` (133.3%). |
 
+### Why Smithay
+
+- **Library, not a framework:** `rcomp` owns the event loop, scene graph, layout engine, workspace strip, IPC, and render passes. Smithay supplies the Wayland and Linux plumbing (`xdg-shell`, `wlr-layer-shell`, `dmabuf`, DRM/KMS, `libinput`, seat, clipboard/DnD, `screencopy`, fractional scale).
+- **Pure Rust over `wlroots` C FFI:** Avoids `unsafe` bindings and C ABI churn across Nixpkgs updates while sharing the same Cargo and Nix build graph as `rshell`, `rterm`, and `meniscus`.
+- **Battle-tested in daily drivers:** Production compositors such as `cosmic-comp` and `niri` use Smithay, so multi-monitor hotplug, explicit sync, and fractional scaling edge cases are actively exercised.
+- **Honest tradeoff:** Smithay's built-in Vulkan renderer is less turnkey than its GLES2 renderer, and its API moves quickly. That fits `rcomp` because Meniscus requires custom Vulkan/`wgpu` shaders anyway: use Smithay for protocols, input, DRM/KMS, and `VulkanAllocator`/`dmabuf`, and own the render passes.
+
 ## 3. High-Level Architecture
 
 ```mermaid
@@ -75,9 +82,10 @@ Every Meniscus effect runs in one Vulkan frame graph. Fullscreen apps bypass blu
 Observed from the host NixOS configuration (snapshot at planning time):
 
 - **R-suite overlays:** `rshell` (`7f4cf1687c3ff0f316845dcd265f69b776d65d8d`) and `rterm` (`e32c64efd401d52877bf8d9caa0ebab2087dce13`).
-- **Custom Hyprland patches to replace natively:**
-  - `0001-strip-repair-render-selection-layout-preparation-and.patch` (workspace strip swipe, render selection, layout prep).
-  - `0002-lua-publish-workspace-id-changes.patch` (workspace ID change events).
+- **Custom Hyprland behaviors and patches to replace natively:**
+  - `0001-strip-repair-render-selection-layout-preparation-and.patch`: a transactional Strip manager owning gesture render offset, alpha, forced rendering, and prepared layouts (with separate tiled/floating work area origins), mutation gating by transaction generation so cancelled gestures cannot strand state, switch animations starting from the dragged offset, and fullscreen isolation on foreign outputs.
+  - `0002-lua-publish-workspace-id-changes.patch`: emits `workspace.id_changed` (`old_id`, `new_id`) on compaction so per-workspace records (float-mode marker, dock map, fullscreen origin) stay in sync. In `rcomp`, key those records by a stable workspace handle and emit renumber events explicitly.
+  - `hyprland.lua` policies: per-monitor scales (`4/3x` laptop, `5/3x` external, `1x` `desc:CRT HDMI`), `special:gaming` workspace that prefers `desc:CRT HDMI` (falling back on unplug and moving back on hotplug), per-workspace tiled (`dwindle`) / floating toggle, and `es,us` keyboard layout switching.
 - **Session plumbing:** `withUWSM = false` (Home Manager owns the systemd user target), `xdg-desktop-portal-gtk`, `gnome-keyring`, `gvfs`, `upower`, `power-profiles-daemon`, `colord`, `dconf`, PAM service for screen lock, and fontconfig subpixel `rgba = "none"` / `lcdfilter = "none"`.
 - **Shell integration:** launches `rshell`, binds `SUPER + Space` to `rshell launcher`, emits `rshell:workspace-drag:begin` and `rshell:workspace-drag:end`.
 - **Companion services/tools:** `polkit` agent, idle locking (lock at 300s, DPMS off at 600s, no auto-suspend), fingerprint auth at lock screen (patched `libfprint` for `elanspi 04f3:3212`), `gammastep` (`6500:4000`), `grim`, `slurp`, `wl-clipboard`, `playerctl`, `pamixer`, `brightnessctl`, `libnotify`, `blueman`.
