@@ -1,0 +1,101 @@
+# rcomp Architecture and Roadmap
+
+Status: initial planning document. No compositor code exists yet.
+
+## 1. Goal
+
+Build a standalone Wayland compositor for the R-suite (`rshell`, `rterm`, and `meniscus`) that:
+
+- Uses **Smithay** (pure Rust) for Wayland protocol plumbing, DRM/KMS, `libinput`, and session management.
+- Uses **Vulkan only** (no OpenGL/EGL) so it shares WGSL shaders and visual behavior with `retblast/gpui` and `meniscus`.
+- Keeps **`rshell` as a separate process** connected over standard Wayland protocols plus one typed IPC socket.
+- Treats **fractional scaling** as a first-class invariant from day one.
+- Builds natively the workspace-strip and event behaviors currently maintained as patches on Hyprland.
+
+## 2. Core Stack Decisions
+
+| Area | Choice | Reason |
+| --- | --- | --- |
+| Compositor base | Smithay (Rust) | Same language, safety model, and Cargo/Nix workflow as `rshell` and `meniscus`. Handles `xdg-shell`, `wlr-layer-shell`, `dmabuf`, `libinput`, DRM/KMS, `screencopy`, and fractional scale. |
+| GPU & shaders | `ash` (DRM/KMS + `dmabuf` interop) + `wgpu` locked to `Backends::VULKAN` | Zero OpenGL dependency. Lets `rcomp` share WGSL shaders (`projective.wgsl`, masked blur, `radial_light`, `ProjectiveOp`) with `retblast/gpui`. Keep rendering behind a trait so hot passes can drop directly to `ash`. |
+| Shell process | Separate `rshell` process | A UI panic or reload does not crash the compositor or close user apps. |
+| Compositor IPC | Typed Unix-domain socket (JSON or bincode) behind a trait in `rshell` | Lets `rshell` support `HyprlandBackend` and `RcompBackend` side by side during migration. |
+| Display scales | Logical layout coords, physical render/damage coords | Target profiles: `2560x1600 @ 5/3x` (166.7%) and `1920x1200 @ 4/3x` (133.3%). |
+
+## 3. High-Level Architecture
+
+```mermaid
+flowchart TD
+    HW["Hardware and OS\nDRM/KMS outputs, libinput, seatd/logind"]
+    CORE["rcomp (Smithay core)\nWayland protocols, layout and focus engine,\nscene graph, damage tracker, Vulkan renderer"]
+    APPS["Client apps\nrterm and standard Wayland apps\n(xdg-shell, XWayland)"]
+    SHELL["rshell (retblast/gpui)\nbar, menus, notifications,\nlauncher, lock screen UI"]
+
+    HW --> CORE
+    CORE -- "Wayland protocols" --> APPS
+    CORE -- "wlr-layer-shell, ext-session-lock,\nforeign-toplevel, screencopy" --> SHELL
+    CORE <-- "Typed native IPC socket" --> SHELL
+```
+
+`rcomp` owns outputs, input, scene compositing, and window layout. `rshell` remains a separate GPU-accelerated shell client.
+
+## 4. Vulkan Frame Pipeline (Meniscus Effects)
+
+No OpenGL or EGL is linked anywhere in `rcomp`.
+
+```mermaid
+flowchart TD
+    BUF["Client buffers\n(dmabuf + DRM modifiers, explicit sync)"]
+    PASS1["1. Opaque and base layer pass\nunderlays, wallpaper, tiled windows (damaged rects)"]
+    PASS2["2. Dual-Kawase blur pyramid pass\noffscreen half/quarter-res VkImages\n(only damaged regions behind glass/frost)"]
+    PASS3["3. Meniscus surface and projective pass (WGSL)\nrounded clip mask, blur sample, saturation boost,\ntilt homography, pointer-reactive specular rim"]
+    PASS4["4. DRM/KMS scanout\n(direct scanout bypass for fullscreen apps)"]
+    DISP["Display output\n5/3x 2560x1600, 4/3x 1920x1200"]
+
+    BUF --> PASS1
+    PASS1 --> PASS2
+    PASS2 --> PASS3
+    PASS3 --> PASS4
+    PASS1 -. "fullscreen bypass" .-> PASS4
+    PASS4 --> DISP
+```
+
+Every Meniscus effect runs in one Vulkan frame graph. Fullscreen apps bypass blur and projective passes completely via direct scanout.
+
+### Vulkan Invariants
+
+1. **Scoped blur damage:** Expand damage rects by the blur kernel radius and update only that tile of the blur pyramid. Skip pass 2 when no glass/frost surface overlaps damage.
+2. **Direct scanout:** Bypass compositing straight to KMS planes for fullscreen `xdg_toplevel` surfaces and `gamescope`.
+3. **Explicit sync and modifiers:** Use `linux-drm-syncobj-v1` and `zwp_linux_dmabuf_v1` modifier negotiation through Smithay's `VulkanAllocator` to avoid implicit-fence stalls.
+4. **Degraded fallbacks in the same pass:** Expose `reduced_transparency` (skip blur, use solid Meniscus fallback tints) and `reduced_motion` (identity tilt/homography) as uniform flags. Layout geometry and hit targets must not shift.
+5. **No OpenGL dependency:** Use Smithay `backend_vulkan`, `backend_drm`, and `backend_winit` (Vulkan surface), with `wgpu` locked to `Backends::VULKAN`.
+
+## 5. Current NixOS Baseline Requirements
+
+Observed from the host NixOS configuration (snapshot at planning time):
+
+- **R-suite overlays:** `rshell` (`7f4cf1687c3ff0f316845dcd265f69b776d65d8d`) and `rterm` (`e32c64efd401d52877bf8d9caa0ebab2087dce13`).
+- **Custom Hyprland patches to replace natively:**
+  - `0001-strip-repair-render-selection-layout-preparation-and.patch` (workspace strip swipe, render selection, layout prep).
+  - `0002-lua-publish-workspace-id-changes.patch` (workspace ID change events).
+- **Session plumbing:** `withUWSM = false` (Home Manager owns the systemd user target), `xdg-desktop-portal-gtk`, `gnome-keyring`, `gvfs`, `upower`, `power-profiles-daemon`, `colord`, `dconf`, PAM service for screen lock, and fontconfig subpixel `rgba = "none"` / `lcdfilter = "none"`.
+- **Shell integration:** launches `rshell`, binds `SUPER + Space` to `rshell launcher`, emits `rshell:workspace-drag:begin` and `rshell:workspace-drag:end`.
+- **Companion services/tools:** `polkit` agent, idle locking (lock at 300s, DPMS off at 600s, no auto-suspend), fingerprint auth at lock screen (patched `libfprint` for `elanspi 04f3:3212`), `gammastep` (`6500:4000`), `grim`, `slurp`, `wl-clipboard`, `playerctl`, `pamixer`, `brightnessctl`, `libnotify`, `blueman`.
+
+## 6. Phased Roadmap
+
+| Phase | Scope | Acceptance Gate |
+| --- | --- | --- |
+| **0. Repo and spec** | Cargo workspace, Nix devShell, IPC schema, layout rules, keybind config format. | Builds cleanly in Nix; IPC protocol types compile in a shared crate or schema. |
+| **1. Nested window bootstrap** | Smithay `winit` Vulkan backend running inside the current compositor; `xdg-shell` commit, keyboard/pointer focus, damage tracking. | `rterm` launches, accepts input, resizes, and closes inside the nested `rcomp` window. |
+| **2. TTY / DRM-KMS backend** | Real outputs, `libinput`, `seatd`/`logind`, VT switching, multi-monitor layout, hotplug, fractional scales (`4/3x`, `5/3x`). | Runs standalone on a spare TTY with crisp rendering on both target displays. |
+| **3. Layout and workspace engine** | Workspaces, tiling/floating rules, workspace strip swipe, focus history, fullscreen, move/resize, keybinds. | Daily-usable window management with deterministic unit tests on layout geometry. |
+| **4. Shell protocols and IPC** | `wlr-layer-shell`, `ext-session-lock`, `screencopy`, `foreign-toplevel-management`, clipboard/DnD, and `rcomp` IPC wired to `rshell`. | `rshell` bar, system menu, notifications, launcher, and lock screen work without Hyprland. |
+| **5. Meniscus Vulkan pass** | Dual-Kawase blur pyramid, rounded clip masks, specular rims, projective tilt, spring animations, reduced-motion/transparency fallbacks. | Solid 60/120 Hz under damage tracking, zero idle repaints, verified text contrast. |
+| **6. Daily-driver polish** | XWayland (as needed), idle/DPMS, `xdg-desktop-portal`, crash recovery, NixOS module. | Runs a full workday without losing windows or falling back to Hyprland. |
+
+## 7. Traps to Avoid
+
+- Do not write GPU blur shaders before Phase 5. Prove nested rendering, DRM/KMS, and IPC with flat surfaces first.
+- Profile damage tracking early so animated `rshell` menus never trigger full-screen repaints.
+- Keep Phases 1–4 in nested mode or on a spare TTY/VM. Never debug input grabs on an active desktop session.
