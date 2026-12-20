@@ -4,6 +4,10 @@ use input::{
 	Event, Libinput,
 	event::{
 		DeviceEvent, EventTrait,
+		gesture::{
+			GestureEndEvent, GestureEvent, GestureEventCoordinates, GestureEventTrait,
+			GestureSwipeEvent,
+		},
 		keyboard::{KeyState, KeyboardEvent, KeyboardEventTrait},
 		pointer::{
 			Axis as SourceAxis, ButtonState, PointerEvent, PointerEventTrait, PointerScrollEvent,
@@ -110,6 +114,7 @@ pub fn dispatch(
 				}
 			}
 			Event::Device(DeviceEvent::Removed(_)) => {
+				app.swipe.cancel();
 				if std::env::var_os("RCOMP_FRAME_STATS").is_some() {
 					eprintln!("input removed");
 				}
@@ -132,6 +137,20 @@ pub fn dispatch(
 							crate::keyboard::starts_in_us(e.device().name()),
 						);
 					}
+				}
+			}
+			Event::Gesture(GestureEvent::Swipe(event)) => {
+				let device = event.device();
+				let id = device.sysname();
+				match event {
+					GestureSwipeEvent::Begin(e) => app.swipe.begin(id, e.finger_count()),
+					GestureSwipeEvent::Update(e) => app.swipe.update(id, e.time(), e.dx(), e.dy()),
+					GestureSwipeEvent::End(e) => {
+						if let Some(step) = app.swipe.finish(id, e.time(), e.cancelled()) {
+							app.navigate(crate::workspace::Navigation::Step(step));
+						}
+					}
+					_ => {}
 				}
 			}
 			Event::Pointer(PointerEvent::Motion(e)) => {

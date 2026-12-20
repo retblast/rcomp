@@ -286,6 +286,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 				match change {
 					SessionEvent::PauseSession if active => {
 						active = false;
+						app.swipe.cancel();
 						input.suspend();
 						crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
 						eprintln!("session paused");

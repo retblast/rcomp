@@ -35,7 +35,12 @@ sed "s|$driver|/lib/libvulkan_lvp.so|" "$icd" > "$root/lvp.json"
 for exe in "$root"/bin/{rcomp,scanout_probe,weston-flower,udevadm,seatd} "$driver" "${deps[3]}/lib/libvulkan.so.1"; do
 	ldd "$exe" | awk '/=> \//{print $3} /^\s*\/nix/{print $1} $1 ~ /^\/nix/{print $1}'
 done | sort -u | while read -r lib; do install -D -m 755 "$lib" "$root$lib"; done
-for module in virtio_pci virtio_gpu virtio_input evdev xhci_pci usbhid hid_generic; do
+extra_modules=()
+if [[ ${RCOMP_TEST_SWIPE:-0} == 1 ]]; then
+ extra_modules+=(uinput)
+ cc -Wall -Wextra -Werror -O2 scripts/swipe-probe.c -o "$root/bin/swipe-probe"
+fi
+for module in "${extra_modules[@]}" virtio_pci virtio_gpu virtio_input evdev xhci_pci usbhid hid_generic; do
 	modprobe -C /dev/null -d "$modules" -S "$(ls "$modules/lib/modules")" --show-depends "$module"
 done | awk '$1=="insmod" && !seen[$2]++{print $2}' | while read -r module; do
 	name=$(basename "$module" .xz)
@@ -349,6 +354,12 @@ cursor_is 1 true
 cursor_is 2 false
 echo CROSSING_OK
 for stage in SHIFTED TRAILING RESTORED MOVED RETURNED WHEEL BACK; do
+ if test -x /bin/swipe-probe; then
+  case "$stage" in
+   WHEEL) sleep .3; swipe-probe left; echo SWIPED_LEFT ;;
+   BACK) sleep .3; swipe-probe right; echo SWIPED_RIGHT ;;
+  esac
+ fi
  case "$stage" in
   SHIFTED) trace=right; key=34 ;;
   TRAILING) sleep .7; echo STRIP_TRAILING; continue ;;
@@ -534,8 +545,20 @@ fi
 								STRIP_TRAILING) echo "sendkey meta_l-1"; sleep .2; echo "sendkey h" ;;
 								STRIP_RESTORED) echo "sendkey ctrl-alt-shift-right"; sleep .2; echo "sendkey j" ;;
 								STRIP_MOVED) echo "sendkey ctrl-alt-shift-left"; sleep .2; echo "sendkey k" ;;
-								STRIP_RETURNED) echo "sendkey meta_l 350"; sleep .1; echo "mouse_move 0 0 -1"; sleep .4; echo "sendkey l" ;;
-								STRIP_WHEEL) echo "sendkey meta_l 350"; sleep .1; echo "mouse_move 0 0 1"; sleep .4; echo "sendkey m" ;;
+								STRIP_RETURNED)
+          if [[ -x root/bin/swipe-probe ]]; then
+           for _ in {1..60}; do grep -qs SWIPED_LEFT console && break; sleep .1; done
+          else
+           echo "sendkey meta_l 350"; sleep .1; echo "mouse_move 0 0 -1"; sleep .4
+          fi
+          echo "sendkey l" ;;
+								STRIP_WHEEL)
+          if [[ -x root/bin/swipe-probe ]]; then
+           for _ in {1..60}; do grep -qs SWIPED_RIGHT console && break; sleep .1; done
+          else
+           echo "sendkey meta_l 350"; sleep .1; echo "mouse_move 0 0 1"; sleep .4
+          fi
+          echo "sendkey m" ;;
 							esac
 							break
 						fi

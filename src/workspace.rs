@@ -111,6 +111,7 @@ impl App {
 			.collect()
 	}
 	pub fn navigate(&mut self, nav: Navigation) {
+		self.swipe.cancel();
 		let Some(keyboard) = self.seat.get_keyboard() else {
 			return;
 		};

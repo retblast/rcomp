@@ -279,6 +279,7 @@ The following bindings apply in standalone sessions.
 | Ctrl+Alt+Left or Right | Slide the whole workspace strip by one position. |
 | Ctrl+Alt+Shift+Left or Right | Move the focused window to the adjacent workspace and follow it. |
 | Super+1 through Super+0 | Align workspace 1 through 10 with the focused output, within the strip limits. |
+| Three-finger horizontal swipe | Move the strip one step on release. Swipe left to advance. |
 | Super+wheel | Slide the strip one step per wheel detent. |
 | Super+Shift+Space | Toggle floating mode for the focused workspace in the default layout. |
 | Super+left mouse drag | Move a floating window across outputs. |
@@ -334,6 +335,17 @@ The VM checks both displays after a slide, a jump to the trailing limit,
 a return to workspace 1 and a window move in each direction. It also checks
 keyboard focus and shortcut suppression. The strip currently switches
 immediately. Touchpad animation and shell events remain open.
+
+Three-finger swipes use 400 libinput units per workspace. Release commits at
+40% travel. A flick at or above 0.6 units per millisecond projects the
+remaining travel from the last 150 ms. Vertical movement must stay below
+horizontal travel at release. Cancellation, a session pause, a device removal,
+an output change or another navigation action clears the gesture.
+
+Run `nix-shell --run 'RCOMP_TEST_SWIPE=1 scripts/test-kms'` to replace the
+wheel steps in the dual-output test with left and right swipes. The guest
+creates a virtual three-contact touchpad through uinput. It checks focus
+and compares the resulting frames with the keyboard navigation frames.
 
 ### Standalone tiling
 
