@@ -14,6 +14,7 @@ pub enum Navigation {
 }
 
 pub struct Strip {
+	pub floating: HashSet<Id>,
 	slots: Vec<Id>,
 	base: usize,
 	next: u64,
@@ -23,6 +24,7 @@ impl Default for Strip {
 	fn default() -> Self {
 		Self {
 			slots: vec![Id(0)],
+			floating: HashSet::new(),
 			base: 0,
 			next: 1,
 			wheel: 0,
@@ -54,6 +56,7 @@ impl Strip {
 			.chain(occupied.iter().copied())
 			.collect();
 		self.slots.retain(|id| keep.contains(id));
+		self.floating.retain(|id| keep.contains(id));
 		self.base = self
 			.slots
 			.iter()
@@ -163,7 +166,14 @@ impl App {
 		self.compact_strip();
 		self.configure_windows();
 		self.refresh_pointer();
-		let next = self.scenes[destination].mapped.clone();
+		if matches!(nav, Navigation::Move(_))
+			&& self.scenes[destination].floating
+			&& let Some(surface) = focus
+		{
+			self.raise_float(&surface);
+			return;
+		}
+		let next = self.scenes[destination].front_surface();
 		keyboard.set_focus(self, next, SERIAL_COUNTER.next_serial());
 	}
 }

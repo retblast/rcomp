@@ -177,6 +177,7 @@ pub struct App {
 	pub cursor: smithay::input::pointer::CursorImageStatus,
 	shortcuts: crate::shortcuts::Shortcuts,
 	pub clipboard: crate::clipboard::Clipboard,
+	pub floating: crate::floating::Floating,
 	pub stacked: bool,
 	pub fullscreen: Vec<WlSurface>,
 	pub strip: crate::workspace::Strip,
@@ -217,6 +218,7 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 	let mut state = {
 		App {
 			cursor: smithay::input::pointer::CursorImageStatus::default_named(),
+			floating: Default::default(),
 			stacked: std::env::var("RCOMP_LAYOUT").as_deref() == Ok("stack"),
 			fullscreen: Vec::new(),
 			strip: Default::default(),
@@ -310,6 +312,7 @@ delegate_data_device!(App);
 
 impl App {
 	fn unmap(&mut self, surface: &WlSurface) {
+		self.floating.forget(surface);
 		self.fullscreen.retain(|s| s != surface);
 		let i = self.scene_index(surface);
 		let len = self.parked.len();
@@ -324,7 +327,7 @@ impl App {
 				{
 					k.set_focus(
 						self,
-						self.scenes[i].mapped.clone(),
+						self.scenes[i].front_surface(),
 						SERIAL_COUNTER.next_serial(),
 					);
 				}
@@ -340,8 +343,8 @@ impl App {
 		self.scenes[i].invalidate();
 		if !self.parked.is_empty() {
 			self.restore_windows();
-			self.configure_windows();
 		}
+		self.configure_windows();
 		self.refresh_pointer();
 		if let Some(r) = &mut self.relay {
 			r.hide()
@@ -349,7 +352,11 @@ impl App {
 		if let Some(k) = self.seat.get_keyboard()
 			&& k.current_focus().as_ref() == Some(surface)
 		{
-			let next = self.scenes.iter().find_map(|s| s.mapped.clone());
+			let next = self.scenes[i].front_surface().or_else(|| {
+				self.scenes
+					.iter()
+					.find_map(crate::outputs::Scene::front_surface)
+			});
 			k.set_focus(self, next, SERIAL_COUNTER.next_serial());
 		}
 	}
@@ -404,6 +411,18 @@ impl App {
 				}
 				self.scenes[i].mapped = Some(surface.clone());
 				self.scenes[i].scale.notify(surface);
+				if self.scenes[i].floating {
+					let size = smithay::wayland::shm::with_buffer_contents(&buffer, |_, _, d| {
+						(d.width, d.height)
+					})
+					.ok();
+					self.floating.remember(
+						surface,
+						self.scenes[i].tiles.len(),
+						self.scenes[i].size,
+						size,
+					);
+				}
 				self.configure_windows();
 				self.refresh_pointer();
 				if let Some(k) = self.seat.get_keyboard() {
@@ -557,7 +576,8 @@ mod terminal_test;
 
 impl App {
 	pub fn pointer_motion(&mut self, position: Option<(f64, f64)>, time: u32) {
-		self.route_pointer(position, time, true);
+		let dragging = position.is_some_and(|pos| self.float_motion(pos));
+		self.route_pointer(position, time, !dragging);
 	}
 
 	// Scene changes can move a window under a stationary pointer. Preserve
@@ -616,6 +636,9 @@ impl App {
 		let Some(p) = self.seat.get_pointer() else {
 			return;
 		};
+		if self.standalone && self.float_button(button, pressed) {
+			return;
+		}
 		let state = if pressed {
 			ButtonState::Pressed
 		} else {
@@ -768,6 +791,7 @@ impl App {
 			Action::Run(program, args) => self.shortcuts.launch(program.into(), args),
 			Action::Workspace(nav) => self.navigate(nav),
 			Action::Cycle => self.cycle_window(),
+			Action::ToggleFloating => self.toggle_floating(),
 			Action::Close | Action::Fullscreen => {
 				let Some(focus) = self.seat.get_keyboard().and_then(|k| k.current_focus()) else {
 					return;

@@ -8,6 +8,7 @@ use std::{
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
+	ToggleFloating,
 	Workspace(crate::workspace::Navigation),
 	Close,
 	Fullscreen,
@@ -43,6 +44,7 @@ fn binding(code: u32, mods: ModifiersState, standalone: bool) -> Option<Action> 
 			code as usize - 1,
 		))),
 		(true, false, false, 18) => Some(Run("nautilus", &[])),
+		(true, false, true, 57) => Some(ToggleFloating),
 		(true, false, false, 57) => Some(Run("rshell", &["launcher"])),
 		(false, false, false, 164) => Some(Run("playerctl", &["play-pause"])),
 		(false, false, false, 163) => Some(Run("playerctl", &["next"])),

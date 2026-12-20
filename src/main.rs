@@ -2,6 +2,7 @@ mod clipboard;
 mod damage;
 mod devices;
 mod direct;
+mod floating;
 mod keyboard;
 mod kms;
 mod outputs;

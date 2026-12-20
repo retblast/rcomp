@@ -116,6 +116,18 @@ if test -f /tiles; then
  done
  grep -E 'KMS (tiles uploaded|readback_bytes)' /run/log
  grep -q 'KMS readback_bytes=1919520' /run/log
+ for event in INITIAL:a:30 CYCLE:b:31 MOVE:a:32 RESIZE:a:33 BACK:a:45 FULL:a:47 UNFULL:a:48 TILED:a:46; do
+  stage=${event%%:*}
+  rest=${event#*:}
+  trace=/run/${rest%:*}
+  key=${rest#*:}
+  for i in $(seq 1 80); do grep -q "wl_keyboard.*key(.*, $key, 1)" "$trace" && break; sleep .1; done
+  grep -q "wl_keyboard.*key(.*, $key, 1)" "$trace"
+  sleep .4
+  echo FLOAT_$stage
+ done
+ grep -q 'xdg_toplevel.*configure(64, 48,' /run/a
+ if grep -Eq 'wl_pointer.*button\(.*, (272|273), [01]\)|wl_keyboard.*key\(.*, 57, [01]\)' /run/a /run/b; then exit 1; fi
  for i in $(seq 1 60); do grep -q 'wl_keyboard.*key(.*, 37, 1)' /run/a && break; sleep .1; done
  grep -q 'wl_keyboard.*key(.*, 37, 1)' /run/a
  sleep .4
@@ -358,7 +370,7 @@ echo "Guest diagnostics in $work"
 		-kernel "$kernel/bzImage" -initrd initrd -append 'console=ttyS0 quiet panic=-1' \
 		-monitor stdio < <(
 			if [[ -f root/tiles ]]; then
- for state in TILES_SPLIT TILES_FOCUS TILES_SMALL TILES_GROWN TILES_LEFT_FULL TILES_LEFT_BACK TILES_FULL TILES_RESTORED TILES_SINGLE; do
+ for state in TILES_SPLIT TILES_FOCUS TILES_SMALL TILES_GROWN FLOAT_INITIAL FLOAT_CYCLE FLOAT_MOVE FLOAT_RESIZE FLOAT_BACK FLOAT_FULL FLOAT_UNFULL FLOAT_TILED TILES_LEFT_FULL TILES_LEFT_BACK TILES_FULL TILES_RESTORED TILES_SINGLE; do
   for _ in {1..300}; do
    grep -qs "Power down" console && exit 1
    if grep -qs "$state" console; then
@@ -367,7 +379,19 @@ echo "Guest diagnostics in $work"
      TILES_SPLIT) echo "mouse_move 50 50"; sleep .2; echo "sendkey g" ;;
      TILES_FOCUS) echo "sendkey u" ;;
      TILES_SMALL) echo "sendkey y" ;;
-     TILES_GROWN) echo "sendkey meta_l-f"; sleep .2; echo "sendkey k" ;;
+     TILES_GROWN) echo "sendkey meta_l-shift-spc"; sleep .2; echo "sendkey a" ;;
+     FLOAT_INITIAL) echo "sendkey alt-tab"; sleep .2; echo "sendkey s" ;;
+     FLOAT_CYCLE|FLOAT_MOVE)
+      if [[ $state == FLOAT_CYCLE ]]; then button=1; delta=100; key=d; else button=2; delta=-100; key=f; fi
+      echo "sendkey meta_l 1200"; sleep .15
+      echo "mouse_button $button"; sleep .15
+      for _ in {1..24}; do echo "mouse_move $delta $delta"; sleep .02; done
+      echo "mouse_button 0"; sleep .6; echo "sendkey $key" ;;
+     FLOAT_RESIZE) echo "sendkey ctrl-alt-right"; sleep .4; echo "sendkey ctrl-alt-left"; sleep .4; echo "sendkey x" ;;
+     FLOAT_BACK) echo "sendkey meta_l-f"; sleep .3; echo "sendkey v" ;;
+     FLOAT_FULL) echo "sendkey meta_l-f"; sleep .3; echo "sendkey b" ;;
+     FLOAT_UNFULL) echo "sendkey meta_l-shift-spc"; sleep .3; echo "mouse_move 50 50"; sleep .3; echo "sendkey c" ;;
+     FLOAT_TILED) echo "sendkey meta_l-f"; sleep .2; echo "sendkey k" ;;
      TILES_LEFT_FULL) echo "sendkey meta_l-f"; sleep .2; echo "sendkey l" ;;
      TILES_LEFT_BACK) echo "sendkey alt-tab"; sleep .2; echo "sendkey meta_l-f"; sleep .2; echo "sendkey h" ;;
      TILES_FULL) echo "sendkey meta_l-f"; sleep .2; echo "sendkey j" ;;
@@ -473,6 +497,29 @@ fi
 )
 cat "$work/console"
 if [[ -f "$root/tiles" ]]; then
+ cmp "$work/TILES_SPLIT.ppm" "$work/FLOAT_TILED.ppm"
+ cmp "$work/FLOAT_RESIZE.ppm" "$work/FLOAT_BACK.ppm"
+ cmp "$work/FLOAT_RESIZE.ppm" "$work/FLOAT_UNFULL.ppm"
+ cmp "$work/TILES_SINGLE.ppm" "$work/FLOAT_FULL.ppm"
+ perl -e '
+ for my $file (@ARGV) {
+  open my $fh, "<", $file or die $!;
+  die "floating header" unless <$fh> eq "P6\n" && <$fh> eq "1280 800\n" && <$fh> eq "255\n";
+  local $/;
+  my $rgb=<$fh>;
+  my $expected="\0" x (1280*800*3);
+  my ($x,$y)=$file =~ /MOVE|RESIZE/ ? (947,467) : (27,27);
+  my ($w,$h)=$file =~ /RESIZE/ ? (106,80) : (333,333);
+  my @windows=([80,80,333,333,"\x65\x43\x21"],[$x,$y,$w,$h,"\x12\x34\x56"]);
+  @windows=reverse @windows if $file =~ /CYCLE/;
+  for my $window (@windows) {
+   my ($left,$top,$width,$height,$color)=@$window;
+   for my $row (0..$height-1) {
+    substr($expected,(($top+$row)*1280+$left)*3,$width*3)=$color x $width;
+   }
+  }
+  die "floating pixels $file" unless $expected eq $rgb;
+ }' "$work"/FLOAT_{INITIAL,CYCLE,MOVE,RESIZE}.ppm
  cmp "$work/TILES_SPLIT.ppm" "$work/TILES_FOCUS.ppm"
  cmp "$work/TILES_SPLIT.ppm" "$work/TILES_GROWN.ppm"
  cmp "$work/TILES_SPLIT.ppm" "$work/TILES_LEFT_BACK.ppm"

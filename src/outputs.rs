@@ -14,6 +14,7 @@ pub struct Scene {
 	global: GlobalId,
 	pub scale: Scale,
 	pub size: (i32, i32),
+	pub floating: bool,
 	pub tiles: Vec<(WlSurface, crate::tiling::Rect)>,
 	pub mapped: Option<WlSurface>,
 	pub direct: Option<std::rc::Rc<crate::direct::Frame>>,
@@ -38,6 +39,7 @@ impl Scene {
 			global,
 			scale: Scale::ONE,
 			size: (800, 600),
+			floating: false,
 			tiles: Vec::new(),
 			mapped: None,
 			direct: None,
@@ -77,7 +79,7 @@ impl Scene {
 	pub fn damage_surface(&mut self, surface: &WlSurface) {
 		// An empty list on a dirty scene requests a full repaint. Never narrow
 		// that request when more commits arrive before a pending page flip.
-		if self.tiles.is_empty() || !self.contains(surface) {
+		if self.floating || self.tiles.is_empty() || !self.contains(surface) {
 			self.invalidate();
 			return;
 		}
@@ -86,6 +88,14 @@ impl Scene {
 			self.changed_tiles.push(surface.clone());
 		}
 		self.dirty = true;
+	}
+	pub fn front_surface(&self) -> Option<WlSurface> {
+		if self.floating
+			&& let Some((top, _)) = self.tiles.last()
+		{
+			return Some(top.clone());
+		}
+		self.mapped.clone()
 	}
 	pub fn callbacks(&self) -> FrameCallbacks {
 		let mut callbacks = FrameCallbacks::default();
@@ -163,7 +173,7 @@ impl App {
 			&& let Some(focus) = keyboard.current_focus()
 			&& !self.scenes.iter().any(|s| s.contains(&focus))
 		{
-			let next = self.scenes.iter().find_map(|s| s.mapped.clone());
+			let next = self.scenes.iter().find_map(Scene::front_surface);
 			keyboard.set_focus(self, next, smithay::utils::SERIAL_COUNTER.next_serial());
 		}
 	}
@@ -234,7 +244,7 @@ impl App {
 			};
 			other
 		};
-		let focus = self.scenes[target].mapped.clone();
+		let focus = self.scenes[target].front_surface();
 		keyboard.set_focus(self, focus, smithay::utils::SERIAL_COUNTER.next_serial());
 	}
 }

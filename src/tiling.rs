@@ -83,6 +83,7 @@ impl Scene {
 		}
 		self.tiles
 			.iter()
+			.rev()
 			.find(|(_, r)| r.contains(x - offset, y))
 			.map(|(s, r)| (s.clone(), (offset + f64::from(r.x), f64::from(r.y))))
 	}
@@ -115,8 +116,33 @@ impl App {
 					.iter()
 					.position(|t| t.wl_surface() == surface)
 			});
-			let slots = layout(scene.size, surfaces.len());
-			let next: Vec<_> = surfaces.into_iter().zip(slots).collect();
+			scene.floating = self.strip.floating.contains(&id)
+				&& !scene
+					.mapped
+					.as_ref()
+					.is_some_and(|s| self.fullscreen.contains(s));
+			let next: Vec<_> = if scene.floating {
+				for (index, surface) in surfaces.iter().enumerate() {
+					let frame = if scene.mapped.as_ref() == Some(surface) {
+						scene.frame.as_ref()
+					} else {
+						self.parked
+							.iter()
+							.find(|p| p.surface == *surface)
+							.and_then(|p| p.frame.as_ref())
+					};
+					self.floating.remember(
+						surface,
+						index,
+						scene.size,
+						frame.map(|(w, h, _)| (*w as i32, *h as i32)),
+					);
+				}
+				self.floating.ordered(&surfaces, scene.size)
+			} else {
+				let slots = layout(scene.size, surfaces.len());
+				surfaces.into_iter().zip(slots).collect()
+			};
 			if next == scene.tiles {
 				continue;
 			}
@@ -135,12 +161,17 @@ impl App {
 	}
 	pub fn cycle_tile(&mut self, index: usize) -> bool {
 		let scene = &self.scenes[index];
-		if scene.tiles.is_empty() {
+		if scene.tiles.len() < 2 {
 			return false;
 		}
 		let Some(keyboard) = self.seat.get_keyboard() else {
 			return false;
 		};
+		if scene.floating {
+			let next = scene.tiles[0].0.clone();
+			self.raise_float(&next);
+			return true;
+		}
 		let focus = keyboard.current_focus();
 		let i = scene
 			.tiles

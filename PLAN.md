@@ -280,6 +280,9 @@ The following bindings apply in standalone sessions.
 | Ctrl+Alt+Shift+Left or Right | Move the focused window to the adjacent workspace and follow it. |
 | Super+1 through Super+0 | Align workspace 1 through 10 with the focused output, within the strip limits. |
 | Super+wheel | Slide the strip one step per wheel detent. |
+| Super+Shift+Space | Toggle floating mode for the focused workspace in the default layout. |
+| Super+left mouse drag | Move a floating window within its output. |
+| Super+right mouse drag | Resize a floating window from its lower right corner. |
 | Super+Space | Run `rshell launcher`. |
 | Super+E | Run `nautilus`. |
 | Play, next, previous | Send the corresponding command to `playerctl`. |
@@ -359,5 +362,22 @@ updates upload 40,000 and 160,000 application bytes. The second readback
 covers 620 × 774 pixels instead of the full 1280 × 800 output. These counts
 describe the requested transfers. They do not measure latency or bandwidth.
 
-Damage within a tile, minimum-size negotiation, borders, floating mode
-and interactive split resizing remain open.
+Damage within a tile, tiled minimum-size negotiation, borders and interactive
+split resizing remain open.
+
+### Floating workspaces
+
+Super+Shift+Space changes the mode of one workspace. The mode follows its
+stable identity. New windows inherit the mode. A floating workspace keeps
+the positions and sizes of its windows across workspace switches, fullscreen
+and layout changes. Closing a window discards its geometry. Clicking a
+window raises it. Alt+Tab brings the lowest window to the front.
+
+The initial layout staggers windows by 32 logical pixels. Super+left drag
+moves a window. Super+right drag resizes from the lower right. RComp applies
+the client's size hints within the output bounds. The default drag minimum
+is 64 × 48 logical pixels. Overlapping windows repaint together.
+
+The tiled VM suite checks stacking, movement, resizing, keyboard focus after
+a workspace switch, fullscreen restoration and return to tiling. Cross-output
+dragging, shell drag events and client-initiated move and resize remain open.
