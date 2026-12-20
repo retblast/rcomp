@@ -61,12 +61,16 @@ smithay::delegate_viewporter!(App);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Blit {
+	pub origin: [i32; 2],
+	pub clip: [u32; 2],
 	pub src: [f32; 4],
 	pub dst: [u32; 2],
 }
 impl crate::outputs::Scene {
 	pub fn blit(&self, w: u32, h: u32) -> Option<Blit> {
-		let surface = self.mapped.as_ref()?;
+		self.surface_blit(self.mapped.as_ref()?, w, h)
+	}
+	pub fn surface_blit(&self, surface: &WlSurface, w: u32, h: u32) -> Option<Blit> {
 		with_states(surface, |s| {
 			let scale = s
 				.cached_state
@@ -88,7 +92,12 @@ impl crate::outputs::Scene {
 			let logical = viewport.size().unwrap_or(size);
 			let dst = [logical.w, logical.h]
 				.map(|v| (f64::from(v) * self.scale.factor()).round().max(1.) as u32);
-			(src != [0., 0., w as f32, h as f32] || dst != [w, h]).then_some(Blit { src, dst })
+			(src != [0., 0., w as f32, h as f32] || dst != [w, h]).then_some(Blit {
+				src,
+				dst,
+				origin: [0, 0],
+				clip: dst,
+			})
 		})
 	}
 }

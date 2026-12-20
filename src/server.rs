@@ -177,6 +177,8 @@ pub struct App {
 	pub cursor: smithay::input::pointer::CursorImageStatus,
 	shortcuts: crate::shortcuts::Shortcuts,
 	pub clipboard: crate::clipboard::Clipboard,
+	pub stacked: bool,
+	pub fullscreen: Vec<WlSurface>,
 	pub strip: crate::workspace::Strip,
 	pub parked: Vec<crate::outputs::Parked>,
 	pub scenes: Vec<crate::outputs::Scene>,
@@ -188,7 +190,7 @@ pub struct App {
 	pub dmabuf: smithay::wayland::dmabuf::DmabufState,
 	pub dh: wayland_server::DisplayHandle,
 	compositor_state: CompositorState,
-	xdg_shell_state: XdgShellState,
+	pub(crate) xdg_shell_state: XdgShellState,
 	shm_state: ShmState,
 	seat_state: SeatState<Self>,
 	data_device_state: DataDeviceState,
@@ -215,6 +217,8 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 	let mut state = {
 		App {
 			cursor: smithay::input::pointer::CursorImageStatus::default_named(),
+			stacked: std::env::var("RCOMP_LAYOUT").as_deref() == Ok("stack"),
+			fullscreen: Vec::new(),
 			strip: Default::default(),
 			parked: Vec::new(),
 			shortcuts,
@@ -306,12 +310,26 @@ delegate_data_device!(App);
 
 impl App {
 	fn unmap(&mut self, surface: &WlSurface) {
+		self.fullscreen.retain(|s| s != surface);
+		let i = self.scene_index(surface);
 		let len = self.parked.len();
 		self.parked.retain(|p| p.surface != *surface);
 		if self.parked.len() != len {
 			self.compact_strip();
+			if self.scenes[i].contains(surface) {
+				self.configure_windows();
+				self.refresh_pointer();
+				if let Some(k) = self.seat.get_keyboard()
+					&& k.current_focus().as_ref() == Some(surface)
+				{
+					k.set_focus(
+						self,
+						self.scenes[i].mapped.clone(),
+						SERIAL_COUNTER.next_serial(),
+					);
+				}
+			}
 		}
-		let i = self.scene_index(surface);
 		if self.scenes[i].mapped.as_ref() != Some(surface) {
 			return;
 		}
@@ -354,7 +372,7 @@ impl App {
 					crate::pointer_image::commit(surface, None);
 				}
 				self.unmap(surface);
-			} else if self.scenes[i].mapped.as_ref() == Some(surface) {
+			} else if self.scenes[i].contains(surface) {
 				self.scenes[i].dirty = true;
 			}
 			return;
@@ -366,6 +384,9 @@ impl App {
 			.any(|t| t.wl_surface() == surface);
 		if top {
 			if let Some(hidden) = self.parked.iter_mut().find(|p| p.surface == *surface) {
+				if self.scenes[i].contains(surface) {
+					self.scenes[i].dirty = true;
+				}
 				hidden.direct = crate::direct::Frame::attach(&buffer, plain, &hidden.direct);
 				if hidden.direct.is_none() {
 					hidden.frame = copy_shm(&buffer, hidden.frame.take());
@@ -383,6 +404,7 @@ impl App {
 				}
 				self.scenes[i].mapped = Some(surface.clone());
 				self.scenes[i].scale.notify(surface);
+				self.configure_windows();
 				self.refresh_pointer();
 				if let Some(k) = self.seat.get_keyboard() {
 					k.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
@@ -421,12 +443,20 @@ impl App {
 		);
 		self.configure_windows();
 	}
-	pub(crate) fn configure_windows(&self) {
+	pub(crate) fn configure_windows(&mut self) {
+		self.reflow();
 		for t in self.xdg_shell_state.toplevel_surfaces() {
-			if self.parked.iter().any(|p| p.surface == *t.wl_surface()) {
+			let scene = &self.scenes[self.scene_index(t.wl_surface())];
+			if !scene.contains(t.wl_surface())
+				&& self.parked.iter().any(|p| p.surface == *t.wl_surface())
+			{
 				continue;
 			}
-			let size = self.scenes[self.scene_index(t.wl_surface())].size;
+			let size = scene
+				.tiles
+				.iter()
+				.find(|(s, _)| s == t.wl_surface())
+				.map_or(scene.size, |(_, r)| (r.w, r.h));
 			t.with_pending_state(|s| s.size = Some(size.into()));
 			t.send_pending_configure();
 		}
@@ -549,13 +579,8 @@ impl App {
 			return;
 		};
 		let position = position.map(|(x, y)| (x, y.min(f64::from(self.at_x(x).size.1 - 1))));
-		let focus = position.and_then(|(x, _)| {
-			let scene = self.at_x(x);
-			scene
-				.mapped
-				.clone()
-				.map(|s| (s, (f64::from(scene.output.current_location().x), 0.).into()))
-		});
+		let focus = position
+			.and_then(|(x, y)| self.at_x(x).hit(x, y).map(|(s, origin)| (s, origin.into())));
 		if self.standalone
 			&& follow && let Some(k) = self.seat.get_keyboard()
 			&& let Some((surface, _)) = &focus
@@ -697,8 +722,31 @@ pub(crate) fn copy_shm(
 }
 
 impl App {
-	fn set_fullscreen(&self, top: &ToplevelSurface, enabled: bool) {
-		let size = self.scenes[self.scene_index(top.wl_surface())].size;
+	fn set_fullscreen(&mut self, top: &ToplevelSurface, enabled: bool) {
+		let surface = top.wl_surface();
+		self.fullscreen.retain(|s| s != surface);
+		if enabled {
+			self.fullscreen.push(surface.clone());
+		}
+		let i = self.scene_index(surface);
+		if enabled
+			&& self.scenes[i].contains(surface)
+			&& self.scenes[i].mapped.as_ref() != Some(surface)
+			&& let Some(index) = self.parked.iter().position(|p| p.surface == *surface)
+		{
+			let next = self.parked.remove(index);
+			if let Some(old) = self.scenes[i].park(self.strip.at(i)) {
+				self.parked.push(old);
+			}
+			self.scenes[i].show(next);
+		}
+		self.reflow();
+		self.refresh_pointer();
+		let size = self.scenes[i]
+			.tiles
+			.iter()
+			.find(|(s, _)| s == surface)
+			.map_or(self.scenes[i].size, |(_, r)| (r.w, r.h));
 		top.with_pending_state(|state| {
 			if enabled {
 				state.states.set(xdg_toplevel::State::Fullscreen);
@@ -708,6 +756,7 @@ impl App {
 			state.size = Some(size.into());
 		});
 		top.send_configure();
+		self.configure_windows();
 	}
 	fn perform(&mut self, action: crate::shortcuts::Action) {
 		use crate::shortcuts::Action;
@@ -736,7 +785,7 @@ impl App {
 				} else {
 					let fullscreen = top
 						.with_pending_state(|s| s.states.contains(xdg_toplevel::State::Fullscreen));
-					self.set_fullscreen(top, !fullscreen);
+					self.set_fullscreen(&top.clone(), !fullscreen);
 				}
 			}
 		}

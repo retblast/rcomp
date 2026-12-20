@@ -49,11 +49,18 @@ impl DisplayHead {
 		})
 	}
 
-	pub(super) fn submit(&mut self, card: &Card, app: &mut Scene, stats: bool) -> Result<()> {
+	pub(super) fn submit(
+		&mut self,
+		card: &Card,
+		app: &mut Scene,
+		parked: &mut [crate::outputs::Parked],
+		stats: bool,
+	) -> Result<()> {
 		let refresh = app.dirty || app.direct.is_some();
 		if let Some(frame) = &app.direct {
 			let (w, h) = self.output.mode.size();
-			if self.cursor.overlay.is_none()
+			if app.tiles.is_empty()
+				&& self.cursor.overlay.is_none()
 				&& frame.plain
 				&& app.blit(frame.dma.width(), frame.dma.height()).is_none()
 				&& frame.dma.width() == u32::from(w)
@@ -82,6 +89,9 @@ impl DisplayHead {
 		if stats && !refresh {
 			eprintln!("KMS cursor-only app_upload_bytes=0");
 		}
+		if refresh && !app.tiles.is_empty() {
+			self.renderer.compose_tiles(app, parked);
+		}
 		let (buffer, fb) = &mut self.buffers[self.back];
 		let pitch = buffer.pitch() as usize;
 		self.renderer.render(
@@ -90,7 +100,7 @@ impl DisplayHead {
 			card.map_dumb_buffer(buffer)?.as_mut(),
 			pitch,
 			self.cursor.overlay.as_ref(),
-			refresh,
+			refresh && app.tiles.is_empty(),
 		)?;
 		card.page_flip(self.output.crtc, *fb, PageFlipFlags::EVENT, None)?;
 		self.retired = self.front.take();

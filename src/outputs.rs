@@ -1,4 +1,4 @@
-//! One independently presented surface per output during desktop bring-up.
+//! Output state and workspace buffer ownership.
 use crate::{
 	scale::Scale,
 	server::{App, FrameCallbacks},
@@ -14,6 +14,7 @@ pub struct Scene {
 	global: GlobalId,
 	pub scale: Scale,
 	pub size: (i32, i32),
+	pub tiles: Vec<(WlSurface, crate::tiling::Rect)>,
 	pub mapped: Option<WlSurface>,
 	pub direct: Option<std::rc::Rc<crate::direct::Frame>>,
 	pub frame: Option<(u32, u32, Vec<u8>)>,
@@ -36,6 +37,7 @@ impl Scene {
 			global,
 			scale: Scale::ONE,
 			size: (800, 600),
+			tiles: Vec::new(),
 			mapped: None,
 			direct: None,
 			frame: None,
@@ -68,6 +70,11 @@ impl Scene {
 	}
 	pub fn callbacks(&self) -> FrameCallbacks {
 		let mut callbacks = FrameCallbacks::default();
+		for (s, _) in &self.tiles {
+			if self.mapped.as_ref() != Some(s) {
+				callbacks.collect(s);
+			}
+		}
 		if let Some(surface) = &self.mapped {
 			callbacks.collect(surface);
 		}
@@ -78,7 +85,7 @@ impl App {
 	pub fn scene_index(&self, surface: &WlSurface) -> usize {
 		self.scenes
 			.iter()
-			.position(|s| s.mapped.as_ref() == Some(surface))
+			.position(|s| s.contains(surface))
 			.or_else(|| self.scenes.iter().position(|s| s.mapped.is_none()))
 			.unwrap_or(0)
 	}
@@ -135,10 +142,7 @@ impl App {
 		self.refresh_pointer();
 		if let Some(keyboard) = self.seat.get_keyboard()
 			&& let Some(focus) = keyboard.current_focus()
-			&& !self
-				.scenes
-				.iter()
-				.any(|s| s.mapped.as_ref() == Some(&focus))
+			&& !self.scenes.iter().any(|s| s.contains(&focus))
 		{
 			let next = self.scenes.iter().find_map(|s| s.mapped.clone());
 			keyboard.set_focus(self, next, smithay::utils::SERIAL_COUNTER.next_serial());
@@ -187,6 +191,9 @@ impl App {
 			.as_ref()
 			.map(|s| self.scene_index(s))
 			.unwrap_or_default();
+		if self.cycle_tile(current) {
+			return;
+		}
 		let workspace = self.strip.at(current);
 		let target = if let Some(index) = self.parked.iter().position(|p| p.workspace == workspace)
 		{
@@ -214,7 +221,7 @@ impl App {
 }
 
 impl Scene {
-	fn show(&mut self, window: Parked) {
+	pub(crate) fn show(&mut self, window: Parked) {
 		self.output.enter(&window.surface);
 		self.scale.notify(&window.surface);
 		self.mapped = Some(window.surface);

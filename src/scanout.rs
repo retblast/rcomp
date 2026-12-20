@@ -127,7 +127,9 @@ impl Scanout {
 			let (w, h, _) = &layer.frame;
 			let (x, y) = layer.origin;
 			let blit = crate::scale::Blit {
-				src: [-(x as f32), -(y as f32), *w as f32, *h as f32],
+				src: [0., 0., *w as f32, *h as f32],
+				origin: [x, y],
+				clip: [*w, *h],
 				dst: [*w, *h],
 			};
 			self.overlay
@@ -213,6 +215,56 @@ impl Scanout {
 					},
 				);
 			}
+		}
+	}
+}
+
+impl Scanout {
+	pub fn compose_tiles(
+		&mut self,
+		scene: &crate::outputs::Scene,
+		parked: &mut [crate::outputs::Parked],
+	) {
+		self.upload(None, None);
+		let physical = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
+		for (surface, rect) in &scene.tiles {
+			let frame = if scene.mapped.as_ref() == Some(surface) {
+				scene.frame.as_ref()
+			} else if let Some(window) = parked.iter_mut().find(|w| w.surface == *surface) {
+				if let Some(direct) = window.direct.take() {
+					window.frame = match direct.copy() {
+						Ok(frame) => Some(frame),
+						Err(err) => {
+							eprintln!("Tile DMA-BUF read failed: {err}");
+							None
+						}
+					};
+				}
+				window.frame.as_ref()
+			} else {
+				None
+			};
+			let Some(frame) = frame else {
+				continue;
+			};
+			let (w, h, _) = frame;
+			let mut blit = scene
+				.surface_blit(surface, *w, *h)
+				.unwrap_or(crate::scale::Blit {
+					src: [0., 0., *w as f32, *h as f32],
+					dst: [*w, *h],
+					origin: [0, 0],
+					clip: [*w, *h],
+				});
+			let (x, y) = (physical(rect.x), physical(rect.y));
+			blit.origin = [x, y];
+			blit.clip = [
+				(physical(rect.x + rect.w) - x) as u32,
+				(physical(rect.y + rect.h) - y) as u32,
+			];
+			self.overlay
+				.get_or_insert_with(|| blit::Scaler::new(&self.device, true))
+				.draw(&self.device, &self.queue, &self.image, frame, blit);
 		}
 	}
 }

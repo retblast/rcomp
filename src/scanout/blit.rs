@@ -116,7 +116,10 @@ impl Scaler {
 		);
 		let [x, y, width, height] = blit.src;
 		let [dw, dh] = blit.dst;
-		let values = [x, y, width / dw as f32, height / dh as f32].map(f32::to_ne_bytes);
+		let [left, top] = blit.origin.map(i64::from);
+		let dx = width / dw as f32;
+		let dy = height / dh as f32;
+		let values = [x - left as f32 * dx, y - top as f32 * dy, dx, dy].map(f32::to_ne_bytes);
 		queue.write_buffer(&self.uniform, 0, values.as_flattened());
 		let mut encoder = device.create_command_encoder(&Default::default());
 		let view = target.create_view(&Default::default());
@@ -139,15 +142,10 @@ impl Scaler {
 			});
 			pass.set_pipeline(&self.pipeline);
 			pass.set_bind_group(0, &*group, &[]);
-			let (left, top) = if self.overlay {
-				(-x as i64, -y as i64)
-			} else {
-				(0, 0)
-			};
 			let x0 = left.max(0);
 			let y0 = top.max(0);
-			let x1 = (left + i64::from(dw)).min(i64::from(target.width()));
-			let y1 = (top + i64::from(dh)).min(i64::from(target.height()));
+			let x1 = (left + i64::from(dw.min(blit.clip[0]))).min(i64::from(target.width()));
+			let y1 = (top + i64::from(dh.min(blit.clip[1]))).min(i64::from(target.height()));
 			if x0 >= x1 || y0 >= y1 {
 				return;
 			}

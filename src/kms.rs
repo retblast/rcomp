@@ -137,9 +137,10 @@ impl DisplayHead {
 		let mut renderer = Scanout::new(size.0, size.1)?;
 		let mut buffers = [card.buffer(size)?, card.buffer(size)?];
 		let pitch = buffers[0].0.pitch() as usize;
+		let initial = app.frame.as_ref().filter(|_| app.tiles.is_empty());
 		renderer.render(
-			app.frame.as_ref(),
-			app.frame.as_ref().and_then(|(w, h, _)| app.blit(*w, *h)),
+			initial,
+			initial.and_then(|(w, h, _)| app.blit(*w, *h)),
 			card.map_dumb_buffer(&mut buffers[0].0)?.as_mut(),
 			pitch,
 			None,
@@ -386,7 +387,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 				head.cursor
 					.update(&card, &head.output, scene, &pointer, stats);
 				if (scene.dirty || head.cursor.dirty) && head.pending.is_none() {
-					head.submit(&card, scene, stats)?;
+					head.submit(&card, scene, &mut app.parked, stats)?;
 					head.pending = Some(scene.callbacks());
 					scene.dirty = false;
 					head.cursor.dirty = false;

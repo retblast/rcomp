@@ -79,6 +79,11 @@ impl Strip {
 impl App {
 	pub fn park_visible(&mut self) {
 		for (index, scene) in self.scenes.iter_mut().enumerate() {
+			for (surface, _) in scene.tiles.drain(..) {
+				if scene.mapped.as_ref() != Some(&surface) {
+					scene.output.leave(&surface);
+				}
+			}
 			if let Some(window) = scene.park(self.strip.at(index)) {
 				self.parked.push(window);
 				scene.dirty = true;
@@ -132,7 +137,15 @@ impl App {
 			}
 			destination = next - base;
 			self.scenes[output].dirty = true;
-			self.scenes[output].park(self.strip.at(output))
+			if let Some(i) = self
+				.parked
+				.iter()
+				.position(|p| Some(&p.surface) == focus.as_ref())
+			{
+				Some(self.parked.remove(i))
+			} else {
+				self.scenes[output].park(self.strip.at(output))
+			}
 		} else {
 			if base == self.strip.base {
 				return;

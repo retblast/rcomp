@@ -241,7 +241,7 @@ after resume. The nested backend leaves VT control to the host.
 The standalone backend listens for DRM changes through udev and probes the
 card again on session resume. Outputs form a horizontal row in logical
 coordinates, with the external 5/3 display first and the laptop on the right.
-Each output can show one toplevel. New windows fill empty outputs first.
+New windows fill empty outputs first. Further windows share a tiled output.
 Each window retains its workspace when another window covers it or a display
 disconnects. Returning displays show the next workspaces in strip order.
 The current implementation rebuilds all scanout buffers on topology changes.
@@ -259,8 +259,8 @@ the second display and compares the images after reconnection.
 For these tests, comma-separated `RCOMP_SCALE_120` values select scales by
 one-based DRM interface number. A single value applies to all connectors.
 
-Physical seat access, logind, physical cable hotplug, multiple windows on
-one output, Vulkan DMA-BUF image import and HDR remain open.
+Physical seat access, logind, physical cable hotplug, Vulkan DMA-BUF image
+import and HDR remain open.
 
 ## 10. Application shortcuts
 
@@ -269,7 +269,7 @@ to an executable name or path to select another terminal. The launcher
 passes RComp's own Wayland socket and runs the executable directly. Use an
 executable wrapper if the terminal needs arguments. Super+Q requests a
 graceful close from the focused toplevel. Super+F toggles the XDG fullscreen
-state. Both states currently use the full output area.
+state. A fullscreen tile takes the whole output until it returns to the split.
 
 The following bindings apply in standalone sessions.
 
@@ -330,5 +330,24 @@ uses stable identities, so renumbering keeps the window stacks intact.
 The VM checks both displays after a slide, a jump to the trailing limit,
 a return to workspace 1 and a window move in each direction. It also checks
 keyboard focus and shortcut suppression. The strip currently switches
-immediately. Touchpad animation, shell events and multiple visible tiles
-per workspace remain open.
+immediately. Touchpad animation and shell events remain open.
+
+### Standalone tiling
+
+The standalone default splits the last tile along its longer axis. Multiple
+windows use eight logical pixels of outer space and four on each side of a
+split. A single window gets the whole work area. Each tile supplies the XDG
+configure size, pointer origin and Vulkan clip rectangle. Alt+Tab cycles
+focus without rearranging the tiles. Super+F isolates the selected tile and
+restores the split on exit. Set `RCOMP_LAYOUT=stack` to show one window at a
+time instead.
+
+Run `RCOMP_TEST_TILES=1 scripts/test-kms` for the default layout at 5/3 scale.
+The VM checks both configure sizes, pointer focus, keyboard cycling, both
+fullscreen orders and closing a tile. The fixed-size clients keep their
+200 × 200 logical buffers. The test checks placement without stretching.
+The standard strip and stationary-click suite selects the stacked layout.
+
+Tiled frames still take the Vulkan staging path and redraw all tiles on
+updates. Per-tile damage, minimum-size negotiation, borders, floating mode
+and interactive split resizing remain open.
