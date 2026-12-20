@@ -141,7 +141,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	if let Some(color) = std::env::args().nth(1) {
 		let seat: wl_seat::WlSeat = globals.bind(q, 5..=5, ())?;
 		let _keyboard = seat.get_keyboard(q, ());
-		let _pointer = seat.get_pointer(q, ());
+		let _pointer = seat.get_pointer(
+			q,
+			std::env::args().nth(2).as_deref() == Some("--hide-cursor"),
+		);
 		for global in globals
 			.contents()
 			.clone_list()
@@ -272,7 +275,21 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_shm_pool};
 delegate_noop!(State: ignore wl_seat::WlSeat);
 delegate_noop!(State: ignore wl_keyboard::WlKeyboard);
-delegate_noop!(State: ignore wl_pointer::WlPointer);
 delegate_noop!(State: ignore wl_output::WlOutput);
 delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
+
+impl Dispatch<wl_pointer::WlPointer, bool> for State {
+	fn event(
+		_: &mut Self,
+		pointer: &wl_pointer::WlPointer,
+		event: wl_pointer::Event,
+		hide: &bool,
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		if *hide && let wl_pointer::Event::Enter { serial, .. } = event {
+			pointer.set_cursor(serial, None, 0, 0);
+		}
+	}
+}

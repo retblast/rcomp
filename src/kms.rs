@@ -1,4 +1,5 @@
 //! Multi-output DRM backend. The caller supplies a dedicated seat device.
+mod cursor;
 mod prime;
 mod routes;
 use crate::{Result, scanout::Scanout, server};
@@ -118,6 +119,7 @@ impl Card {
 }
 
 struct DisplayHead {
+	cursor: cursor::Cursor,
 	pending: Option<server::FrameCallbacks>,
 	front: Option<prime::ScanoutBuffer>,
 	retired: Option<prime::ScanoutBuffer>,
@@ -142,6 +144,7 @@ impl DisplayHead {
 			pitch,
 		)?;
 		let head = Self {
+			cursor: cursor::Cursor::default(),
 			pending: None,
 			front: None,
 			retired: None,
@@ -172,6 +175,7 @@ impl DisplayHead {
 	}
 
 	fn disable(mut self, card: &Card) -> Result<()> {
+		self.cursor.disable(card, self.output.crtc)?;
 		card.set_crtc(self.output.crtc, None, (0, 0), &[], None)?;
 		self.retire(card)?;
 		if let Some(front) = self.front.take() {
@@ -313,6 +317,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 				for head in &mut heads {
 					if !replace {
 						head.restore(&card)?;
+						head.cursor.invalidate();
 						head.retire(&card)?;
 					}
 					if let Some(callbacks) = head.pending.take() {
@@ -361,7 +366,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 		}
 		display.flush_clients()?;
 		if active {
+			let pointer = (!app.cursor_hidden).then(|| app.pointer_position());
 			for (head, scene) in heads.iter_mut().zip(&mut app.scenes) {
+				head.cursor
+					.update(&card, &head.output, scene, pointer, stats);
 				if scene.dirty && head.pending.is_none() {
 					head.submit(&card, scene, stats)?;
 					head.pending = Some(scene.callbacks());

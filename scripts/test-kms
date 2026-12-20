@@ -71,7 +71,7 @@ echo off > "$connector"
 cat >/bin/terminal-probe <<'APP'
 #!/bin/sh
 export WAYLAND_DEBUG=client
-exec scanout_probe ff13579b 2>/run/launched
+exec scanout_probe ff13579b --hide-cursor 2>/run/launched
 APP
 chmod +x /bin/terminal-probe
 export RCOMP_TERMINAL=/bin/terminal-probe
@@ -142,6 +142,7 @@ if grep -Eq 'wl_keyboard.*\.key\(.*, 46, [01]\)' /run/wire; then exit 1; fi
 grep -Eq 'wl_keyboard.*\.key\(.*, 32, 1\)' /run/wire
 grep -Eq 'wl_keyboard.*\.key\(.*, 32, 0\)' /run/wire
 if grep -Eq 'wl_keyboard.*\.key\(.*, 60, [01]\)' /run/wire; then exit 1; fi
+sed -n '/session resumed/,$p' /run/log | grep -q "cursor Virtual-1 visible=true"
 echo VT_OK
 echo off > "$connector"
 echo change > /sys/class/drm/card0/uevent
@@ -165,24 +166,29 @@ echo LAUNCH_WINDOW
 for i in $(seq 1 80); do grep -qs 'wl_keyboard.*enter(' /run/launched && break; sleep .1; done
 grep -q 'wl_keyboard.*enter(' /run/launched
 sleep .5
+cursor_is() { grep "cursor Virtual-$1 " /run/log | tail -1 | grep -q "visible=$2"; }
+cursor_is 1 false
 echo SECOND_WINDOW
 for i in $(seq 1 50); do grep -q "wl_pointer.*button(.*, 272, 0)" /run/launched && break; sleep .05; done
 grep -q "wl_pointer.*button(.*, 272, 0)" /run/launched
 for i in $(seq 1 60); do grep -q 'wl_keyboard.*leave(' /run/launched && break; sleep .1; done
 grep -q 'wl_keyboard.*leave(' /run/launched
 sleep .5
+cursor_is 1 true
 echo FIRST_AGAIN
 for i in $(seq 1 50); do grep -q "wl_pointer.*button(.*, 272, 0)" /run/base && break; sleep .05; done
 grep -q "wl_pointer.*button(.*, 272, 0)" /run/base
 for i in $(seq 1 60); do [ "$(grep -c 'wl_keyboard.*enter(' /run/launched)" -ge 2 ] && break; sleep .1; done
 [ "$(grep -c 'wl_keyboard.*enter(' /run/launched)" -ge 2 ]
 sleep .5
+cursor_is 1 false
 echo SECOND_AGAIN
 for i in $(seq 1 60); do grep -q 'xdg_toplevel.*close(' /run/launched && break; sleep .1; done
 grep -q 'xdg_toplevel.*close(' /run/launched
 if grep -Eq 'wl_keyboard.*\.key\(.*, (15|16|88), [01]\)' /run/launched /run/base; then exit 1; fi
 kill -0 "$client"
 sleep .5
+cursor_is 1 true
 echo AFTER_CLOSE
 sleep .4
 for trace in base launched; do
@@ -221,11 +227,15 @@ echo BOTH_VISIBLE
 for i in $(seq 1 60); do grep -Eq 'wl_keyboard.*\.key\(.*, 18, 1\)' /run/right && break; sleep .1; done
 grep -Eq 'wl_pointer.*\.enter\(' /run/right
 grep -Eq 'wl_keyboard.*\.key\(.*, 18, 1\)' /run/right
+cursor_is 1 false
+cursor_is 2 true
 echo RETURN_LEFT
 for i in $(seq 1 60); do grep -Eq 'wl_keyboard.*\.key\(.*, 33, 1\)' /run/left && break; sleep .1; done
 grep -Eq 'wl_pointer.*\.enter\(' /run/left
 grep -Eq 'wl_keyboard.*\.key\(.*, 33, 1\)' /run/left
 if grep -Eq 'wl_keyboard.*\.key\(.*, 18, 1\)' /run/left || grep -Eq 'wl_keyboard.*\.key\(.*, 33, 1\)' /run/right; then exit 1; fi
+cursor_is 1 true
+cursor_is 2 false
 echo CROSSING_OK
 echo off > "$second"
 echo change > /sys/class/drm/card0/uevent
@@ -240,6 +250,8 @@ for i in $(seq 1 60); do [ "$(grep -c 'KMS active' /run/log)" -ge 7 ] && break; 
 kill -0 "$left"
 kill -0 "$right"
 sleep 1
+if grep -q "hardware cursor unavailable" /run/log; then cat /run/log; exit 1; fi
+echo CURSOR_OK
 echo BOTH_RESTORED
 sleep 1
 GUEST
@@ -320,6 +332,7 @@ grep -q "INPUT_OK" "$work/console"
 grep -q "LAYOUT_OK" "$work/console"
 grep -q "HOTPLUG_OK" "$work/console"
 grep -q "VT_OK" "$work/console"
+grep -q CURSOR_OK "$work/console"
 grep -q "HEADLESS_OK" "$work/console"
 cmp "$work/CLIENT_VISIBLE.ppm" "$work/VISIBLE_AGAIN.ppm"
 cmp "$work/CLIENT_VISIBLE.ppm" "$work/DISPLAY_RESTORED.ppm"

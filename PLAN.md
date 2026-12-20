@@ -289,3 +289,15 @@ The VM clicks without moving the pointer after launch, both switches and close.
 It checks each client for two button presses and two releases.
 It uses a stub to verify the RShell command and socket. Running RShell itself
 and testing the hardware controls still require a complete session.
+
+### Standalone pointer
+
+The legacy KMS backend uses a 64 × 64 ARGB hardware cursor on each active
+display. The default arrow scales from 24 logical pixels. Pointer motion
+updates the cursor position without submitting a primary frame. A client can
+hide the pointer. Other cursor requests currently use the default arrow.
+
+The VM checks visibility after VT resume, application switches, close and
+crossing between displays. The backend logs a driver rejection and keeps the
+session running. A software fallback and client-provided images are still
+needed before the standalone desktop acceptance test.

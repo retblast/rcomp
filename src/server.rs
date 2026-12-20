@@ -164,8 +164,9 @@ impl SeatHandler for App {
 	fn cursor_image(
 		&mut self,
 		_seat: &Seat<Self>,
-		_image: smithay::input::pointer::CursorImageStatus,
+		image: smithay::input::pointer::CursorImageStatus,
 	) {
+		self.cursor_hidden = matches!(image, smithay::input::pointer::CursorImageStatus::Hidden);
 	}
 }
 
@@ -173,6 +174,7 @@ use smithay::output::Mode;
 impl smithay::wayland::output::OutputHandler for App {}
 smithay::delegate_output!(App);
 pub struct App {
+	pub cursor_hidden: bool,
 	shortcuts: crate::shortcuts::Shortcuts,
 	pub clipboard: crate::clipboard::Clipboard,
 	pub parked: Vec<crate::outputs::Parked>,
@@ -211,6 +213,7 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 	let primary_selection = PrimarySelectionState::new::<App>(&dh);
 	let mut state = {
 		App {
+			cursor_hidden: false,
 			parked: Vec::new(),
 			shortcuts,
 			scenes,
