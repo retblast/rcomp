@@ -175,7 +175,6 @@ pub fn run(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
 	let manager = globals.bind::<ExtSessionLockManagerV1, _, _>(&qh, 1..=1, ())?;
 	let compositor = globals.bind::<wl_compositor::WlCompositor, _, _>(&qh, 1..=6, ())?;
 	let shm = globals.bind::<wl_shm::WlShm, _, _>(&qh, 1..=1, ())?;
-	let output = globals.bind::<wl_output::WlOutput, _, _>(&qh, 1..=4, ())?;
 	let _seat = globals.bind::<wl_seat::WlSeat, _, _>(&qh, 1..=8, ())?;
 	let mut state = State::default();
 
@@ -195,13 +194,20 @@ pub fn run(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
 		return Err("timed out waiting for finished".into());
 	}
 
-	let color = u32::from_str_radix(mode, 16)?;
 	while !state.locked {
 		if state.finished {
 			return Err("lock unexpectedly finished".into());
 		}
 		queue.blocking_dispatch(&mut state)?;
 	}
+	if mode == "headless" {
+		lock.unlock_and_destroy();
+		queue.roundtrip(&mut state)?;
+		eprintln!("LOCK_HEADLESS_OK");
+		return Ok(());
+	}
+	let color = u32::from_str_radix(mode, 16)?;
+	let output = globals.bind::<wl_output::WlOutput, _, _>(&qh, 1..=4, ())?;
 	let surface = compositor.create_surface(&qh, ());
 	let role = lock.get_lock_surface(&surface, &output, &qh, ());
 	while state.configured.is_none() {

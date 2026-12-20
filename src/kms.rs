@@ -118,9 +118,14 @@ impl Card {
 	}
 }
 
+struct PendingFlip {
+	callbacks: server::FrameCallbacks,
+	lock_epoch: Option<u64>,
+}
+
 struct DisplayHead {
 	cursor: cursor::Cursor,
-	pending: Option<server::FrameCallbacks>,
+	pending: Option<PendingFlip>,
 	front: Option<prime::ScanoutBuffer>,
 	retired: Option<prime::ScanoutBuffer>,
 	output: Output,
@@ -130,14 +135,22 @@ struct DisplayHead {
 }
 
 impl DisplayHead {
-	fn enable(card: &Card, output: Output, app: &mut crate::outputs::Scene) -> Result<Self> {
+	fn enable(
+		card: &Card,
+		output: Output,
+		app: &mut crate::outputs::Scene,
+		locked: bool,
+	) -> Result<Self> {
 		let (w, h) = output.mode.size();
 		let size = (u32::from(w), u32::from(h));
 		app.scale = output.scale;
 		let mut renderer = Scanout::new(size.0, size.1)?;
 		let mut buffers = [card.buffer(size)?, card.buffer(size)?];
 		let pitch = buffers[0].0.pitch() as usize;
-		let initial = app.frame.as_ref().filter(|_| app.tiles.is_empty());
+		let initial = app
+			.frame
+			.as_ref()
+			.filter(|_| !locked && app.tiles.is_empty());
 		renderer.render(
 			initial,
 			initial.and_then(|(w, h, _)| app.blit(*w, *h)),
@@ -209,10 +222,11 @@ fn enable(card: &Card, outputs: Vec<Output>, app: &mut server::App) -> Result<Ve
 	if outputs.is_empty() {
 		eprintln!("KMS waiting for display");
 	}
+	let locked = app.is_locked();
 	outputs
 		.into_iter()
 		.zip(&mut app.scenes)
-		.map(|(output, scene)| DisplayHead::enable(card, output, scene))
+		.map(|(output, scene)| DisplayHead::enable(card, output, scene, locked))
 		.collect()
 }
 
@@ -347,8 +361,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						head.cursor.invalidate();
 						head.retire(&card)?;
 					}
-					if let Some(callbacks) = head.pending.take() {
-						callbacks.complete(start.elapsed().as_millis() as u32);
+					if let Some(flip_data) = head.pending.take() {
+						flip_data
+							.callbacks
+							.complete(start.elapsed().as_millis() as u32);
 						drain = true;
 					}
 				}
@@ -376,11 +392,13 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						.iter_mut()
 						.enumerate()
 						.find(|(_, h)| h.output.crtc == flip.crtc)
-					&& let Some(callbacks) = head.pending.take()
+					&& let Some(flip_data) = head.pending.take()
 				{
 					head.retire(&card)?;
-					callbacks.complete(start.elapsed().as_millis() as u32);
-					app.lock.mark_presented(index);
+					flip_data
+						.callbacks
+						.complete(start.elapsed().as_millis() as u32);
+					app.lock.mark_presented(index, flip_data.lock_epoch);
 					app.lock.confirm_if_ready();
 					if stats {
 						eprintln!("KMS flip complete sequence={}", flip.frame);
@@ -429,12 +447,14 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				}
 			}
 		}
+		if active && heads.is_empty() && app.lock.pending_epoch().is_some() {
+			// The headless placeholder scene never receives a page flip.
+			app.lock.resize_outputs(0);
+			app.lock.confirm_if_ready();
+		}
 		display.flush_clients()?;
 		if let Err(error) = feed.publish(&app, heads.len(), incoming) {
 			eprintln!("Shell snapshot failed: {error}");
-		}
-		if active && heads.is_empty() {
-			app.lock.confirm_if_ready();
 		}
 		if active {
 			let pointer = crate::pointer_image::Pointer::new(&app.cursor, app.pointer_position());
@@ -478,7 +498,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					if let Some(Some(entry)) = lock_view {
 						callbacks.collect(&entry.surface);
 					}
-					head.pending = Some(callbacks);
+					head.pending = Some(PendingFlip {
+						callbacks,
+						lock_epoch: app.lock.pending_epoch(),
+					});
 					scene.dirty = false;
 					scene.changed_tiles.clear();
 					head.cursor.dirty = false;

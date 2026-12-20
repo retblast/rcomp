@@ -660,7 +660,8 @@ Standalone sessions advertise `ext-session-lock-v1`. When a client requests a
 lock, RComp cancels active gestures, drags, and popups, clears focus from
 applications and panels, disables direct scanout, and invalidates every output.
 It sends `locked` only after each active output has presented a cleared or lock
-frame (or immediately when headless).
+frame (or immediately when headless). A pending desktop flip cannot confirm
+a new lock. Newly connected outputs start blank while locked.
 
 A second lock request while locked receives `finished`. While locked,
 compositor shortcuts, gestures, and IPC workspace or window actions are blocked.
@@ -668,7 +669,7 @@ Keyboard and pointer events reach only the lock surface for that output. If the
 locking client exits without unlocking, the session stays locked and outputs
 render solid black until unlocked by a new session state.
 
-Run `RCOMP_TEST_LOCK=1 scripts/test-kms` to verify lock confirmation, second
+Run `RCOMP_TEST_LOCK=1 scripts/test-kms` to verify headless and active lock confirmation, second
 lock rejection, isolated keyboard routing, exact `#00aa00` lock pixels, exact
 pixel and focus restoration after unlock, and pure-black output after killing
 the locking client.

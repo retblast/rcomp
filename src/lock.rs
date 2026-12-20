@@ -38,6 +38,7 @@ pub enum Phase {
 pub struct Lock {
 	pub manager: SessionLockManagerState,
 	pub phase: Phase,
+	epoch: u64,
 	pub surfaces: Vec<Entry>,
 }
 
@@ -47,6 +48,7 @@ impl Lock {
 		Self {
 			manager,
 			phase: Phase::Unlocked,
+			epoch: 0,
 			surfaces: Vec::new(),
 		}
 	}
@@ -60,6 +62,7 @@ impl Lock {
 			return false;
 		}
 		self.surfaces.clear();
+		self.epoch = self.epoch.wrapping_add(1);
 		self.phase = Phase::Locking {
 			locker,
 			presented: vec![false; output_count],
@@ -69,11 +72,16 @@ impl Lock {
 	/// Resize the pending confirmation mask when outputs connect or disconnect.
 	pub fn resize_outputs(&mut self, output_count: usize) {
 		if let Phase::Locking { presented, .. } = &mut self.phase {
+			presented.clear();
 			presented.resize(output_count, false);
 		}
 	}
-	pub fn mark_presented(&mut self, index: usize) {
-		if let Phase::Locking { presented, .. } = &mut self.phase
+	pub fn pending_epoch(&self) -> Option<u64> {
+		matches!(self.phase, Phase::Locking { .. }).then_some(self.epoch)
+	}
+	pub fn mark_presented(&mut self, index: usize, submitted: Option<u64>) {
+		if submitted == Some(self.epoch)
+			&& let Phase::Locking { presented, .. } = &mut self.phase
 			&& let Some(slot) = presented.get_mut(index)
 		{
 			*slot = true;

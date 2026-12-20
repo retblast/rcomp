@@ -151,6 +151,11 @@ if test -f /session; then
  first=$(sed -n '1s/.*"workspaces":\[{"id":\([0-9]*\).*/\1/p' /run/snapshots)
  reject_action "$generation" "$first" 40 inactive
 fi
+if test -f /lock; then
+ timeout 8 scanout_probe --lock headless 2>/run/headless
+ grep -q LOCK_HEADLESS_OK /run/headless
+ echo LOCK_HEADLESS_OK
+fi
 echo HEADLESS_OK
 echo detect > "$connector"
 echo change > /sys/class/drm/card0/uevent
@@ -1390,6 +1395,7 @@ if [[ -f "$root/toplevel_popup" ]]; then
  exit 0
 fi
 if [[ -f "$root/lock" ]]; then
+ grep -q LOCK_HEADLESS_OK "$work/console"
  grep -q LOCK_OK "$work/console"
  cmp "$work/LOCK_APP.ppm" "$work/LOCK_RESTORED.ppm"
  perl -e '
