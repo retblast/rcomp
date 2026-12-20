@@ -115,7 +115,7 @@ The second smoke test uses a local build of the sibling terminal.
 
 ```sh
 nix-shell --run 'cargo build --locked && scripts/smoke'
-nix-shell --run 'RCOMP_REQUIRE_RELAY=1 scripts/smoke ../rterm/target/debug/rterm'
+nix-shell --run 'scripts/test-relay'
 nix-shell --run scripts/test-terminal
 ```
 
