@@ -485,6 +485,9 @@ if test -f /idle; then
  grep -q IDLE_RESUMED /run/idle
  wait "$probe"
  grep -q IDLE_OK /run/idle
+ timeout 8 scanout_probe --inhibit 2>>/run/idle
+ grep -q INHIBIT_OK /run/idle
+ echo INHIBIT_OK
  kill -0 "$server"
  echo IDLE_OK
  sleep .4
@@ -1358,6 +1361,7 @@ if [[ -f "$root/management" ]]; then
  exit 0
 fi
 if [[ -f "$root/idle" ]]; then
+ grep -q INHIBIT_OK "$work/console"
  grep -q IDLE_OK "$work/console"
  exit 0
 fi

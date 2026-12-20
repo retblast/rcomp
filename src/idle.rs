@@ -27,9 +27,21 @@ struct Entry<T> {
 	ignore_inhibitor: bool,
 }
 
+impl<T> Entry<T> {
+	fn deadline(&self, activity: Instant, input: Instant) -> Instant {
+		let start = if self.ignore_inhibitor {
+			input
+		} else {
+			activity
+		};
+		start + self.timeout
+	}
+}
+
 /// Protocol-independent idle bookkeeping. `T` is the notification handle.
 pub struct Tracker<T> {
 	last_activity: Instant,
+	last_input: Instant,
 	entries: Vec<Entry<T>>,
 }
 
@@ -37,6 +49,7 @@ impl<T> Tracker<T> {
 	pub fn new(now: Instant) -> Self {
 		Self {
 			last_activity: now,
+			last_input: now,
 			entries: Vec::new(),
 		}
 	}
@@ -64,7 +77,10 @@ impl<T> Tracker<T> {
 		self.entries
 			.iter()
 			.filter(|e| !e.idle && (!inhibited || e.ignore_inhibitor))
-			.map(|e| (self.last_activity + e.timeout).saturating_duration_since(now))
+			.map(|e| {
+				e.deadline(self.last_activity, self.last_input)
+					.saturating_duration_since(now)
+			})
 			.min()
 	}
 	/// Mark every entry whose timeout has passed and report it once.
@@ -73,9 +89,11 @@ impl<T> Tracker<T> {
 		self.tick_with_inhibit(now, false, idled);
 	}
 	pub fn tick_with_inhibit(&mut self, now: Instant, inhibited: bool, mut idled: impl FnMut(&T)) {
-		let idle_for = now.saturating_duration_since(self.last_activity);
 		for entry in &mut self.entries {
-			if !entry.idle && (!inhibited || entry.ignore_inhibitor) && idle_for >= entry.timeout {
+			if !entry.idle
+				&& (!inhibited || entry.ignore_inhibitor)
+				&& now >= entry.deadline(self.last_activity, self.last_input)
+			{
 				entry.idle = true;
 				idled(&entry.resource);
 			}
@@ -84,6 +102,7 @@ impl<T> Tracker<T> {
 	/// Record user input and report entries that were idle.
 	pub fn activity(&mut self, now: Instant, mut resumed: impl FnMut(&T)) {
 		self.last_activity = now;
+		self.last_input = now;
 		for entry in &mut self.entries {
 			if entry.idle {
 				entry.idle = false;
@@ -107,18 +126,23 @@ impl Idle {
 			inhibitors: Vec::new(),
 		}
 	}
-	fn is_inhibited(&mut self) -> bool {
-		self.inhibitors.retain(|(_, surface)| surface.is_alive());
+	fn retain_inhibitors(&mut self, keep: impl Fn(&ObjectId) -> bool) -> bool {
+		let had_inhibitor = !self.inhibitors.is_empty();
+		self.inhibitors
+			.retain(|(id, surface)| keep(id) && surface.is_alive());
+		if had_inhibitor && self.inhibitors.is_empty() {
+			self.tracker.last_activity = Instant::now();
+		}
 		!self.inhibitors.is_empty()
 	}
 	pub fn timeout(&mut self, now: Instant) -> Option<Duration> {
 		self.tracker.retain(Resource::is_alive);
-		let inhibited = self.is_inhibited();
+		let inhibited = self.retain_inhibitors(|_| true);
 		self.tracker.timeout_with_inhibit(now, inhibited)
 	}
 	pub fn tick(&mut self, now: Instant) {
 		self.tracker.retain(Resource::is_alive);
-		let inhibited = self.is_inhibited();
+		let inhibited = self.retain_inhibitors(|_| true);
 		self.tracker
 			.tick_with_inhibit(now, inhibited, |n| n.idled());
 	}
@@ -129,12 +153,7 @@ impl Idle {
 		self.tracker.retain(|n| n.id() != *id);
 	}
 	fn drop_inhibitor(&mut self, id: &ObjectId) {
-		let was = self.is_inhibited();
-		self.inhibitors.retain(|(item, _)| item != id);
-		if was && !self.is_inhibited() {
-			// Start a fresh idle window after inhibition ends.
-			self.tracker.last_activity = Instant::now();
-		}
+		self.retain_inhibitors(|item| item != id);
 	}
 }
 
@@ -355,6 +374,20 @@ mod tests {
 		assert_eq!(seen, vec![2, 1]);
 	}
 
+	#[test]
+	fn test_idle_inhibitor_release_preserves_pending_input_deadline() {
+		let t = base();
+		let mut tracker = Tracker::new(t);
+		tracker.add(1, ms(100));
+		tracker.add_with_policy(2, ms(200), true);
+		tracker.last_activity = t + ms(150);
+		assert_eq!(tracker.timeout(t + ms(150)), Some(ms(50)));
+		let mut seen = Vec::new();
+		tracker.tick(t + ms(200), |id| seen.push(*id));
+		assert_eq!(seen, [2]);
+		tracker.tick(t + ms(250), |id| seen.push(*id));
+		assert_eq!(seen, [2, 1]);
+	}
 	#[test]
 	fn test_idle_inhibitor_timeout_none_when_all_inhibited() {
 		let t0 = base();

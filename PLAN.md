@@ -682,8 +682,12 @@ wake. With no pending notification, there is no extra wakeup.
 Standalone sessions also advertise `zwp_idle_inhibit_manager_v1` version 1.
 While any inhibitor with a live surface is active, `get_idle_notification`
 stays paused while `get_input_idle_notification` continues to fire. When the
-last inhibitor is removed, RComp restarts the idle window from the current
-time.
+last inhibitor or its surface is destroyed, RComp restarts only the ordinary
+idle window. Pending input-only deadlines stay unchanged.
 
 `RCOMP_TEST_IDLE=1 scripts/test-kms` binds a notifier, waits for `idled` after
 300 ms, sends a key, waits for `resumed`, and prints `IDLE_OK`.
+The same VM creates two inhibitors and checks that only the input-only
+notification fires. It drops one inhibitor and waits past the ordinary
+deadline. After the final release it requires a full 300 ms before the
+ordinary notification fires. Success prints `INHIBIT_OK`.
