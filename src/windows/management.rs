@@ -15,6 +15,7 @@ use std::collections::HashMap;
 pub struct Management {
 	dh: DisplayHandle,
 	managers: Vec<ZwlrForeignToplevelManagerV1>,
+	flags: HashMap<WlSurface, (bool, bool)>,
 	handles: HashMap<WlSurface, Vec<ZwlrForeignToplevelHandleV1>>,
 }
 
@@ -24,10 +25,12 @@ impl Management {
 		Self {
 			dh: dh.clone(),
 			managers: Vec::new(),
+			flags: HashMap::new(),
 			handles: HashMap::new(),
 		}
 	}
-	pub fn map(&mut self, surface: &WlSurface, title: &str, app_id: &str) {
+	pub fn map(&mut self, surface: &WlSurface, title: &str, app_id: &str, fullscreen: bool) {
+		self.flags.insert(surface.clone(), (false, fullscreen));
 		self.managers.retain(Resource::is_alive);
 		let mut created = Vec::new();
 		for manager in &self.managers {
@@ -41,7 +44,7 @@ impl Management {
 			) else {
 				continue;
 			};
-			send_initial(manager, &handle, title, app_id);
+			send_initial(manager, &handle, title, app_id, (false, fullscreen));
 			created.push(handle);
 		}
 		if !created.is_empty() {
@@ -60,10 +63,26 @@ impl Management {
 		}
 	}
 	pub fn unmap(&mut self, surface: &WlSurface) {
+		self.flags.remove(surface);
 		if let Some(handles) = self.handles.remove(surface) {
 			for handle in handles {
 				if handle.is_alive() {
 					handle.closed();
+				}
+			}
+		}
+	}
+	pub fn sync(&mut self, focused: Option<&WlSurface>, fullscreen: &[WlSurface]) {
+		for (surface, previous) in &mut self.flags {
+			let next = (focused == Some(surface), fullscreen.contains(surface));
+			if *previous == next {
+				continue;
+			}
+			*previous = next;
+			if let Some(handles) = self.handles.get(surface) {
+				for handle in handles.iter().filter(|h| h.is_alive()) {
+					handle.state(encode_state(next.0, next.1));
+					handle.done();
 				}
 			}
 		}
@@ -97,11 +116,12 @@ fn send_initial(
 	handle: &ZwlrForeignToplevelHandleV1,
 	title: &str,
 	app_id: &str,
+	flags: (bool, bool),
 ) {
 	manager.toplevel(handle);
 	handle.title(title.into());
 	handle.app_id(app_id.into());
-	handle.state(encode_state(false, false));
+	handle.state(encode_state(flags.0, flags.1));
 	handle.done();
 }
 
@@ -124,7 +144,14 @@ impl GlobalDispatch<ZwlrForeignToplevelManagerV1, bool> for App {
 			) else {
 				continue;
 			};
-			send_initial(&manager, &handle, &title, &app_id);
+			let flags = state
+				.windows
+				.management
+				.flags
+				.get(&surface)
+				.copied()
+				.unwrap_or_default();
+			send_initial(&manager, &handle, &title, &app_id, flags);
 			state
 				.windows
 				.management

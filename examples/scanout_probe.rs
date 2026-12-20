@@ -3,6 +3,8 @@
 mod idle;
 #[path = "scanout_probe/lock.rs"]
 mod lock;
+#[path = "scanout_probe/management.rs"]
+mod management;
 #[path = "scanout_probe/screencopy.rs"]
 mod screencopy;
 #[path = "scanout_probe/toplevel_popup.rs"]
@@ -47,6 +49,7 @@ impl Device for Card {}
 
 #[derive(Default)]
 struct State {
+	managed: Vec<management::Window>,
 	rename: Option<xdg_toplevel::XdgToplevel>,
 	drag: Option<(wl_seat::WlSeat, xdg_toplevel::XdgToplevel)>,
 	resizing: bool,
@@ -159,6 +162,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
 	let q = &queue.handle();
 	let mut state = State::default();
+	if std::env::args().nth(1).as_deref() == Some("--manage") {
+		return management::run(&mut state, &mut queue, &globals);
+	}
 	if std::env::args().nth(1).as_deref() == Some("--screencopy") {
 		let mode = std::env::args().nth(2).unwrap_or_else(|| "full".into());
 		return screencopy::run(&mode);
@@ -288,7 +294,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let xdg = shell.get_xdg_surface(&surface, q, ());
 	let top = xdg.get_toplevel(q, ());
 	top.set_title("Zebra".into());
-	top.set_app_id("org.example.Zebra".into());
+	top.set_app_id(
+		if std::env::args().any(|arg| arg == "--other") {
+			"org.example.Other"
+		} else {
+			"org.example.Zebra"
+		}
+		.into(),
+	);
 	state.rename = Some(top.clone());
 	surface.commit();
 	while !state.configured {

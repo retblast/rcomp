@@ -438,6 +438,41 @@ if test -f /toplevel_popup; then
  sleep .5
  exit 0
 fi
+if test -f /management; then
+ trap 'if [ "$?" != 0 ]; then tail -20 /run/manage /run/log /run/app /run/other /run/lock; fi; poweroff -f' EXIT
+ wait_for() {
+  for i in $(seq 1 80); do grep -qs "$1" "$2" && return 0; sleep .1; done
+  return 1
+ }
+ WAYLAND_DEBUG=client scanout_probe ff123456 2>/run/app &
+ app=$!
+ wait_for 'wl_keyboard.*enter(' /run/app
+ WAYLAND_DEBUG=client scanout_probe ff13579b --other 2>/run/other &
+ other=$!
+ wait_for 'wl_keyboard.*enter(' /run/other
+ timeout 30 scanout_probe --manage 2>/run/manage &
+ manager=$!
+ wait_for MANAGER_ACTIVE /run/manage
+ echo MANAGER_ACTIVE
+ wait_for MANAGER_RENAMED /run/manage
+ scanout_probe --lock ff00aa00 2>/run/lock &
+ locker=$!
+ wait_for LOCK_FRAME_DONE /run/lock
+ grep -q LOCK_LOCKED /run/lock
+ touch /run/locked
+ wait_for MANAGER_BLOCKED /run/manage
+ kill -0 "$app"
+ if grep -q 'xdg_toplevel.*close(' /run/app; then exit 1; fi
+ touch /run/unlock
+ wait "$locker"
+ wait "$manager"
+ wait "$app"
+ grep -q 'xdg_toplevel.*close(' /run/app
+ kill -0 "$other"
+ kill -0 "$server"
+ cat /run/manage
+ exit 0
+fi
 if test -f /idle; then
  trap 'if [ "$?" != 0 ]; then tail -30 /run/log /run/idle; fi; poweroff -f' EXIT
  sleep 1
@@ -838,6 +873,9 @@ if [[ ${RCOMP_TEST_LOCK:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
  touch "$root/lock"
 fi
+if [[ ${RCOMP_TEST_MANAGEMENT:-0} == 1 ]]; then
+ touch "$root/management"
+fi
 if [[ ${RCOMP_TEST_IDLE:-0} == 1 ]]; then
  touch "$root/idle"
 fi
@@ -913,6 +951,18 @@ if [[ -x root/bin/rshell-probe ]]; then
   sleep .1
  done
  exit 0
+fi
+if [[ -f root/management ]]; then
+ for _ in {1..300}; do
+  grep -qs "Power down" console && exit 1
+  if grep -qs MANAGER_ACTIVE console; then sleep .2; echo "sendkey r"; break; fi
+  sleep .1
+ done
+ for _ in {1..300}; do
+  grep -qs "Power down" console && exit 0
+  sleep .1
+ done
+ exit 1
 fi
 if [[ -f root/idle ]]; then
  for _ in {1..200}; do
@@ -1301,6 +1351,10 @@ if [[ -f "$root/layer" ]]; then
   open my $popup,"<",shift or die $!;
   die "popup pixels" unless <$popup> eq $expected;
  ' "$work/BAR_VISIBLE.ppm" "$work/POPUP_VISIBLE.ppm"
+ exit 0
+fi
+if [[ -f "$root/management" ]]; then
+ grep -q MANAGER_OK "$work/console"
  exit 0
 fi
 if [[ -f "$root/idle" ]]; then

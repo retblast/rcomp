@@ -65,10 +65,13 @@ impl Windows {
 			})
 			.collect()
 	}
-	pub fn map(&mut self, surface: &WlSurface) {
+	pub fn sync_management(&mut self, focused: Option<&WlSurface>, fullscreen: &[WlSurface]) {
+		self.management.sync(focused, fullscreen);
+	}
+	pub fn map(&mut self, surface: &WlSurface, fullscreen: bool) {
 		let (title, app_id) = properties(surface);
 		let handle = self.list.new_toplevel::<App>(&title, &app_id);
-		self.management.map(surface, &title, &app_id);
+		self.management.map(surface, &title, &app_id, fullscreen);
 		let metadata = Rc::new(Metadata {
 			id: handle.identifier(),
 			title,

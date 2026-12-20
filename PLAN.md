@@ -605,10 +605,15 @@ selects the original window, closes it and checks the remaining client.
 It also checks stale session rejection and reuse of an expired ID.
 
 Standalone sessions also advertise `zwlr_foreign_toplevel_management_v1`
-version 3. It reports `title`, `app_id`, initial state, and `closed` for mapped
+version 3. It reports `title`, `app_id`, focus and fullscreen changes, and `closed` for mapped
 toplevels and handles `activate`, `close`, `set_fullscreen`, and
 `unset_fullscreen`. All mutating requests are ignored while the session is
 locked.
+
+`RCOMP_TEST_MANAGEMENT=1 scripts/test-kms` starts two windows and binds a
+manager. It checks activation, fullscreen changes, title and app ID updates,
+and rejection of actions while locked. After unlock it closes the target and
+checks that the other window gains focus. Success prints `MANAGER_OK`.
 
 ### Keyboard layout
 

@@ -201,6 +201,7 @@ impl SeatHandler for App {
 		// A popup keeps its window active.
 		let owner = focused.map(|s| self.popup_root_of(s));
 		let focused = owner.as_ref().or(focused);
+		self.windows.sync_management(focused, &self.fullscreen);
 		for top in self.xdg_shell_state.toplevel_surfaces() {
 			top.with_pending_state(|state| {
 				if focused == Some(top.wl_surface()) {
@@ -478,7 +479,7 @@ impl App {
 				}
 				self.scenes[i].mapped = Some(surface.clone());
 				if self.standalone {
-					self.windows.map(surface);
+					self.windows.map(surface, self.fullscreen.contains(surface));
 				}
 				self.scenes[i].scale.notify(surface);
 				if self.scenes[i].floating {
@@ -857,6 +858,13 @@ impl App {
 		if enabled {
 			self.fullscreen.push(surface.clone());
 		}
+		let focused = self
+			.seat
+			.get_keyboard()
+			.and_then(|k| k.current_focus())
+			.map(|s| self.popup_root_of(&s));
+		self.windows
+			.sync_management(focused.as_ref(), &self.fullscreen);
 		let i = self.scene_index(surface);
 		if enabled
 			&& self.scenes[i].contains(surface)
