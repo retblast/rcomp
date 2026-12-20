@@ -29,7 +29,14 @@ before=$(grep -c '^present' "$runtime/server.log" || true)
 sleep 1
 after=$(grep -c '^present' "$runtime/server.log" || true)
 [[ $before == "$after" && $before -gt 0 ]] || { cat "$runtime"/*.log; exit 1; }
-WAYLAND_DISPLAY=rcomp-0 "${@:-weston-flower}" >"$runtime/client.log" 2>&1 &
+client_path=$PATH
+if [[ ${RCOMP_REQUIRE_RELAY:-0} == 1 ]]; then
+	# Keep terminal discovery away from host container tools.
+	client_path=$runtime/bin
+	mkdir "$client_path"
+	for tool in bash sleep; do ln -s "$(command -v "$tool")" "$client_path/$tool"; done
+fi
+PATH="$client_path" WAYLAND_DISPLAY=rcomp-0 "${@:-weston-flower}" >"$runtime/client.log" 2>&1 &
 pids+=("$!")
 sleep 5
 head -12 "$runtime/server.log"

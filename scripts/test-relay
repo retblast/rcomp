@@ -4,7 +4,7 @@ set -euo pipefail
 client=${1:-../rterm/target/debug/rterm}
 test -x "$client"
 export RCOMP_REQUIRE_RELAY=1
-exec scripts/smoke "$client" -e bash --noprofile --norc -c '
+exec scripts/smoke "$(realpath "$client")" -e bash --noprofile --norc -c '
 	for frame in {1..80}; do
 		printf "frame %d\n" "$frame"
 		sleep .2
