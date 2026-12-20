@@ -3,6 +3,7 @@ mod damage;
 mod devices;
 mod direct;
 mod floating;
+mod ipc;
 mod keyboard;
 mod kms;
 mod layers;
@@ -99,6 +100,9 @@ impl ApplicationHandler for Desktop {
 fn main() -> Result<()> {
 	let mut args = std::env::args_os().skip(1);
 	if let Some(option) = args.next() {
+		if (option == "--snapshot" || option == "--watch") && args.len() == 0 {
+			return ipc::read(option == "--watch");
+		}
 		if option == "--drm"
 			&& let Some(path) = args.next()
 		{
@@ -116,7 +120,10 @@ fn main() -> Result<()> {
 			}
 			return kms::run(std::path::Path::new(&path), &inputs, rshell);
 		}
-		return Err("usage: rcomp [--drm DEVICE [--rshell] [--input DEVICE]...]".into());
+		return Err(
+			"usage: rcomp [--snapshot | --watch | --drm DEVICE [--rshell] [--input DEVICE]...]"
+				.into(),
+		);
 	}
 	let mut events = EventLoop::new()?;
 	let (mut display, app, listener) = server::init(false)?;

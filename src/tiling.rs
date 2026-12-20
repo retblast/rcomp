@@ -2,7 +2,7 @@
 use crate::{outputs::Scene, server::App};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct Rect {
 	pub x: i32,
 	pub y: i32,

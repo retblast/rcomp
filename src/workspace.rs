@@ -3,7 +3,7 @@ use crate::server::App;
 
 use std::collections::HashSet;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize)]
 pub struct Id(u64);
 
 #[derive(Debug, PartialEq)]
@@ -32,6 +32,9 @@ impl Default for Strip {
 	}
 }
 impl Strip {
+	pub fn ids(&self) -> impl Iterator<Item = Id> + '_ {
+		self.slots.iter().copied()
+	}
 	pub fn relative(&self, output: usize, delta: isize) -> Option<Id> {
 		self.slots
 			.get((self.base + output).checked_add_signed(delta)?)
@@ -125,10 +128,8 @@ impl App {
 			)
 			.collect()
 	}
-	pub fn navigate(&mut self, nav: Navigation) {
-		self.swipe.cancel();
-		let focus = self.window_focus();
-		let output = focus
+	pub fn navigation_output(&self) -> usize {
+		self.window_focus()
 			.as_ref()
 			.map(|s| self.scene_index(s))
 			.unwrap_or_else(|| {
@@ -137,7 +138,12 @@ impl App {
 					.iter()
 					.rposition(|s| x >= f64::from(s.output.current_location().x))
 					.unwrap_or_default()
-			});
+			})
+	}
+	pub fn navigate(&mut self, nav: Navigation) {
+		self.swipe.cancel();
+		let focus = self.window_focus();
+		let output = self.navigation_output();
 		let mut base = self.strip.target(&nav, output, &self.occupied());
 		let mut destination = output;
 		let moving = if let Navigation::Move(delta) = nav {

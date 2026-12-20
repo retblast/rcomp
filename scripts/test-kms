@@ -138,6 +138,12 @@ rcomp --drm /dev/dri/card0 "$@" >/run/log 2>&1 &
 server=$!
 for i in $(seq 1 100); do test -S /run/rcomp-0 && grep -q 'KMS waiting' /run/log && break; sleep .1; done
 test -S /run/rcomp-0 && grep -q 'KMS waiting' /run/log || { cat /run/log; exit 1; }
+if test -f /session; then
+ rcomp --watch >/run/snapshots &
+ watcher=$!
+ for i in $(seq 1 50); do test -s /run/snapshots && break; sleep .1; done
+ grep -q '"outputs":\[\]' /run/snapshots
+fi
 echo HEADLESS_OK
 echo detect > "$connector"
 echo change > /sys/class/drm/card0/uevent
@@ -153,6 +159,11 @@ if test -f /session; then
   grep -qs 'KMS panel upload_bytes=' /run/log && break
   sleep .1
  done
+ scale=${RCOMP_SCALE_120%,*}
+ width=$(((1280*120+scale/2)/scale))
+ height=$(((800*120+scale/2)/scale))
+ reserved="$width, $((height-36))"
+ full="$width, $height"
  test "$(cat /run/shell-starts)" = rcomp-0
  test "$(rshell-probe ping)" = pong
  grep -q '"rshell-bar"' /run/shell-client
@@ -161,19 +172,27 @@ if test -f /session; then
  grep -q opened /run/shell-reply
  sleep 1
  echo SHELL_LAUNCHER
- for i in $(seq 1 100); do grep -qs 'xdg_toplevel.*configure(768, 444,' /run/launched && break; sleep .1; done
- grep 'xdg_toplevel.*configure(' /run/launched | tail -1 | grep -q 'configure(768, 444,'
+ for i in $(seq 1 100); do grep -qs "xdg_toplevel.*configure($reserved," /run/launched && break; sleep .1; done
+ grep 'xdg_toplevel.*configure(' /run/launched | tail -1 | grep -q "configure($reserved,"
  test "$(rshell-probe ping)" = pong
  kill -0 "$server"
  # Wait for the transient launch notification to leave the work area.
  sleep 5
+ rcomp --snapshot >/run/single
  echo SHELL_LAUNCHED
- sleep .6
+ for i in $(seq 1 80); do grep -qs '"number":2' /run/snapshots && break; sleep .1; done
+ grep -q '"number":2' /run/snapshots
+ for i in $(seq 1 80); do tail -1 /run/snapshots | grep -q '"number":2' || break; sleep .1; done
+ tail -1 /run/snapshots | grep -q '"windows":1'
+
  kill -KILL "$(cat /run/shell-pid)"
- for i in $(seq 1 60); do grep 'xdg_toplevel.*configure(' /run/launched | tail -1 | grep -q 'configure(768, 480,' && break; sleep .1; done
- grep 'xdg_toplevel.*configure(' /run/launched | tail -1 | grep -q 'configure(768, 480,'
+ for i in $(seq 1 60); do grep 'xdg_toplevel.*configure(' /run/launched | tail -1 | grep -q "configure($full," && break; sleep .1; done
+ grep 'xdg_toplevel.*configure(' /run/launched | tail -1 | grep -q "configure($full,"
  kill -0 "$server"
  sleep .5
+ kill -0 "$watcher"
+ sed 's/^/STATE /' /run/snapshots
+ sed 's/^/SINGLE /' /run/single
  echo SHELL_GONE
  sleep .6
  exit 0
@@ -619,6 +638,7 @@ echo "Guest diagnostics in $work"
     echo "screendump $state.ppm"
     case "$state" in
      SHELL_BAR) echo 'sendkey meta_l-spc' ;;
+     SHELL_LAUNCHED) sleep .3; echo 'sendkey ctrl-alt-right'; sleep .6; echo 'sendkey ctrl-alt-left' ;;
      SHELL_LAUNCHER)
       for key in z e b r a; do echo "sendkey $key"; sleep .15; done
       sleep .5; echo 'screendump SEARCH.ppm'; echo 'sendkey ret' ;;
@@ -867,15 +887,47 @@ fi
 cat "$work/console"
 if [[ -f "$root/session" ]]; then
  grep -q SHELL_GONE "$work/console"
+ perl -MJSON::PP -e '
+  my (@states,$single);
+  while (<>) {
+   push @states,decode_json($1) if /^STATE (.*)/;
+   $single=decode_json($1) if /^SINGLE (.*)/;
+  }
+  my $scale=$ENV{RCOMP_SCALE_120};
+  my $width=int(1280*120/$scale+.5);
+  my $height=int(800*120/$scale+.5);
+  die "headless" unless @states && !@{$states[0]{outputs}};
+  my ($seen,$away,$back)=(0,0,0);
+  for my $s (@states,$single) {
+   die "session identity" unless $s->{version}==1 && $s->{generation} eq $single->{generation} && length($s->{generation})==36;
+   next unless @{$s->{outputs}};
+   my $o=$s->{outputs}[0];
+   die "logical output" unless $o->{name} eq "Virtual-1" && $o->{focused} && $o->{scale_120}==$scale && $o->{width}==$width && $o->{height}==$height;
+   my ($first,$second)=@{$s->{workspaces}};
+   die "workspace identity" unless $first->{id}==$states[0]{workspaces}[0]{id} && $first->{number}==1;
+   if ($second) {
+    die "workspace switch" unless $o->{workspace}==$second->{id} && $first->{id}!=$second->{id} && $first->{windows}==1 && $second->{windows}==0 && $second->{number}==2;
+    $away=1;
+   } else {
+    die "active workspace" unless $o->{workspace}==$first->{id};
+    $back=1 if $away && $first->{windows}==1 && $s!=$single;
+   }
+   $seen++ if $o->{work_area}{h}==$height-36 && $s->{workspaces}[0]{windows}==1;
+  }
+  die "workspace return" unless $back;
+  die "work area" unless $seen>=2 && $single->{outputs}[0]{work_area}{y}==36 && $states[-1]{outputs}[0]{work_area}{h}==$height;
+ ' "$work/console"
  perl -e '
+  my $scale=$ENV{RCOMP_SCALE_120};
+  my $size=int(200*$scale/120+.5);
   for my $file (@ARGV) {
    open my $fh,"<",$file or die $!;
    local $/;
    my $frame=<$fh>;
    $frame =~ s/\AP6\n1280 800\n255\n// or die "frame header";
-   my $top=$file =~ /LAUNCHED/ ? 60 : 0;
-   my $row="\x13\x57\x9b" x 333 . "\0" x (947*3);
-   my $expected=$row x 333 . "\0" x ((467-$top)*1280*3);
+   my $top=$file =~ /LAUNCHED/ ? 36*$scale/120 : 0;
+   my $row="\x13\x57\x9b" x $size . "\0" x ((1280-$size)*3);
+   my $expected=$row x $size . "\0" x ((800-$size-$top)*1280*3);
    die "application pixels $file" unless substr($frame,$top*1280*3) eq $expected;
   }
  ' "$work"/SHELL_{LAUNCHED,GONE}.ppm

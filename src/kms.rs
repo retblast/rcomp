@@ -235,6 +235,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		.listen()?;
 	let mut input = crate::devices::open(devices, session.clone())?;
 	let (mut display, mut app, listener) = server::init(true)?;
+	let mut feed = crate::ipc::Feed::bind(listener.socket_name().ok_or("missing socket")?)?;
 	let _preferences = crate::preferences::start(app.reduced_motion.clone());
 	smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<server::App>(&app.dh);
 	smithay::wayland::viewporter::ViewporterState::new::<server::App>(&app.dh);
@@ -266,7 +267,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		} else {
 			PollFlags::empty()
 		};
-		let mut fds = [
+		let fds = [
 			PollFd::new(&card, device_events),
 			PollFd::new(&listener, PollFlags::IN),
 			PollFd::new(&display, PollFlags::IN),
@@ -275,12 +276,11 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			PollFd::new(&monitor, PollFlags::IN),
 		];
 		let timeout = if active { animation.timeout() } else { None };
-		match poll(&mut fds, timeout.as_ref()) {
+		let (mut ready, incoming) = match feed.wait(&fds, timeout.as_ref()) {
 			Err(rustix::io::Errno::INTR) => continue,
 			Err(e) => return Err(e.into()),
-			Ok(_) => {}
-		}
-		let mut ready = fds.map(|fd| fd.revents());
+			Ok(incoming) => incoming,
+		};
 		if ready[4].intersects(PollFlags::ERR | PollFlags::HUP) {
 			return Err("seat connection lost".into());
 		}
@@ -387,6 +387,9 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			animation = Default::default();
 		}
 		display.flush_clients()?;
+		if let Err(error) = feed.publish(&app, heads.len(), incoming) {
+			eprintln!("Shell snapshot failed: {error}");
+		}
 		if active {
 			let pointer = crate::pointer_image::Pointer::new(&app.cursor, app.pointer_position());
 			// Each submitted frame wakes the loop on page flip. No idle timer.

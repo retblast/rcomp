@@ -1,0 +1,202 @@
+//! Read-only output and workspace snapshots for standalone shell clients.
+use crate::{Result, server::App, tiling::Rect, workspace::Id};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use serde::Serialize;
+use smithay::reexports::wayland_server::ListeningSocket;
+use std::{
+	ffi::{OsStr, OsString},
+	io::{BufRead, BufReader, Write},
+	os::unix::net::UnixStream,
+	path::PathBuf,
+};
+
+#[derive(Serialize, PartialEq)]
+struct Output {
+	name: String,
+	focused: bool,
+	x: i32,
+	y: i32,
+	width: i32,
+	height: i32,
+	scale_120: u32,
+	workspace: Id,
+	work_area: Rect,
+}
+#[derive(Serialize, PartialEq)]
+struct Workspace {
+	id: Id,
+	number: usize,
+	windows: usize,
+	floating: bool,
+}
+#[derive(Serialize, PartialEq)]
+struct State {
+	outputs: Vec<Output>,
+	workspaces: Vec<Workspace>,
+}
+impl State {
+	fn capture(app: &App, connected: usize) -> Self {
+		let focus = app.navigation_output();
+		let outputs = app
+			.scenes
+			.iter()
+			.take(connected)
+			.enumerate()
+			.map(|(i, s)| {
+				let origin = s.output.current_location();
+				Output {
+					name: s.output.name(),
+					focused: i == focus,
+					x: origin.x,
+					y: origin.y,
+					width: s.size.0,
+					height: s.size.1,
+					scale_120: s.scale.0,
+					workspace: app.strip.at(i),
+					work_area: s.work_area(),
+				}
+			})
+			.collect();
+		let mut counts = std::collections::HashMap::new();
+		for w in &app.parked {
+			*counts.entry(w.workspace).or_insert(0) += 1;
+		}
+		for (i, s) in app.scenes.iter().enumerate() {
+			if s.mapped.is_some() {
+				*counts.entry(app.strip.at(i)).or_insert(0) += 1;
+			}
+		}
+		let workspaces = app
+			.strip
+			.ids()
+			.enumerate()
+			.map(|(i, id)| Workspace {
+				id,
+				number: i + 1,
+				windows: counts.get(&id).copied().unwrap_or_default(),
+				floating: app.strip.floating.contains(&id),
+			})
+			.collect();
+		Self {
+			outputs,
+			workspaces,
+		}
+	}
+}
+
+fn name(display: &OsStr) -> OsString {
+	let mut name = display.to_owned();
+	// The Wayland listener replaces file extensions when it names the lock.
+	name.push("-ipc");
+	name
+}
+
+const MAX_CLIENTS: usize = u32::BITS as usize;
+const SOURCES: usize = 6;
+const FIRST_CLIENT: usize = SOURCES + 1;
+
+pub struct Feed {
+	listener: ListeningSocket,
+	generation: String,
+	last: Option<State>,
+	clients: Vec<UnixStream>,
+}
+impl Feed {
+	pub fn bind(display: &OsStr) -> Result<Self> {
+		Ok(Self {
+			listener: ListeningSocket::bind(name(display))?,
+			generation: std::fs::read_to_string("/proc/sys/kernel/random/uuid")?
+				.trim()
+				.to_owned(),
+			last: None,
+			clients: Vec::new(),
+		})
+	}
+	pub fn wait(
+		&mut self,
+		fds: &[PollFd<'_>; SOURCES],
+		timeout: Option<&Timespec>,
+	) -> rustix::io::Result<([PollFlags; SOURCES], bool)> {
+		// Monitor subscribers with the existing seat poll. Drop closed and write-side clients.
+		let count = self.clients.len();
+		let mut all: [PollFd<'_>; FIRST_CLIENT + MAX_CLIENTS] =
+			std::array::from_fn(|_| PollFd::new(&self.listener, PollFlags::IN));
+		all[..SOURCES].clone_from_slice(fds);
+		for (slot, client) in all[FIRST_CLIENT..].iter_mut().zip(&self.clients) {
+			*slot = PollFd::new(client, PollFlags::IN);
+		}
+		poll(&mut all[..FIRST_CLIENT + count], timeout)?;
+		let ready = std::array::from_fn(|i| all[i].revents());
+		let incoming = all[SOURCES].revents().contains(PollFlags::IN);
+		let mut closed = 0u32;
+		for (i, fd) in all[FIRST_CLIENT..FIRST_CLIENT + count].iter().enumerate() {
+			if !fd.revents().is_empty() {
+				closed |= 1 << i;
+			}
+		}
+		if closed != 0 {
+			let mut i = 0;
+			self.clients.retain(|_| {
+				i += 1;
+				closed & (1 << (i - 1)) == 0
+			});
+		}
+		Ok((ready, incoming))
+	}
+	pub fn publish(&mut self, app: &App, connected: usize, incoming: bool) -> Result<()> {
+		if !incoming && self.clients.is_empty() {
+			return Ok(());
+		}
+		let old = self.clients.len();
+		if incoming {
+			for _ in 0..16 {
+				let Some(stream) = self.listener.accept()? else {
+					break;
+				};
+				if self.clients.len() < MAX_CLIENTS && stream.set_nonblocking(true).is_ok() {
+					self.clients.push(stream);
+				}
+			}
+		}
+		let state = State::capture(app, connected);
+		let changed = self.last.as_ref() != Some(&state);
+		if !changed && old == self.clients.len() {
+			return Ok(());
+		}
+		#[derive(Serialize)]
+		struct Snapshot<'a> {
+			version: u8,
+			generation: &'a str,
+			#[serde(flatten)]
+			state: &'a State,
+		}
+		let mut line = serde_json::to_vec(&Snapshot {
+			version: 1,
+			generation: &self.generation,
+			state: &state,
+		})?;
+		line.push(b'\n');
+		let mut index = 0;
+		self.clients.retain_mut(|stream| {
+			let send = changed || index >= old;
+			index += 1;
+			!send || stream.write_all(&line).is_ok()
+		});
+		self.last = Some(state);
+		Ok(())
+	}
+}
+
+pub fn read(watch: bool) -> Result<()> {
+	let display = std::env::var_os("WAYLAND_DISPLAY").ok_or("missing WAYLAND_DISPLAY")?;
+	let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").ok_or("missing XDG_RUNTIME_DIR")?);
+	let socket = UnixStream::connect(dir.join(name(&display)))?;
+	let mut lines = BufReader::new(socket).lines();
+	loop {
+		let line = lines.next().ok_or("snapshot stream closed")??;
+		writeln!(std::io::stdout().lock(), "{line}")?;
+		if !watch {
+			return Ok(());
+		}
+	}
+}

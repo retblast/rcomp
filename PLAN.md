@@ -512,3 +512,28 @@ Run `RCOMP_TEST_RSHELL=1 scripts/test-kms` with the installed NixOS
 RShell package and fontconfig. The VM runs the RShell layer harness with
 its own Vulkan driver. It checks a control click and a click through the
 panel to the application below. The guest retains no host shell settings.
+
+### Standalone state feed
+
+Run `rcomp --snapshot` for one JSON line or `rcomp --watch` for a stream
+of complete snapshots. The client uses `$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY}-ipc`.
+Connect with a Unix stream socket and read without sending a request.
+The first line contains current state. Later lines report changes. A reader
+that falls behind may disconnect. Discard an incomplete line and reconnect.
+
+Version 1 includes a session generation UUID. Use the generation and workspace
+ID together as the key. Workspace numbers start at one and can change when
+the strip compacts. Each workspace includes its window count and floating
+mode. Outputs report their connector name, navigation focus, logical origin
+and dimensions, scale in units of 1/120, visible workspace ID and output-local
+work area. A headless session reports an empty output list.
+
+The compositor polls up to 32 subscribers with the seat and display. It does
+not start a periodic timer. This feed is read-only. RShell still needs a
+backend to consume it and route commands to RComp.
+
+Run `RCOMP_TEST_SESSION=1 scripts/test-kms` with `RCOMP_SCALE_120=160` and
+again with `RCOMP_SCALE_120=200`. The test checks the stream from headless
+startup through hotplug, panel reservation, application launch, a workspace
+round trip and shell exit. It also checks a one-shot snapshot against the
+same session generation.
