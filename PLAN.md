@@ -451,3 +451,25 @@ Run `RCOMP_TEST_CROSS=1 scripts/test-kms` to check a continuous round trip
 between outputs at 5/3 and 4/3 scale and a drop onto a tiled workspace.
 The test checks both displays, scale changes, keyboard focus and button
 release. Shell drag events remain open.
+
+### Standalone layer surfaces
+
+The KMS session advertises wlr-layer-shell v4. An explicit output selects
+the display. An unassigned surface uses the display under the pointer.
+The compositor configures the surface on its first commit. It applies
+anchors, margins and exclusive zones in logical coordinates. Mapped panels
+reserve space for applications. Removing a panel restores the work area.
+Removing an output closes its panels.
+
+Vulkan draws background and bottom surfaces below windows. Top and overlay
+surfaces appear above them. Fullscreen hides all layers except overlays.
+Layer input regions affect pointer targeting. The bar leaves keyboard
+focus with the application. Layer buffers use staged composition.
+
+Run `RCOMP_TEST_LAYER=1 scripts/test-kms` to test a 36 logical pixel top
+bar at 5/3 scale. The guest checks the frame callback, pointer clicks,
+keyboard focus and application configure sizes. It checks the pixels before
+mapping, during use, in fullscreen, after restoring and after closing.
+
+The fixture uses a protocol client. Running the complete RShell session,
+interactive keyboard layers, layer popups and blur remain open.

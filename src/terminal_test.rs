@@ -22,7 +22,7 @@ impl Drop for Terminal {
 fn test_server_terminal_keyboard_resize_close() -> Result<()> {
 	let root =
 		PathBuf::from(std::env::var_os("RCOMP_TEST_HOME").ok_or("use scripts/test-terminal")?);
-	let (mut display, mut app, listener) = init()?;
+	let (mut display, mut app, listener) = init(false)?;
 	app.resize(800, 600);
 	const PROBE: &str = r#"
 stty size > "$HOME/before"
@@ -248,7 +248,7 @@ fn test_server_shortcuts_launch_fullscreen_close() -> Result<()> {
 	if std::env::var_os("RCOMP_TERMINAL").as_deref() != Some(root.join("launch").as_os_str()) {
 		return Err("missing terminal fixture".into());
 	}
-	let (mut display, mut app, listener) = init()?;
+	let (mut display, mut app, listener) = init(false)?;
 	app.resize(800, 600);
 	let chord = |app: &mut super::App, key, time| {
 		app.key(125, true, time);

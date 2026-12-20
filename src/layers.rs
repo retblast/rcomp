@@ -1,0 +1,344 @@
+//! Output-local layer surfaces. A panel reserves space only while mapped.
+use crate::{
+	outputs::Scene,
+	server::{App, copy_shm},
+	tiling::Rect,
+};
+use smithay::{
+	output::Output,
+	reexports::wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface},
+	wayland::{
+		compositor::{BufferAssignment, SurfaceAttributes, with_states},
+		shell::wlr_layer::{
+			Anchor, ExclusiveZone, Layer, LayerSurface, LayerSurfaceCachedState as State,
+			WlrLayerShellHandler, WlrLayerShellState,
+		},
+	},
+};
+
+pub struct Panel {
+	pub role: LayerSurface,
+	pub frame: Option<(u32, u32, Vec<u8>)>,
+	pub rect: Rect,
+	pub state: State,
+	committed: bool,
+}
+impl Panel {
+	pub fn above(&self) -> bool {
+		matches!(self.state.layer, Layer::Top | Layer::Overlay)
+	}
+	pub fn surface(&self) -> &WlSurface {
+		self.role.wl_surface()
+	}
+}
+
+fn axis(
+	start: i32,
+	len: i32,
+	requested: i32,
+	first: bool,
+	last: bool,
+	margins: (i32, i32),
+) -> (i32, i32) {
+	let a = if first { margins.0.clamp(-len, len) } else { 0 };
+	let b = if last { margins.1.clamp(-len, len) } else { 0 };
+	let available = (len - a - b).max(1);
+	let size = if requested == 0 {
+		available
+	} else {
+		requested.clamp(1, available)
+	};
+	let offset = match (first, last) {
+		(true, false) => a,
+		(false, true) => len - b - size,
+		_ => a + (available - size) / 2,
+	};
+	(start + offset, size)
+}
+fn place(s: State, area: Rect) -> Rect {
+	let has = |edge| s.anchor.contains(edge);
+	let m = s.margin;
+	let (x, w) = axis(
+		area.x,
+		area.w,
+		s.size.w,
+		has(Anchor::LEFT),
+		has(Anchor::RIGHT),
+		(m.left, m.right),
+	);
+	let (y, h) = axis(
+		area.y,
+		area.h,
+		s.size.h,
+		has(Anchor::TOP),
+		has(Anchor::BOTTOM),
+		(m.top, m.bottom),
+	);
+	Rect { x, y, w, h }
+}
+fn reserve(s: State, area: &mut Rect) {
+	let ExclusiveZone::Exclusive(zone) = s.exclusive_zone else {
+		return;
+	};
+	let amount = |margin: i32, len: i32| (zone as i32).saturating_add(margin).clamp(0, len - 1);
+	let has = |edge| s.anchor.contains(edge);
+	let (t, b, l, r) = (
+		has(Anchor::TOP),
+		has(Anchor::BOTTOM),
+		has(Anchor::LEFT),
+		has(Anchor::RIGHT),
+	);
+	if t != b && l == r {
+		let n = amount(if t { s.margin.top } else { s.margin.bottom }, area.h);
+		if t {
+			area.y += n;
+		}
+		area.h -= n;
+	} else if l != r && t == b {
+		let n = amount(if l { s.margin.left } else { s.margin.right }, area.w);
+		if l {
+			area.x += n;
+		}
+		area.w -= n;
+	}
+}
+
+impl Scene {
+	pub fn full_area(&self) -> Rect {
+		Rect {
+			x: 0,
+			y: 0,
+			w: self.size.0,
+			h: self.size.1,
+		}
+	}
+	pub fn has_panels(&self) -> bool {
+		self.panels.iter().any(|p| self.visible_panel(p))
+	}
+	pub fn visible_panel(&self, p: &Panel) -> bool {
+		p.frame.is_some() && (!self.fullscreen || p.state.layer == Layer::Overlay)
+	}
+	pub fn work_area(&self) -> Rect {
+		let mut area = self.full_area();
+		for panel in &self.panels {
+			if panel.frame.is_some() {
+				reserve(panel.state, &mut area);
+			}
+		}
+		area
+	}
+	pub fn arrange_panels(&mut self) {
+		let full = self.full_area();
+		let mut area = full;
+		self.panels.sort_by_key(|p| p.state.layer as u8);
+		for exclusive in [true, false] {
+			for p in &mut self.panels {
+				if !p.committed
+					|| matches!(p.state.exclusive_zone, ExclusiveZone::Exclusive(_)) != exclusive
+				{
+					continue;
+				}
+				p.rect = place(
+					p.state,
+					if p.state.exclusive_zone == ExclusiveZone::DontCare {
+						full
+					} else {
+						area
+					},
+				);
+				p.role
+					.with_pending_state(|s| s.size = Some((p.rect.w, p.rect.h).into()));
+				p.role.send_pending_configure();
+				self.scale.notify(p.surface());
+				if p.frame.is_some() {
+					reserve(p.state, &mut area);
+				}
+			}
+		}
+		self.invalidate();
+	}
+	pub fn panel_hit(&self, x: f64, y: f64, above: bool) -> Option<(WlSurface, (f64, f64))> {
+		for p in self
+			.panels
+			.iter()
+			.rev()
+			.filter(|p| p.above() == above && self.visible_panel(p))
+		{
+			let origin = (
+				f64::from(self.output.current_location().x + p.rect.x),
+				f64::from(p.rect.y),
+			);
+			let point = ((x - origin.0).floor() as i32, (y - origin.1).floor() as i32);
+			if (0..p.rect.w).contains(&point.0)
+				&& (0..p.rect.h).contains(&point.1)
+				&& with_states(p.surface(), |s| {
+					s.cached_state
+						.get::<SurfaceAttributes>()
+						.current()
+						.input_region
+						.as_ref()
+						.is_none_or(|r| r.contains(point))
+				}) {
+				return Some((p.surface().clone(), origin));
+			}
+		}
+		None
+	}
+}
+impl App {
+	pub fn panel_commit(&mut self, surface: &WlSurface) -> bool {
+		let Some((scene, panel_index)) = self.scenes.iter_mut().find_map(|s| {
+			s.panels
+				.iter()
+				.position(|p| p.surface() == surface)
+				.map(|i| (s, i))
+		}) else {
+			return false;
+		};
+		let panel = &mut scene.panels[panel_index];
+		panel.committed = true;
+		let buffer = with_states(surface, |s| {
+			panel.state = *s.cached_state.get::<State>().current();
+			let mut attrs = s.cached_state.get::<SurfaceAttributes>();
+			let current = attrs.current();
+			current.damage.clear();
+			current.buffer.take()
+		});
+		match buffer {
+			Some(BufferAssignment::NewBuffer(b)) => {
+				if !panel.role.ensure_configured() {
+					b.release();
+					return true;
+				}
+				if let Some(direct) = crate::direct::Frame::attach(&b, false, &None) {
+					// Frame releases the client buffer when the staged copy is complete.
+					panel.frame = direct.copy().ok();
+				} else {
+					panel.frame = copy_shm(&b, panel.frame.take());
+					b.release();
+				}
+			}
+			Some(BufferAssignment::Removed) => {
+				panel.frame = None;
+				panel.committed = false;
+			}
+			None => {}
+		}
+		scene.arrange_panels();
+		self.configure_windows();
+		self.refresh_pointer();
+		true
+	}
+	pub fn remove_panel(&mut self, surface: &WlSurface) {
+		for scene in &mut self.scenes {
+			if let Some(i) = scene.panels.iter().position(|p| p.surface() == surface) {
+				scene.panels.remove(i);
+				scene.output.leave(surface);
+				scene.arrange_panels();
+				self.configure_windows();
+				self.refresh_pointer();
+				break;
+			}
+		}
+	}
+}
+impl WlrLayerShellHandler for App {
+	fn shell_state(&mut self) -> &mut WlrLayerShellState {
+		&mut self.layer_shell
+	}
+	fn new_layer_surface(
+		&mut self,
+		role: LayerSurface,
+		output: Option<WlOutput>,
+		layer: Layer,
+		_namespace: String,
+	) {
+		let scene = if let Some(resource) = output {
+			let target = Output::from_resource(&resource);
+			self.scenes
+				.iter_mut()
+				.find(|s| Some(&s.output) == target.as_ref())
+		} else {
+			let x = self.pointer_position().0;
+			self.scenes
+				.iter_mut()
+				.rev()
+				.find(|s| f64::from(s.output.current_location().x) <= x)
+		};
+		let Some(scene) = scene else {
+			role.send_close();
+			return;
+		};
+		scene.output.enter(role.wl_surface());
+		scene.scale.notify(role.wl_surface());
+		scene.panels.push(Panel {
+			role,
+			frame: None,
+			rect: scene.full_area(),
+			state: State {
+				layer,
+				..Default::default()
+			},
+			committed: false,
+		});
+	}
+	fn layer_destroyed(&mut self, role: LayerSurface) {
+		self.remove_panel(role.wl_surface());
+	}
+}
+smithay::delegate_layer_shell!(App);
+
+#[test]
+fn test_layer_reservations_and_margins() {
+	let mut area = Rect {
+		x: 0,
+		y: 0,
+		w: 768,
+		h: 480,
+	};
+	let mut state = State {
+		anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+		size: (0, 36).into(),
+		exclusive_zone: ExclusiveZone::Exclusive(36),
+		..Default::default()
+	};
+	assert_eq!(
+		place(state, area),
+		Rect {
+			x: 0,
+			y: 0,
+			w: 768,
+			h: 36
+		}
+	);
+	reserve(state, &mut area);
+	assert_eq!(
+		area,
+		Rect {
+			x: 0,
+			y: 36,
+			w: 768,
+			h: 444
+		}
+	);
+	state.anchor = Anchor::LEFT | Anchor::TOP;
+	reserve(state, &mut area);
+	assert_eq!(area.w, 768);
+	state.anchor = Anchor::RIGHT;
+	state.margin.right = 4;
+	state.size = (36, 100).into();
+	assert_eq!(
+		place(state, area),
+		Rect {
+			x: 728,
+			y: 208,
+			w: 36,
+			h: 100
+		}
+	);
+	reserve(state, &mut area);
+	assert_eq!(area.w, 728);
+	state.exclusive_zone = ExclusiveZone::Exclusive(9999);
+	reserve(state, &mut area);
+	assert_eq!(area.w, 1);
+}

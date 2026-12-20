@@ -10,6 +10,8 @@ use smithay::{
 	},
 };
 pub struct Scene {
+	pub fullscreen: bool,
+	pub panels: Vec<crate::layers::Panel>,
 	pub output: Output,
 	global: GlobalId,
 	pub scale: Scale,
@@ -37,6 +39,8 @@ impl Scene {
 		Self {
 			output,
 			global,
+			panels: Vec::new(),
+			fullscreen: false,
 			scale: Scale::ONE,
 			size: (800, 600),
 			floating: false,
@@ -70,7 +74,7 @@ impl Scene {
 		if let Some(surface) = &self.mapped {
 			scale.notify(surface);
 		}
-		self.invalidate();
+		self.arrange_panels();
 	}
 	pub fn invalidate(&mut self) {
 		self.changed_tiles.clear();
@@ -99,6 +103,9 @@ impl Scene {
 	}
 	pub fn callbacks(&self) -> FrameCallbacks {
 		let mut callbacks = FrameCallbacks::default();
+		for p in &self.panels {
+			callbacks.collect(p.surface());
+		}
 		for (s, _) in &self.tiles {
 			if self.mapped.as_ref() != Some(s) {
 				callbacks.collect(s);
@@ -114,7 +121,7 @@ impl App {
 	pub fn scene_index(&self, surface: &WlSurface) -> usize {
 		self.scenes
 			.iter()
-			.position(|s| s.contains(surface))
+			.position(|s| s.contains(surface) || s.panels.iter().any(|p| p.surface() == surface))
 			.or_else(|| self.scenes.iter().position(|s| s.mapped.is_none()))
 			.unwrap_or(0)
 	}
@@ -165,6 +172,9 @@ impl App {
 			self.scenes.push(scene);
 		}
 		for removed in old {
+			for p in removed.panels {
+				p.role.send_close();
+			}
 			self.dh.remove_global::<App>(removed.global);
 		}
 		self.restore_windows();

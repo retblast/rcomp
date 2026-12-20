@@ -103,6 +103,39 @@ for i in $(seq 1 100); do
 	sleep .1
 done
 cat /run/log
+if test -f /layer; then
+ trap 'if [ "$?" != 0 ]; then tail -30 /run/log /run/app /run/panel; fi; poweroff -f' EXIT
+ WAYLAND_DEBUG=client scanout_probe ff123456 2>/run/app &
+ sleep 1
+ echo BAR_INITIAL
+ sleep .7
+ WAYLAND_DEBUG=client scanout_probe --bar 2>/run/panel &
+ bar=$!
+ for i in $(seq 1 60); do grep -q 'xdg_toplevel.*configure(768, 444,' /run/app && break; sleep .1; done
+ grep -q 'xdg_toplevel.*configure(768, 444,' /run/app
+ sleep .5
+ grep -q BAR_FRAME_DONE /run/panel
+ echo BAR_VISIBLE
+ for i in $(seq 1 60); do grep -q 'wl_keyboard.*key(.*, 30, 1)' /run/app && break; sleep .1; done
+ grep -q 'wl_keyboard.*key(.*, 30, 1)' /run/app
+ grep -q 'wl_pointer.*button(.*, 272, 0)' /run/panel
+ if grep -q 'wl_keyboard.*enter(' /run/panel || grep -q 'wl_pointer.*button(' /run/app; then exit 1; fi
+ echo BAR_FOCUS
+ for key in 31 32; do
+  for i in $(seq 1 60); do grep -q "wl_keyboard.*key(.*, $key, 1)" /run/app && break; sleep .1; done
+  grep -q "wl_keyboard.*key(.*, $key, 1)" /run/app
+  sleep .3
+  if test "$key" = 31; then echo BAR_FULL; else echo BAR_RESTORED; fi
+ done
+ sleep .5
+ kill "$bar"
+ sleep 1
+ grep 'xdg_toplevel.*configure(' /run/app | tail -1 | grep -q 'configure(768, 480,'
+ kill -0 "$server"
+ echo BAR_CLOSED
+ sleep .6
+ exit 0
+fi
 if test -f /cross; then
  trap 'if [ "$?" != 0 ]; then tail -40 /run/a; tail -15 /run/log; fi; poweroff -f' EXIT
  echo on > "$second"
@@ -429,6 +462,10 @@ if [[ ${RCOMP_SOFTWARE_CURSOR:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
  touch "$root/software"
 fi
+if [[ ${RCOMP_TEST_LAYER:-0} == 1 ]]; then
+ test "$RCOMP_SCALE_120" = 200
+ touch "$root/tiles" "$root/layer"
+fi
 if [[ ${RCOMP_TEST_CROSS:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
  touch "$root/tiles" "$root/cross"
@@ -448,7 +485,25 @@ echo "Guest diagnostics in $work"
 		-display none -serial file:console -no-reboot \
 		-kernel "$kernel/bzImage" -initrd initrd -append 'console=ttyS0 quiet panic=-1' \
 		-monitor stdio < <(
-			if [[ -f root/cross ]]; then
+			if [[ -f root/layer ]]; then
+ for state in BAR_INITIAL BAR_VISIBLE BAR_FOCUS BAR_FULL BAR_RESTORED BAR_CLOSED; do
+  for _ in {1..200}; do
+   grep -qs "Power down" console && exit 1
+   if grep -qs "$state" console; then
+    echo "screendump $state.ppm"
+    if [[ $state == BAR_FOCUS ]]; then echo "sendkey meta_l-f"; sleep .3; echo "sendkey s"; fi
+    if [[ $state == BAR_FULL ]]; then echo "sendkey meta_l-f"; sleep .3; echo "sendkey d"; fi
+    if [[ $state == BAR_VISIBLE ]]; then
+     echo "mouse_move 20 -100"; sleep .2; echo "mouse_button 1"; sleep .1; echo "mouse_button 0"; sleep .2; echo "sendkey a"
+    fi
+    break
+   fi
+   sleep .1
+  done
+ done
+ exit 0
+fi
+if [[ -f root/cross ]]; then
  for state in READY START RIGHT BACK DROP; do
   for _ in {1..300}; do
    grep -qs "Power down" console && exit 1
@@ -639,6 +694,24 @@ fi
 		) >monitor 2>&1
 )
 cat "$work/console"
+if [[ -f "$root/layer" ]]; then
+ cmp "$work/BAR_INITIAL.ppm" "$work/BAR_CLOSED.ppm"
+ cmp "$work/BAR_INITIAL.ppm" "$work/BAR_FULL.ppm"
+ cmp "$work/BAR_VISIBLE.ppm" "$work/BAR_RESTORED.ppm"
+ cmp "$work/BAR_VISIBLE.ppm" "$work/BAR_FOCUS.ppm"
+ perl -e '
+ for my $file (@ARGV) {
+  open my $fh,"<",$file or die $!;
+  die "bar header" unless <$fh> eq "P6\n" && <$fh> eq "1280 800\n" && <$fh> eq "255\n";
+  local $/;
+  my $rgb=<$fh>;
+  my $height=$file =~ /VISIBLE/ ? 60 : 0;
+  my $row="\x12\x34\x56" x 333 . "\0" x (947*3);
+  my $expected="\x34\xcd\xef" x ($height*1280) . $row x 333 . "\0" x ((467-$height)*1280*3);
+  die "bar pixels $file" unless $rgb eq $expected;
+ }' "$work"/BAR_{INITIAL,VISIBLE}.ppm
+ exit 0
+fi
 if [[ -f "$root/cross" ]]; then
  grep -q CROSS_DONE "$work/console"
  perl -e '

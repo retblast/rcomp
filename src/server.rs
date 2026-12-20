@@ -145,7 +145,13 @@ impl CompositorHandler for App {
 			.compositor_state
 	}
 
+	fn destroyed(&mut self, surface: &WlSurface) {
+		self.remove_panel(surface);
+	}
 	fn commit(&mut self, surface: &WlSurface) {
+		if self.panel_commit(surface) {
+			return;
+		}
 		self.attach(surface);
 		if self.swipe.progress() != 0. {
 			for scene in &mut self.scenes {
@@ -198,6 +204,7 @@ use smithay::output::Mode;
 impl smithay::wayland::output::OutputHandler for App {}
 smithay::delegate_output!(App);
 pub struct App {
+	pub layer_shell: smithay::wayland::shell::wlr_layer::WlrLayerShellState,
 	pub cursor: smithay::input::pointer::CursorImageStatus,
 	shortcuts: crate::shortcuts::Shortcuts,
 	pub clipboard: crate::clipboard::Clipboard,
@@ -225,7 +232,7 @@ pub struct App {
 
 	pub(crate) seat: Seat<Self>,
 }
-pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
+pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSocket)> {
 	let listener = ListeningSocket::bind_auto("rcomp", 0..32)?;
 	let shortcuts = crate::shortcuts::Shortcuts::new(
 		listener.socket_name().ok_or("missing socket")?.to_owned(),
@@ -264,7 +271,11 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 			scroll: Default::default(),
 			intercepted_vts: 0,
 			layouts: Default::default(),
-			standalone: false,
+			standalone,
+			layer_shell: smithay::wayland::shell::wlr_layer::WlrLayerShellState::new_with_filter::<
+				App,
+				_,
+			>(&dh, move |_| standalone),
 			relay: None,
 			dmabuf: smithay::wayland::dmabuf::DmabufState::new(),
 			dh: dh.clone(),
@@ -635,6 +646,10 @@ impl App {
 		if self.standalone
 			&& follow && let Some(k) = self.seat.get_keyboard()
 			&& let Some((surface, _)) = &focus
+			&& !self
+				.scenes
+				.iter()
+				.any(|s| s.panels.iter().any(|p| p.surface() == surface))
 			&& k.current_focus().as_ref() != Some(surface)
 		{
 			k.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());

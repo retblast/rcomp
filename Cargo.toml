@@ -1,6 +1,6 @@
 [package]
 name = "rcomp"
-version = "0.2.0-dev.27"
+version = "0.2.0-dev.28"
 edition = "2024"
 
 [dependencies]
@@ -32,3 +32,6 @@ expect_used = "deny"
 ref_patterns = "deny"
 uninlined_format_args = "deny"
 unwrap_used = "deny"
+
+[dev-dependencies]
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }

@@ -1460,7 +1460,7 @@ dependencies = [
 
 [[package]]
 name = "rcomp"
-version = "0.2.0-dev.27"
+version = "0.2.0-dev.28"
 dependencies = [
  "drm",
  "input",
@@ -1473,6 +1473,7 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-wlr",
  "wgpu",
  "winit",
 ]

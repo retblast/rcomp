@@ -77,6 +77,11 @@ impl Scene {
 		self.mapped.as_ref() == Some(surface) || self.tiles.iter().any(|(s, _)| s == surface)
 	}
 	pub fn hit(&self, x: f64, y: f64) -> Option<(WlSurface, (f64, f64))> {
+		self.panel_hit(x, y, true)
+			.or_else(|| self.window_hit(x, y))
+			.or_else(|| self.panel_hit(x, y, false))
+	}
+	fn window_hit(&self, x: f64, y: f64) -> Option<(WlSurface, (f64, f64))> {
 		let offset = f64::from(self.output.current_location().x);
 		if self.tiles.is_empty() {
 			return self.mapped.clone().map(|s| (s, (offset, 0.)));
@@ -91,7 +96,7 @@ impl Scene {
 
 impl App {
 	pub fn reflow(&mut self) {
-		if !self.standalone || self.stacked {
+		if !self.standalone {
 			return;
 		}
 		for (i, scene) in self.scenes.iter_mut().enumerate() {
@@ -103,7 +108,7 @@ impl App {
 				.map(|p| p.surface.clone())
 				.collect();
 			if let Some(main) = &scene.mapped {
-				if self.fullscreen.contains(main) {
+				if self.stacked || self.fullscreen.contains(main) {
 					surfaces.clear();
 				}
 				surfaces.push(main.clone());
@@ -116,12 +121,22 @@ impl App {
 					.iter()
 					.position(|t| t.wl_surface() == surface)
 			});
-			scene.floating = self.strip.floating.contains(&id)
-				&& !scene
-					.mapped
-					.as_ref()
-					.is_some_and(|s| self.fullscreen.contains(s));
-			let next: Vec<_> = if scene.floating {
+			let full = scene
+				.mapped
+				.as_ref()
+				.is_some_and(|s| self.fullscreen.contains(s));
+			if scene.fullscreen != full {
+				scene.invalidate();
+				scene.fullscreen = full;
+			}
+			scene.floating = self.strip.floating.contains(&id) && !full;
+			let area = if full {
+				scene.full_area()
+			} else {
+				scene.work_area()
+			};
+			let available = (area.w, area.h);
+			let mut next: Vec<_> = if scene.floating {
 				for (index, surface) in surfaces.iter().enumerate() {
 					let frame = if scene.mapped.as_ref() == Some(surface) {
 						scene.frame.as_ref()
@@ -138,11 +153,24 @@ impl App {
 						frame.map(|(w, h, _)| (*w as i32, *h as i32)),
 					);
 				}
-				self.floating.ordered(&surfaces, scene.size)
+				self.floating.ordered(&surfaces, available)
 			} else {
-				let slots = layout(scene.size, surfaces.len());
+				let slots = if surfaces.len() == 1 && scene.has_panels() {
+					vec![Rect {
+						x: 0,
+						y: 0,
+						w: area.w,
+						h: area.h,
+					}]
+				} else {
+					layout(available, surfaces.len())
+				};
 				surfaces.into_iter().zip(slots).collect()
 			};
+			for (_, r) in &mut next {
+				r.x += area.x;
+				r.y += area.y;
+			}
 			if next == scene.tiles {
 				continue;
 			}

@@ -5,6 +5,7 @@ mod direct;
 mod floating;
 mod keyboard;
 mod kms;
+mod layers;
 mod outputs;
 mod pointer_image;
 mod preferences;
@@ -113,7 +114,7 @@ fn main() -> Result<()> {
 		return Err("usage: rcomp [--drm DEVICE [--input DEVICE]...]".into());
 	}
 	let mut events = EventLoop::new()?;
-	let (mut display, app, listener) = server::init()?;
+	let (mut display, app, listener) = server::init(false)?;
 	let mut desktop = Desktop {
 		app,
 		gpu: None,

@@ -229,7 +229,10 @@ impl App {
 			top.send_pending_configure();
 		}
 	}
-	fn begin_drag(&mut self, drag: Drag) {
+	fn begin_drag(&mut self, mut drag: Drag) {
+		let work = self.scenes[self.scene_index(&drag.surface)].work_area();
+		drag.rect.x -= work.x;
+		drag.rect.y -= work.y;
 		if drag.edge != Edge::None {
 			self.resizing(&drag.surface, true);
 		}
@@ -320,8 +323,11 @@ impl App {
 		else {
 			return;
 		};
+		let a = source.work_area();
+		let b = destination.work_area();
 		if let Some(drag) = self.floating.drag.as_mut() {
-			drag.start.0 += f64::from(target - origin);
+			drag.start.0 += f64::from(target - origin + b.x - a.x);
+			drag.start.1 += f64::from(b.y - a.y);
 		}
 		self.navigate(crate::workspace::Navigation::Move(to as i32 - from as i32));
 	}
@@ -352,11 +358,13 @@ impl App {
 			(position.1 - drag.start.1).round() as i32,
 		);
 		let resize = drag.edge != Edge::None;
-		let mut next = drag.rect.dragged(drag.edge, delta, scene.size);
+		let area = scene.work_area();
+		let size = (area.w, area.h);
+		let mut next = drag.rect.dragged(drag.edge, delta, size);
 		if resize {
 			next = next
 				.constrained(&drag.surface)
-				.anchored(drag.rect, drag.edge, scene.size);
+				.anchored(drag.rect, drag.edge, size);
 		}
 		if let Some((_, rect)) = self
 			.floating

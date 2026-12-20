@@ -144,6 +144,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let _fractional = manager.get_fractional_scale(&surface, q, ());
 	let viewporter: wp_viewporter::WpViewporter = globals.bind(q, 1..=1, ())?;
 	let viewport = viewporter.get_viewport(&surface, q, ());
+	if std::env::args().nth(1).as_deref() == Some("--bar") {
+		let layers: layer::ZwlrLayerShellV1 = globals.bind(q, 4..=4, ())?;
+		let bar =
+			layers.get_layer_surface(&surface, None, layer::Layer::Top, "probe-bar".into(), q, ());
+		bar.set_anchor(panel::Anchor::Top | panel::Anchor::Left | panel::Anchor::Right);
+		bar.set_size(0, 36);
+		bar.set_exclusive_zone(36);
+		surface.commit();
+		while !state.configured {
+			queue.blocking_dispatch(&mut state)?;
+		}
+		assert_eq!(state.logical, (768, 36));
+		assert_eq!(state.scale, 200);
+		let seat: wl_seat::WlSeat = globals.bind(q, 5..=5, ())?;
+		let _pointer = seat.get_pointer(q, false);
+		let _keyboard = seat.get_keyboard(q, ());
+		let shm: wl_shm::WlShm = globals.bind(q, 1..=1, ())?;
+		let mut file = File::from(rustix::fs::memfd_create(
+			"panel",
+			rustix::fs::MemfdFlags::CLOEXEC,
+		)?);
+		use std::io::Write;
+		file.write_all(&0xff34cdefu32.to_ne_bytes().repeat(768 * 36))?;
+		let pool = shm.create_pool(file.as_fd(), 768 * 36 * 4, q, ());
+		let buffer = pool.create_buffer(0, 768, 36, 768 * 4, wl_shm::Format::Argb8888, q, 0);
+		surface.attach(Some(&buffer), 0, 0);
+		surface.damage_buffer(0, 0, 768, 36);
+		surface.frame(q, ());
+		surface.commit();
+		while !state.presented {
+			queue.blocking_dispatch(&mut state)?;
+		}
+		eprintln!("BAR_FRAME_DONE");
+		while !state.closed {
+			queue.blocking_dispatch(&mut state)?;
+		}
+		return Ok(());
+	}
 	let xdg = shell.get_xdg_surface(&surface, q, ());
 	let top = xdg.get_toplevel(q, ());
 	surface.commit();
@@ -397,6 +435,35 @@ impl Dispatch<wl_pointer::WlPointer, bool> for State {
 			} else if *hide {
 				pointer.set_cursor(serial, None, 0, 0);
 			}
+		}
+	}
+}
+
+use wayland_protocols_wlr::layer_shell::v1::client::{
+	zwlr_layer_shell_v1 as layer, zwlr_layer_surface_v1 as panel,
+};
+delegate_noop!(State:ignore layer::ZwlrLayerShellV1);
+impl Dispatch<panel::ZwlrLayerSurfaceV1, ()> for State {
+	fn event(
+		s: &mut Self,
+		p: &panel::ZwlrLayerSurfaceV1,
+		event: panel::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		match event {
+			panel::Event::Configure {
+				serial,
+				width,
+				height,
+			} => {
+				p.ack_configure(serial);
+				s.logical = (width as i32, height as i32);
+				s.configured = true;
+			}
+			panel::Event::Closed => s.closed = true,
+			_ => {}
 		}
 	}
 }

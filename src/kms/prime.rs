@@ -60,7 +60,8 @@ impl DisplayHead {
 		let refresh = app.dirty || app.direct.is_some();
 		if !sliding && let Some(frame) = &app.direct {
 			let (w, h) = self.output.mode.size();
-			if app.tiles.is_empty()
+			if !app.has_panels()
+				&& app.tiles.is_empty()
 				&& self.cursor.overlay.is_none()
 				&& frame.plain
 				&& app.blit(frame.dma.width(), frame.dma.height()).is_none()
@@ -90,7 +91,8 @@ impl DisplayHead {
 		if stats && !refresh {
 			eprintln!("KMS cursor-only app_upload_bytes=0");
 		}
-		if !sliding && refresh && !app.tiles.is_empty() {
+		let composed = app.has_panels() || !app.tiles.is_empty();
+		if !sliding && refresh && composed {
 			self.renderer.compose_tiles(app, parked);
 		}
 		let (buffer, fb) = &mut self.buffers[self.back];
@@ -101,7 +103,7 @@ impl DisplayHead {
 			card.map_dumb_buffer(buffer)?.as_mut(),
 			pitch,
 			self.cursor.overlay.as_ref(),
-			!sliding && refresh && app.tiles.is_empty(),
+			!sliding && refresh && !composed,
 		)?;
 		card.page_flip(self.output.crtc, *fb, PageFlipFlags::EVENT, None)?;
 		self.retired = self.front.take();

@@ -248,11 +248,13 @@ impl Scanout {
 		scene: &crate::outputs::Scene,
 		parked: &mut [crate::outputs::Parked],
 	) {
-		let partial =
-			!scene.changed_tiles.is_empty() && scene.changed_tiles.len() < scene.tiles.len();
+		let partial = !scene.has_panels()
+			&& !scene.changed_tiles.is_empty()
+			&& scene.changed_tiles.len() < scene.tiles.len();
 		if !partial {
 			self.upload(None, None);
 		}
+		self.paint_panels(scene, false);
 		let mut uploads = 0;
 		let mut bytes = 0usize;
 		let physical = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
@@ -312,8 +314,43 @@ impl Scanout {
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true))
 				.draw(&self.device, &self.queue, &self.image, frame, blit);
 		}
+		self.paint_panels(scene, true);
 		if self.stats {
 			eprintln!("KMS tiles uploaded={uploads} app_upload_bytes={bytes}");
+		}
+	}
+}
+
+impl Scanout {
+	fn paint_panels(&mut self, scene: &crate::outputs::Scene, above: bool) {
+		let px = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
+		for panel in scene
+			.panels
+			.iter()
+			.filter(|p| p.above() == above && scene.visible_panel(p))
+		{
+			let Some(frame) = panel.frame.as_ref() else {
+				continue;
+			};
+			let (w, h, _) = *frame;
+			let mut blit =
+				scene
+					.surface_blit(panel.surface(), w, h)
+					.unwrap_or(crate::scale::Blit {
+						src: [0., 0., w as f32, h as f32],
+						dst: [w, h],
+						origin: [0, 0],
+						clip: [w, h],
+					});
+			let r = panel.rect;
+			blit.origin = [px(r.x), px(r.y)];
+			blit.clip = [
+				(px(r.x + r.w) - px(r.x)) as u32,
+				(px(r.y + r.h) - px(r.y)) as u32,
+			];
+			self.overlay
+				.get_or_insert_with(|| blit::Scaler::new(&self.device, true))
+				.draw(&self.device, &self.queue, &self.image, frame, blit);
 		}
 	}
 }
