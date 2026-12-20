@@ -94,6 +94,9 @@ impl Relay {
 		self.queue.flush()?;
 		Ok(std::mem::take(&mut self.state.done))
 	}
+	pub fn prepare_read(&self) -> Option<wayland_client::backend::ReadEventsGuard> {
+		self.queue.prepare_read()
+	}
 	pub fn hide(&mut self) {
 		if self.active.is_some() {
 			self.child.attach(None, 0, 0);

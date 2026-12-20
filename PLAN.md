@@ -127,7 +127,7 @@ host key translation.
 
 The harness creates a private runtime directory and a headless Weston Vulkan
 display. It checks for idle presentations, a client frame and a clear after
-disconnect. The terminal check requires repeated DMA-BUF submissions and
+disconnect. The terminal check requires at least ten DMA-BUF submissions and
 rejects any CPU pixel upload reported by the renderer. These checks do not
 measure display latency, verify pixels or prove direct scanout.
 

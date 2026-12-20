@@ -139,6 +139,17 @@ fn main() -> Result<()> {
 			g.window.request_redraw();
 			continue;
 		}
+		// Mesa and winit share the host display with the relay. A concurrent
+		// reader can drain the socket after we dispatch pending events. Register
+		// before sleeping so a queued callback cannot lose its wakeup.
+		let _read_guard = if let Some(relay) = &desktop.app.relay {
+			let Some(guard) = relay.prepare_read() else {
+				continue;
+			};
+			Some(guard)
+		} else {
+			None
+		};
 		let mut fds = [
 			PollFd::new(&events, PollFlags::IN),
 			PollFd::new(&listener, PollFlags::IN),
