@@ -22,7 +22,7 @@ wait_socket(){
 weston -B headless --renderer=vulkan --socket=outer --idle-time=0 --no-config >"$runtime/host.log" 2>&1 &
 pids+=("$!")
 wait_socket outer
-WAYLAND_DISPLAY=outer RCOMP_FRAME_STATS=1 target/debug/rcomp >"$runtime/server.log" 2>&1 &
+WAYLAND_DISPLAY=outer RCOMP_FRAME_STATS=1 "${RCOMP_BINARY:-target/debug/rcomp}" >"$runtime/server.log" 2>&1 &
 pids+=("$!")
 wait_socket rcomp-0
 sleep 1

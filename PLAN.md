@@ -123,6 +123,27 @@ device paths.
 
 The installed session must also pass the full-workday test on hardware.
 
+### Build and verify the Nix package
+
+From the checkout, run `nix-build --no-out-link` to build the release binary.
+The package reads its version from Cargo.toml and vendors crates from
+Cargo.lock. To select a pinned package set, use
+`import ./default.nix { inherit pkgs; }` in the caller's Nix expression.
+
+Run `scripts/test-package` on NixOS. It runs the package in a temporary
+directory under headless Weston with a clean environment and software Vulkan.
+Set `RCOMP_SOFTWARE_ICD` to override the default x86-64 Lavapipe manifest.
+The smoke test checks idle presentation, client rendering and disconnect.
+For the standalone VM, build the probe with `nix-shell --run scripts/check`
+and run the following command from the checkout.
+
+```sh
+RCOMP_BINARY="$(nix-build --no-out-link)/bin/rcomp" RCOMP_TEST_LOCK=1 scripts/test-kms
+```
+
+The VM supplies its own driver and seat. The installed login session and
+hardware acceptance checks remain separate.
+
 ## 7. Traps to Avoid
 
 - Do not write GPU blur shaders before Phase 5. Prove nested rendering, DRM/KMS, and IPC with flat surfaces first.

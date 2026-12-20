@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Exercise the release closure without the checkout or development environment.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+package=$(nix-build "$root" --no-out-link)
+tools=$(nix-build --no-out-link -E '
+  with import <nixpkgs> { };
+  buildEnv {
+    name = "rcomp-smoke-tools";
+    paths = [ bash coreutils gnugrep weston ];
+    pathsToLink = [ "/bin" ];
+  }
+')
+runtime=$(mktemp -d)
+trap 'rm -rf "$runtime"' EXIT
+cp "$root/scripts/smoke" "$runtime/smoke"
+(
+	cd "$runtime"
+	env -i PATH="$tools/bin" RCOMP_BINARY="$package/bin/rcomp" \
+		VK_DRIVER_FILES="${RCOMP_SOFTWARE_ICD:-/run/opengl-driver/share/vulkan/icd.d/lvp_icd.x86_64.json}" \
+		"$tools/bin/bash" ./smoke
+)
