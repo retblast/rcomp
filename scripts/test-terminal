@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export RCOMP_TEST_CLIENT="${1:-../rterm/target/debug/rterm}"
+test -x "$RCOMP_TEST_CLIENT"
+runtime=$(mktemp -d)
+trap 'rm -rf "$runtime"' EXIT
+export XDG_RUNTIME_DIR="$runtime" RCOMP_TEST_HOME="$runtime"
+mkdir "$runtime/bin"
+for tool in bash stty; do ln -s "$(command -v "$tool")" "$runtime/bin/$tool"; done
+export VK_DRIVER_FILES="${RCOMP_SOFTWARE_ICD:-/run/opengl-driver/share/vulkan/icd.d/lvp_icd.x86_64.json}"
+test -r "$VK_DRIVER_FILES"
+cargo test --locked --bin rcomp server::terminal_test::test_server_terminal_keyboard_resize_close -- --exact --ignored --nocapture

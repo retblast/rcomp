@@ -350,9 +350,26 @@ impl App {
 			send_frames_surface_tree(t.wl_surface(), time)
 		}
 	}
+	pub fn key(&mut self, code: u32, pressed: bool, time: u32) {
+		use smithay::backend::input::KeyState;
+		if let Some(k) = self.seat.get_keyboard() {
+			k.input::<(), _>(
+				self,
+				(code + 8).into(),
+				if pressed {
+					KeyState::Pressed
+				} else {
+					KeyState::Released
+				},
+				SERIAL_COUNTER.next_serial(),
+				time,
+				|_, _, _| FilterResult::Forward,
+			);
+		}
+	}
 	pub fn input(&mut self, event: &winit::event::WindowEvent, time: u32) {
 		use smithay::{
-			backend::input::{ButtonState, KeyState},
+			backend::input::ButtonState,
 			input::pointer::{ButtonEvent, MotionEvent},
 		};
 		use winit::{
@@ -365,21 +382,8 @@ impl App {
 		};
 		match event {
 			E::KeyboardInput { event, .. } if !event.repeat => {
-				if let (Some(k), Some(code)) =
-					(self.seat.get_keyboard(), event.physical_key.to_scancode())
-				{
-					k.input::<(), _>(
-						self,
-						(code + 8).into(),
-						if event.state == ElementState::Pressed {
-							KeyState::Pressed
-						} else {
-							KeyState::Released
-						},
-						serial,
-						time,
-						|_, _, _| FilterResult::Forward,
-					);
+				if let Some(code) = event.physical_key.to_scancode() {
+					self.key(code, event.state == ElementState::Pressed, time);
 				}
 			}
 			E::CursorMoved { position, .. } => {
@@ -439,3 +443,7 @@ fn validates_padded_buffers() {
 	assert!(!valid(2, 2, 12, usize::MAX, 24));
 	assert!(!valid(2, 0, 12, 0, 24));
 }
+
+#[cfg(test)]
+#[path = "terminal_test.rs"]
+mod terminal_test;
