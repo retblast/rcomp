@@ -38,7 +38,15 @@ if [[ ${RCOMP_REQUIRE_RELAY:-0} == 1 ]]; then
 fi
 PATH="$client_path" WAYLAND_DISPLAY=rcomp-0 "${@:-weston-flower}" >"$runtime/client.log" 2>&1 &
 pids+=("$!")
-sleep 5
+for _ in {1..150}; do
+	kill -0 "${pids[2]}" 2>/dev/null || break
+	if [[ ${RCOMP_REQUIRE_RELAY:-0} == 1 ]]; then
+		if [[ $(grep -c '^relay upload_bytes=0' "$runtime/server.log" || true) -ge 2 ]]; then break; fi
+	elif grep -Eq 'upload_bytes=[1-9]|^relay upload_bytes=0' "$runtime/server.log"; then
+		break
+	fi
+	sleep .1
+done
 head -12 "$runtime/server.log"
 tail -12 "$runtime/client.log"
 kill -0 "${pids[1]}"
@@ -51,6 +59,9 @@ kill -0 "${pids[2]}"
 kill "${pids[2]}"
 wait "${pids[2]}" || true
 unset 'pids[2]'
-sleep .5
+for _ in {1..50}; do
+	if tail -1 "$runtime/server.log" | grep -q '^present upload_bytes=0 '; then break; fi
+	sleep .1
+done
 kill -0 "${pids[1]}"
 tail -1 "$runtime/server.log" | grep '^present upload_bytes=0 '
