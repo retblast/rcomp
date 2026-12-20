@@ -1,14 +1,15 @@
 [package]
 name = "rcomp"
-version = "0.2.0-dev.1"
+version = "0.2.0-dev.2"
 edition = "2024"
 
 [dependencies]
+input = { version = "0.9", default-features = false, features = ["libinput_1_19"] }
 drm = "0.14"
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-protocols = { version = "0.32", features = ["client"] }
-rustix = { version = "1", features = ["event"] }
+rustix = { version = "1", features = ["event", "fs"] }
 smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop"] }
 winit = { version = "0.30", default-features = false, features = ["wayland", "rwh_06", "wayland-dlopen"] }
 wgpu = { version = "30", default-features = false, features = ["std", "vulkan", "wgsl"] }

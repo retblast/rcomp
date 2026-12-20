@@ -162,12 +162,15 @@ Wayland client and checks QEMU screen captures before and after client exit.
 The guest must report two completed page flips. Diagnostics and captures
 are under `target/kms.*`.
 
-Only use `rcomp --drm DEVICE` in a disposable VM during this phase. It takes
+Only use `rcomp --drm DEVICE [--input EVENT_DEVICE]...` in a disposable VM during this phase. It takes
 DRM master directly. The backend picks a connected output and preferred mode,
 uses two XRGB framebuffers, and completes the callbacks for each submitted
 frame on its flip event. The Vulkan staging path reads back pixels and copies
 rows into the display buffer. It prioritizes compatibility during bring-up.
 
-The VM verifies single-output modesetting and presentation. Physical seat
-management, VT pause and resume, input devices, hotplug, simultaneous outputs,
+The VM sends keystrokes, motion, clicks and wheel input through virtio devices
+and checks the client protocol trace. Each named input device is opened by
+libinput. The fixture supplies device classification in place of a udev daemon.
+It also verifies single-output modesetting and presentation. Physical seat
+management, VT pause and resume, device discovery, hotplug, simultaneous outputs,
 fractional scaling, direct GPU buffer import and HDR remain open.

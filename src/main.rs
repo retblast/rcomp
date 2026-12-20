@@ -1,4 +1,5 @@
 mod damage;
+mod devices;
 mod kms;
 mod relay;
 mod renderer;
@@ -87,11 +88,17 @@ fn main() -> Result<()> {
 	if let Some(option) = args.next() {
 		if option == "--drm"
 			&& let Some(path) = args.next()
-			&& args.next().is_none()
 		{
-			return kms::run(std::path::Path::new(&path));
+			let mut inputs = Vec::new();
+			while let Some(flag) = args.next() {
+				if flag != "--input" {
+					return Err("expected --input DEVICE".into());
+				}
+				inputs.push(args.next().ok_or("missing input path")?);
+			}
+			return kms::run(std::path::Path::new(&path), &inputs);
 		}
-		return Err("usage: rcomp [--drm DEVICE]".into());
+		return Err("usage: rcomp [--drm DEVICE [--input DEVICE]...]".into());
 	}
 	let mut events = EventLoop::new()?;
 	let (mut display, app, listener) = server::init()?;

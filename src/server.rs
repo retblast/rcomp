@@ -382,84 +382,6 @@ impl App {
 			);
 		}
 	}
-	pub fn input(&mut self, event: &winit::event::WindowEvent, time: u32) {
-		use smithay::{
-			backend::input::ButtonState,
-			input::pointer::{ButtonEvent, MotionEvent},
-		};
-		use winit::{
-			event::{ElementState, MouseButton, WindowEvent as E},
-			platform::scancode::PhysicalKeyExtScancode,
-		};
-		let serial = SERIAL_COUNTER.next_serial();
-		let Some(p) = self.seat.get_pointer() else {
-			return;
-		};
-		match event {
-			E::KeyboardInput { event, .. } if !event.repeat => {
-				if let Some(code) = event.physical_key.to_scancode() {
-					self.key(code, event.state == ElementState::Pressed, time);
-				}
-			}
-			E::CursorMoved { position, .. } => {
-				let focus = self.mapped.clone().map(|t| (t, (0., 0.).into()));
-				p.motion(
-					self,
-					focus,
-					&MotionEvent {
-						location: (position.x, position.y).into(),
-						serial,
-						time,
-					},
-				);
-				p.frame(self);
-			}
-			E::MouseWheel { delta, phase, .. } => {
-				if let Some(frame) = self.scroll.event(*delta, *phase, time) {
-					p.axis(self, frame);
-					p.frame(self);
-				}
-			}
-			E::CursorLeft { .. } => {
-				self.scroll = Default::default();
-				p.motion(
-					self,
-					None,
-					&MotionEvent {
-						location: p.current_location(),
-						serial,
-						time,
-					},
-				);
-				p.frame(self);
-			}
-			E::MouseInput { button, state, .. } => {
-				let button = match button {
-					MouseButton::Left => 272,
-					MouseButton::Right => 273,
-					MouseButton::Middle => 274,
-					MouseButton::Back => 275,
-					MouseButton::Forward => 276,
-					_ => return,
-				};
-				p.button(
-					self,
-					&ButtonEvent {
-						serial,
-						time,
-						button,
-						state: if *state == ElementState::Pressed {
-							ButtonState::Pressed
-						} else {
-							ButtonState::Released
-						},
-					},
-				);
-				p.frame(self);
-			}
-			_ => {}
-		}
-	}
 }
 fn valid(w: usize, h: usize, stride: usize, start: usize, len: usize) -> bool {
 	(1..=8192).contains(&w)
@@ -483,3 +405,101 @@ fn validates_padded_buffers() {
 #[cfg(test)]
 #[path = "terminal_test.rs"]
 mod terminal_test;
+
+impl App {
+	pub fn pointer_motion(&mut self, position: Option<(f64, f64)>, time: u32) {
+		use smithay::input::pointer::MotionEvent;
+		let Some(p) = self.seat.get_pointer() else {
+			return;
+		};
+		let focus = position
+			.and_then(|_| self.mapped.clone())
+			.map(|s| (s, (0., 0.).into()));
+		let location = position
+			.map(Into::into)
+			.unwrap_or_else(|| p.current_location());
+		p.motion(
+			self,
+			focus,
+			&MotionEvent {
+				location,
+				time,
+				serial: SERIAL_COUNTER.next_serial(),
+			},
+		);
+		p.frame(self);
+	}
+	pub fn pointer_position(&self) -> (f64, f64) {
+		self.seat
+			.get_pointer()
+			.map(|p| {
+				let pos = p.current_location();
+				(pos.x, pos.y)
+			})
+			.unwrap_or_default()
+	}
+	pub fn pointer_button(&mut self, button: u32, pressed: bool, time: u32) {
+		use smithay::{backend::input::ButtonState, input::pointer::ButtonEvent};
+		let Some(p) = self.seat.get_pointer() else {
+			return;
+		};
+		let state = if pressed {
+			ButtonState::Pressed
+		} else {
+			ButtonState::Released
+		};
+		p.button(
+			self,
+			&ButtonEvent {
+				serial: SERIAL_COUNTER.next_serial(),
+				time,
+				button,
+				state,
+			},
+		);
+		p.frame(self);
+	}
+	pub fn pointer_axis(&mut self, frame: smithay::input::pointer::AxisFrame) {
+		if let Some(p) = self.seat.get_pointer() {
+			p.axis(self, frame);
+			p.frame(self);
+		}
+	}
+	pub fn input(&mut self, event: &winit::event::WindowEvent, time: u32) {
+		use winit::{
+			event::{ElementState, MouseButton, WindowEvent as E},
+			platform::scancode::PhysicalKeyExtScancode,
+		};
+		match event {
+			E::KeyboardInput { event, .. } if !event.repeat => {
+				if let Some(code) = event.physical_key.to_scancode() {
+					self.key(code, event.state == ElementState::Pressed, time)
+				}
+			}
+			E::CursorMoved { position, .. } => {
+				self.pointer_motion(Some((position.x, position.y)), time)
+			}
+			E::CursorLeft { .. } => {
+				self.scroll = Default::default();
+				self.pointer_motion(None, time);
+			}
+			E::MouseWheel { delta, phase, .. } => {
+				if let Some(frame) = self.scroll.event(*delta, *phase, time) {
+					self.pointer_axis(frame);
+				}
+			}
+			E::MouseInput { button, state, .. } => {
+				let button = match button {
+					MouseButton::Left => 272,
+					MouseButton::Right => 273,
+					MouseButton::Middle => 274,
+					MouseButton::Back => 275,
+					MouseButton::Forward => 276,
+					_ => return,
+				};
+				self.pointer_button(button, *state == ElementState::Pressed, time);
+			}
+			_ => {}
+		}
+	}
+}

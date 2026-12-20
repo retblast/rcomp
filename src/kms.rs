@@ -68,13 +68,14 @@ impl Card {
 	}
 }
 
-pub fn run(path: &Path) -> Result<()> {
+pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 	use drm::Device as _;
 	let card = Card(File::options().read(true).write(true).open(path)?);
 	card.acquire_master_lock()?;
 	let output = card.output()?;
 	let (w, h) = output.mode.size();
 	let size = (u32::from(w), u32::from(h));
+	let mut input = crate::devices::open(devices)?;
 	let renderer = Scanout::new(size.0, size.1)?;
 	let mut buffers = [card.buffer(size)?, card.buffer(size)?];
 	let (mut display, mut app, listener) = server::init()?;
@@ -113,6 +114,7 @@ pub fn run(path: &Path) -> Result<()> {
 			PollFd::new(&card, PollFlags::IN),
 			PollFd::new(&listener, PollFlags::IN),
 			PollFd::new(&display, PollFlags::IN),
+			PollFd::new(&input, PollFlags::IN),
 		];
 		match poll(&mut fds, None) {
 			Err(rustix::io::Errno::INTR) => continue,
@@ -140,7 +142,11 @@ pub fn run(path: &Path) -> Result<()> {
 				.handle()
 				.insert_client(stream, Arc::new(server::ClientState::default()))?;
 		}
+		let input_ready = fds[3].revents().contains(PollFlags::IN);
 		display.dispatch_clients(&mut app)?;
+		if input_ready {
+			crate::devices::dispatch(&mut input, &mut app, size)?;
+		}
 		display.flush_clients()?;
 		if app.dirty && pending.is_none() {
 			let (buffer, fb) = &mut buffers[back];
