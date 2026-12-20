@@ -60,6 +60,9 @@ pub(super) struct Cursor {
 	position: Option<(i32, i32)>,
 	initialized: bool,
 	failed: bool,
+	forced: bool,
+	pub(super) dirty: bool,
+	pub(super) overlay: Option<crate::scanout::Overlay>,
 }
 
 // The rest of this backend uses legacy modesets and page flips. Mixing atomic
@@ -69,6 +72,12 @@ pub(super) struct Cursor {
 	reason = "Use the cursor ioctls paired with legacy KMS modesetting"
 )]
 impl Cursor {
+	pub fn new() -> Self {
+		Self {
+			forced: std::env::var_os("RCOMP_SOFTWARE_CURSOR").is_some_and(|v| v == "1"),
+			..Self::default()
+		}
+	}
 	pub fn invalidate(&mut self) {
 		self.initialized = false;
 		self.failed = false;
@@ -91,9 +100,6 @@ impl Cursor {
 		pointer: &Pointer,
 		stats: bool,
 	) {
-		if self.failed {
-			return;
-		}
 		let scale = output.scale.factor();
 		let image = pointer.image.as_ref();
 		let pos = pointer.position.and_then(|(x, y)| {
@@ -113,11 +119,54 @@ impl Cursor {
 		{
 			return;
 		}
-		if let Err(err) = self.apply(card, output, pos, image, stats) {
+		let changed = self.image.as_ref() != image;
+		let hotspot = image.map_or((0, 0), |i| {
+			(
+				(f64::from(i.hotspot.0) * scale).round() as i32,
+				(f64::from(i.hotspot.1) * scale).round() as i32,
+			)
+		});
+		if !self.failed
+			&& !self.forced
+			&& let Err(err) = self.apply(card, output, pos, image, hotspot)
+		{
 			eprintln!("{} hardware cursor unavailable: {err}", output.name);
 			self.failed = true;
 			let _ = self.disable(card, output.crtc);
-			return;
+		}
+		if self.failed || self.forced {
+			if let Some((x, y)) = pos {
+				let layer = self.overlay.get_or_insert_with(|| crate::scanout::Overlay {
+					frame: (SIDE as u32, SIDE as u32, vec![]),
+					origin: (0, 0),
+				});
+				if layer.frame.2.is_empty() || self.image.as_ref() != image {
+					layer.frame.2.resize(SIDE * SIDE * 4, 0);
+					if let Some(image) = image {
+						draw_client(&mut layer.frame.2, SIDE * 4, image, scale);
+					} else {
+						draw(
+							&mut layer.frame.2,
+							SIDE * 4,
+							(24. * scale).round().clamp(1., SIDE as f64) as usize,
+						);
+					}
+					self.image = image.cloned();
+				}
+				layer.origin = (x.saturating_sub(hotspot.0), y.saturating_sub(hotspot.1));
+				self.dirty = true;
+			} else if self.overlay.take().is_some() {
+				self.dirty = true;
+			}
+		} else if self.overlay.take().is_some() {
+			self.dirty = true;
+		}
+		if stats
+			&& image.is_some()
+			&& pos.is_some()
+			&& (!self.initialized || self.position.is_none() || changed)
+		{
+			eprintln!("client cursor {} hotspot={hotspot:?}", output.name);
 		}
 		if stats && (!self.initialized || self.position.is_some() != pos.is_some()) {
 			eprintln!("cursor {} visible={}", output.name, pos.is_some());
@@ -131,19 +180,13 @@ impl Cursor {
 		output: &Output,
 		pos: Option<(i32, i32)>,
 		image: Option<&Image>,
-		stats: bool,
+		hotspot: (i32, i32),
 	) -> Result<()> {
 		let Some(pos) = pos else {
 			card.set_cursor::<DumbBuffer>(output.crtc, None)?;
 			return Ok(());
 		};
 		let scale = output.scale.factor();
-		let hotspot = image.map_or((0, 0), |i| {
-			(
-				(f64::from(i.hotspot.0) * scale).round() as i32,
-				(f64::from(i.hotspot.1) * scale).round() as i32,
-			)
-		});
 		let changed = self.buffer.is_none() || self.image.as_ref() != image;
 		if changed {
 			if self.spare.is_none() {
@@ -172,9 +215,6 @@ impl Cursor {
 		}
 		if changed || !self.initialized || self.position.is_none() {
 			card.set_cursor(output.crtc, self.buffer.as_ref())?;
-			if stats && image.is_some() {
-				eprintln!("client cursor {} hotspot={hotspot:?}", output.name);
-			}
 		}
 		let pos = (
 			pos.0.saturating_sub(hotspot.0),

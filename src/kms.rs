@@ -142,9 +142,11 @@ impl DisplayHead {
 			app.frame.as_ref().and_then(|(w, h, _)| app.blit(*w, *h)),
 			card.map_dumb_buffer(&mut buffers[0].0)?.as_mut(),
 			pitch,
+			None,
+			true,
 		)?;
 		let head = Self {
-			cursor: cursor::Cursor::default(),
+			cursor: cursor::Cursor::new(),
 			pending: None,
 			front: None,
 			retired: None,
@@ -383,10 +385,11 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 			for (head, scene) in heads.iter_mut().zip(&mut app.scenes) {
 				head.cursor
 					.update(&card, &head.output, scene, &pointer, stats);
-				if scene.dirty && head.pending.is_none() {
+				if (scene.dirty || head.cursor.dirty) && head.pending.is_none() {
 					head.submit(&card, scene, stats)?;
 					head.pending = Some(scene.callbacks());
 					scene.dirty = false;
+					head.cursor.dirty = false;
 				}
 			}
 		}

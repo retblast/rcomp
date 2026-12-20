@@ -2,13 +2,14 @@ use crate::scale::Blit;
 use wgpu::*;
 
 pub struct Scaler {
+	overlay: bool,
 	pipeline: RenderPipeline,
 	sampler: Sampler,
 	uniform: Buffer,
 	input: Option<(Texture, BindGroup)>,
 }
 impl Scaler {
-	pub fn new(device: &Device) -> Self {
+	pub fn new(device: &Device, overlay: bool) -> Self {
 		let shader = device.create_shader_module(include_wgsl!("blit.wgsl"));
 		let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
 			label: Some("Surface viewport"),
@@ -23,7 +24,11 @@ impl Scaler {
 				module: &shader,
 				entry_point: Some("fragment"),
 				compilation_options: Default::default(),
-				targets: &[Some(TextureFormat::Bgra8Unorm.into())],
+				targets: &[Some(ColorTargetState {
+					format: TextureFormat::Bgra8Unorm,
+					blend: overlay.then_some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+					write_mask: ColorWrites::ALL,
+				})],
 			}),
 			primitive: Default::default(),
 			multisample: Default::default(),
@@ -43,6 +48,7 @@ impl Scaler {
 			mapped_at_creation: false,
 		});
 		Self {
+			overlay,
 			pipeline,
 			sampler,
 			uniform,
@@ -121,7 +127,11 @@ impl Scaler {
 					depth_slice: None,
 					resolve_target: None,
 					ops: Operations {
-						load: LoadOp::Clear(Color::BLACK),
+						load: if self.overlay {
+							LoadOp::Load
+						} else {
+							LoadOp::Clear(Color::BLACK)
+						},
 						store: StoreOp::Store,
 					},
 				})],
@@ -129,7 +139,19 @@ impl Scaler {
 			});
 			pass.set_pipeline(&self.pipeline);
 			pass.set_bind_group(0, &*group, &[]);
-			pass.set_scissor_rect(0, 0, dw.min(target.width()), dh.min(target.height()));
+			let (left, top) = if self.overlay {
+				(-x as i64, -y as i64)
+			} else {
+				(0, 0)
+			};
+			let x0 = left.max(0);
+			let y0 = top.max(0);
+			let x1 = (left + i64::from(dw)).min(i64::from(target.width()));
+			let y1 = (top + i64::from(dh)).min(i64::from(target.height()));
+			if x0 >= x1 || y0 >= y1 {
+				return;
+			}
+			pass.set_scissor_rect(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
 			pass.draw(0..3, 0..1);
 		}
 		queue.submit([encoder.finish()]);

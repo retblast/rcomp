@@ -3,7 +3,14 @@ mod blit;
 use crate::Result;
 use wgpu::{self as gpu, TextureUsages as Usage};
 
+pub struct Overlay {
+	pub frame: (u32, u32, Vec<u8>),
+	pub origin: (i32, i32),
+}
+
 pub struct Scanout {
+	overlay: Option<blit::Scaler>,
+	underlay: Option<gpu::Texture>,
 	scaler: Option<blit::Scaler>,
 	device: gpu::Device,
 	queue: gpu::Queue,
@@ -43,6 +50,8 @@ impl Scanout {
 		});
 		Ok(Self {
 			scaler: None,
+			overlay: None,
+			underlay: None,
 			device,
 			queue,
 			image,
@@ -57,11 +66,118 @@ impl Scanout {
 		blit: Option<crate::scale::Blit>,
 		target: &mut [u8],
 		pitch: usize,
+		overlay: Option<&Overlay>,
+		refresh: bool,
 	) -> Result<()> {
+		let size = self.image.size();
+		if refresh {
+			self.upload(frame, blit);
+		}
+		// Save only the covered rectangle. Restore it after the staging copy so
+		// cursor-only frames can reuse the clean application texture.
+		let mut encoder = self.device.create_command_encoder(&Default::default());
+		let covered = overlay.and_then(|layer| {
+			let (x, y) = layer.origin;
+			let (w, h, _) = &layer.frame;
+			let origin = gpu::Origin3d {
+				x: x.max(0) as u32,
+				y: y.max(0) as u32,
+				z: 0,
+			};
+			let width = (x.saturating_add(*w as i32).max(0) as u32)
+				.min(size.width)
+				.saturating_sub(origin.x);
+			let height = (y.saturating_add(*h as i32).max(0) as u32)
+				.min(size.height)
+				.saturating_sub(origin.y);
+			if width == 0 || height == 0 {
+				return None;
+			}
+			let rect = gpu::Extent3d {
+				width,
+				height,
+				depth_or_array_layers: 1,
+			};
+			let backup = self.underlay.get_or_insert_with(|| {
+				self.device.create_texture(&gpu::TextureDescriptor {
+					label: Some("Cursor background"),
+					size: gpu::Extent3d {
+						width: *w,
+						height: *h,
+						depth_or_array_layers: 1,
+					},
+					mip_level_count: 1,
+					sample_count: 1,
+					dimension: gpu::TextureDimension::D2,
+					format: gpu::TextureFormat::Bgra8Unorm,
+					usage: Usage::COPY_SRC | Usage::COPY_DST,
+					view_formats: &[],
+				})
+			});
+			let mut region = self.image.as_image_copy();
+			region.origin = origin;
+			encoder.copy_texture_to_texture(region, backup.as_image_copy(), rect);
+			Some((region, backup.as_image_copy(), rect))
+		});
+		if covered.is_some() {
+			self.queue.submit([encoder.finish()]);
+			encoder = self.device.create_command_encoder(&Default::default());
+		}
+		if let Some(layer) = overlay {
+			let (w, h, _) = &layer.frame;
+			let (x, y) = layer.origin;
+			let blit = crate::scale::Blit {
+				src: [-(x as f32), -(y as f32), *w as f32, *h as f32],
+				dst: [*w, *h],
+			};
+			self.overlay
+				.get_or_insert_with(|| blit::Scaler::new(&self.device, true))
+				.draw(&self.device, &self.queue, &self.image, &layer.frame, blit);
+		}
+
+		encoder.copy_texture_to_buffer(
+			self.image.as_image_copy(),
+			gpu::TexelCopyBufferInfo {
+				buffer: &self.staging,
+				layout: gpu::TexelCopyBufferLayout {
+					offset: 0,
+					bytes_per_row: Some(self.stride),
+					rows_per_image: None,
+				},
+			},
+			size,
+		);
+		if let Some((region, backup, rect)) = covered {
+			encoder.copy_texture_to_texture(backup, region, rect);
+		}
+		self.queue.submit([encoder.finish()]);
+		let slice = self.staging.slice(..);
+		let (tx, rx) = std::sync::mpsc::sync_channel(1);
+		slice.map_async(gpu::MapMode::Read, move |outcome| {
+			let _ = tx.send(outcome);
+		});
+		self.device.poll(gpu::PollType::wait_indefinitely())?;
+		rx.recv()??;
+		let pixels = slice.get_mapped_range()?;
+		let row = size.width as usize * 4;
+		for (dst, src) in target
+			.chunks_exact_mut(pitch)
+			.zip(pixels.chunks_exact(self.stride as usize))
+		{
+			dst[..row].copy_from_slice(&src[..row]);
+		}
+		drop(pixels);
+		self.staging.unmap();
+		Ok(())
+	}
+}
+
+impl Scanout {
+	fn upload(&mut self, frame: Option<&(u32, u32, Vec<u8>)>, blit: Option<crate::scale::Blit>) {
 		let size = self.image.size();
 		if let (Some(frame), Some(blit)) = (frame, blit) {
 			self.scaler
-				.get_or_insert_with(|| blit::Scaler::new(&self.device))
+				.get_or_insert_with(|| blit::Scaler::new(&self.device, false))
 				.draw(&self.device, &self.queue, &self.image, frame, blit);
 		} else {
 			if frame.is_none_or(|(w, h, _)| *w < size.width || *h < size.height) {
@@ -98,37 +214,5 @@ impl Scanout {
 				);
 			}
 		}
-		let mut encoder = self.device.create_command_encoder(&Default::default());
-		encoder.copy_texture_to_buffer(
-			self.image.as_image_copy(),
-			gpu::TexelCopyBufferInfo {
-				buffer: &self.staging,
-				layout: gpu::TexelCopyBufferLayout {
-					offset: 0,
-					bytes_per_row: Some(self.stride),
-					rows_per_image: None,
-				},
-			},
-			size,
-		);
-		self.queue.submit([encoder.finish()]);
-		let slice = self.staging.slice(..);
-		let (tx, rx) = std::sync::mpsc::sync_channel(1);
-		slice.map_async(gpu::MapMode::Read, move |outcome| {
-			let _ = tx.send(outcome);
-		});
-		self.device.poll(gpu::PollType::wait_indefinitely())?;
-		rx.recv()??;
-		let pixels = slice.get_mapped_range()?;
-		let row = size.width as usize * 4;
-		for (dst, src) in target
-			.chunks_exact_mut(pitch)
-			.zip(pixels.chunks_exact(self.stride as usize))
-		{
-			dst[..row].copy_from_slice(&src[..row]);
-		}
-		drop(pixels);
-		self.staging.unmap();
-		Ok(())
 	}
 }

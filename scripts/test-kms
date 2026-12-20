@@ -56,6 +56,7 @@ set -e
 export XDG_RUNTIME_DIR=/run HOME=/tmp XKB_CONFIG_ROOT=/xkb LD_LIBRARY_PATH=/lib
 export VK_DRIVER_FILES=/lvp.json RCOMP_FRAME_STATS=1 WAYLAND_DISPLAY=rcomp-0
 export RCOMP_SCALE_120=$(cat /test-scale)
+if test -f /software; then export RCOMP_SOFTWARE_CURSOR=1; fi
 chmod 700 /run
 systemd-udevd --daemon
 udevadm trigger --action=add --subsystem-match=input
@@ -93,6 +94,19 @@ for i in $(seq 1 100); do
 	sleep .1
 done
 cat /run/log
+if test -f /software; then
+ WAYLAND_DEBUG=client scanout_probe ff123456 --crosshair 2>/run/base &
+ for i in $(seq 1 60); do grep -qs CURSOR_FRAME_DONE /run/base && break; sleep .1; done
+ grep -q CURSOR_FRAME_DONE /run/base || { cat /run/log; exit 1; }
+ sleep .4
+ echo OVERLAY_START
+ for i in $(seq 1 60); do grep -q 'wl_pointer.*motion(' /run/base && break; sleep .1; done
+ sleep 1
+ echo OVERLAY_END
+ sleep 1
+ cat /run/log
+ exit 0
+fi
 WAYLAND_DEBUG=client weston-flower 2>/run/wire &
 client=$!
 sleep 2
@@ -260,6 +274,10 @@ echo BOTH_RESTORED
 sleep 1
 GUEST
 echo "$RCOMP_SCALE_120,160" > "$root/test-scale"
+if [[ ${RCOMP_SOFTWARE_CURSOR:-0} == 1 ]]; then
+ test "$RCOMP_SCALE_120" = 200
+ touch "$root/software"
+fi
 chmod +x "$root/init"
 (cd "$root" && find . -print0 | cpio --null -o -H newc --quiet) > "$work/initrd"
 echo "Guest diagnostics in $work"
@@ -270,6 +288,22 @@ echo "Guest diagnostics in $work"
 		-display none -serial file:console -no-reboot \
 		-kernel "$kernel/bzImage" -initrd initrd -append 'console=ttyS0 quiet panic=-1' \
 		-monitor stdio < <(
+			if [[ -f root/software ]]; then
+				for state in OVERLAY_START OVERLAY_END; do
+					for _ in {1..300}; do
+						grep -qs "Power down" console && exit 1
+						if grep -qs "$state" console; then
+							echo "screendump $state.ppm"
+							if [[ $state == OVERLAY_START ]]; then
+								for _ in {1..24}; do echo "mouse_move 100 100"; sleep .02; done
+							fi
+							break
+						fi
+						sleep .1
+					done
+				done
+				exit 0
+			fi
 			for state in CLIENT_VISIBLE REMOVE_KEYBOARD REPLACE_KEYBOARD KEYBOARD_READY VT_REQUEST VT_INACTIVE VISIBLE_AGAIN DISPLAY_RESTORED BASE_WINDOW LAUNCH_WINDOW SECOND_WINDOW FIRST_AGAIN SECOND_AGAIN AFTER_CLOSE CLIENT_CLOSED PROBE_FRAME_0 PROBE_FRAME_1 PROBE_FRAME_2 BOTH_VISIBLE RETURN_LEFT LEFT_ONLY BOTH_RESTORED; do
 				for _ in {1..300}; do
 					if grep -qs "Power down" console; then exit 1; fi
@@ -330,6 +364,27 @@ echo "Guest diagnostics in $work"
 		) >monitor 2>&1
 )
 cat "$work/console"
+if [[ -f "$root/software" ]]; then
+ grep -q "KMS cursor-only app_upload_bytes=0" "$work/console"
+ perl -e '
+ for my $file (@ARGV) {
+  open my $fh, "<", $file or die "$file: $!";
+  die "format" unless <$fh> eq "P6\n" && <$fh> eq "1280 800\n" && <$fh> eq "255\n";
+  local $/;
+  my $rgb=<$fh>;
+  my $expected=("\x12\x34\x56" x 333 . "\0" x (947*3)) x 333 . "\0" x (467*1280*3);
+  my ($x,$y)=$file =~ /START/ ? (-10,-10) : (1268,788);
+  for my $v (0..19) {
+   for my $u (0..19) {
+    next unless ($u >= 8 && $u < 12) || ($v >= 8 && $v < 12);
+    next if $x+$u<0 || $y+$v<0 || $x+$u>=1280 || $y+$v>=800;
+    substr($expected,(($y+$v)*1280+$x+$u)*3,3)="\x34\xcd\xef";
+   }
+  }
+  die "cursor mismatch in $file" unless $rgb eq $expected;
+ }' "$work"/OVERLAY_{START,END}.ppm
+ exit 0
+fi
 grep -q 'KMS flip complete' "$work/console"
 grep -q "CLIENT_CLOSED" "$work/console"
 grep -q "INPUT_OK" "$work/console"

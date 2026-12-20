@@ -50,9 +50,11 @@ impl DisplayHead {
 	}
 
 	pub(super) fn submit(&mut self, card: &Card, app: &mut Scene, stats: bool) -> Result<()> {
+		let refresh = app.dirty || app.direct.is_some();
 		if let Some(frame) = &app.direct {
 			let (w, h) = self.output.mode.size();
-			if frame.plain
+			if self.cursor.overlay.is_none()
+				&& frame.plain
 				&& app.blit(frame.dma.width(), frame.dma.height()).is_none()
 				&& frame.dma.width() == u32::from(w)
 				&& frame.dma.height() == u32::from(h)
@@ -77,6 +79,9 @@ impl DisplayHead {
 				eprintln!("KMS DMA-BUF staging");
 			}
 		}
+		if stats && !refresh {
+			eprintln!("KMS cursor-only app_upload_bytes=0");
+		}
 		let (buffer, fb) = &mut self.buffers[self.back];
 		let pitch = buffer.pitch() as usize;
 		self.renderer.render(
@@ -84,6 +89,8 @@ impl DisplayHead {
 			app.frame.as_ref().and_then(|(w, h, _)| app.blit(*w, *h)),
 			card.map_dumb_buffer(buffer)?.as_mut(),
 			pitch,
+			self.cursor.overlay.as_ref(),
+			refresh,
 		)?;
 		card.page_flip(self.output.crtc, *fb, PageFlipFlags::EVENT, None)?;
 		self.retired = self.front.take();

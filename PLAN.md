@@ -304,6 +304,14 @@ runs only while the active cursor has outstanding requests.
 The VM checks visibility after VT resume, application switches, close and
 crossing between displays. A crosshair fixture commits its image before
 the pointer enters, requests two frames and reuses the image after Alt+Tab.
-The backend logs a driver rejection and keeps the session running. Large
-images can clip at the hardware plane edge. Software fallback, cursor
-viewport transforms and DMA-BUF cursor images remain open.
+
+If a driver rejects the cursor, Vulkan blends the pointer into the output.
+The renderer saves the covered rectangle and restores it after the staging
+copy. Motion reuses the application texture. This path still reads back the
+output and requires a page flip. A visible overlay prevents direct scanout.
+The backend retries the hardware cursor after session resume.
+
+Run `RCOMP_SOFTWARE_CURSOR=1 scripts/test-kms` to force the fallback at 5/3
+scale. The test compares both corner captures with the expected pixels and
+checks that pointer motion skips the application upload. Large images can
+clip at 64 pixels. Cursor viewport transforms and DMA-BUF images remain open.
