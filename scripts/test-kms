@@ -32,7 +32,21 @@ icd=${RCOMP_SOFTWARE_ICD:-/run/opengl-driver/share/vulkan/icd.d/lvp_icd.x86_64.j
 driver=$(sed -n 's/.*"library_path": "\([^"]*\)".*/\1/p' "$icd")
 cp -L "$driver" "$root/lib/libvulkan_lvp.so"
 sed "s|$driver|/lib/libvulkan_lvp.so|" "$icd" > "$root/lvp.json"
-for exe in "$root"/bin/{rcomp,scanout_probe,weston-flower,udevadm,seatd} "$driver" "${deps[3]}/lib/libvulkan.so.1"; do
+extra_libs=()
+if [[ ${RCOMP_TEST_RSHELL:-0} == 1 ]]; then
+shell=$(dirname "$(readlink -f "$(command -v rshell)")")/.rshell-wrapped
+cp "$shell" "$root/bin/rshell-probe"
+mkdir -p "$root/fonts" "$root/etc/fonts"
+cp "$(fc-match -f '%{file}' 'DejaVu Sans')" "$root/fonts/"
+cat >"$root/etc/fonts/fonts.conf" <<'XML'
+<fontconfig><dir>/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>
+XML
+cp -L "$(ldd "$(command -v fc-match)" | awk '$1=="libfontconfig.so.1"{print $3}')" "$root/lib/"
+cp -L "$(ldd "$root/bin/rcomp" | awk '$1=="libxkbcommon.so.0"{print $3}')" "$root/lib/"
+ldd "$shell" | awk '/=> \//{print $3}' | xargs -I{} cp --update=none -L {} "$root/lib/"
+extra_libs+=("$root"/lib/*.so* "$root/bin/rshell-probe")
+fi
+for exe in "${extra_libs[@]}" "$root"/bin/{rcomp,scanout_probe,weston-flower,udevadm,seatd} "$driver" "${deps[3]}/lib/libvulkan.so.1"; do
 	ldd "$exe" | awk '/=> \//{print $3} /^\s*\/nix/{print $1} $1 ~ /^\/nix/{print $1}'
 done | sort -u | while read -r lib; do install -D -m 755 "$lib" "$root$lib"; done
 extra_modules=()
@@ -103,6 +117,24 @@ for i in $(seq 1 100); do
 	sleep .1
 done
 cat /run/log
+if test -x /bin/rshell-probe; then
+ export FONTCONFIG_FILE=/etc/fonts/fonts.conf XDG_SESSION_TYPE=wayland WGPU_BACKEND=vulkan
+ mkdir -p /dev/shm
+ timeout 20 rshell-probe --layer-shell-test --layer-shell-test-seconds 6 >/run/rshell.log 2>&1 &
+ probe=$!
+ for i in $(seq 1 100); do
+  grep -q 'harness opened' /run/rshell.log && break
+  kill -0 "$probe" || break
+  sleep .1
+ done
+ sleep 1
+ echo RSHELL_READY
+ wait "$probe" || { tail -20 /run/rshell.log; exit 1; }
+ grep 'rshell layer-shell test:' /run/rshell.log
+ kill -0 "$server"
+ echo RSHELL_DONE
+ exit 0
+fi
 if test -f /layer; then
  trap 'if [ "$?" != 0 ]; then tail -30 /run/log /run/app /run/panel; fi; poweroff -f' EXIT
  WAYLAND_DEBUG=client scanout_probe ff123456 2>/run/app &
@@ -515,7 +547,26 @@ echo "Guest diagnostics in $work"
 		-display none -serial file:console -no-reboot \
 		-kernel "$kernel/bzImage" -initrd initrd -append 'console=ttyS0 quiet panic=-1' \
 		-monitor stdio < <(
-			if [[ -f root/layer ]]; then
+			if [[ -x root/bin/rshell-probe ]]; then
+ for _ in {1..200}; do
+  grep -qs 'Power down' console && exit 1
+  if grep -qs RSHELL_READY console; then
+   echo 'screendump RSHELL.ppm'
+   for _ in {1..15}; do echo 'mouse_move -100 -100'; sleep .02; done
+   sleep .3
+   echo 'mouse_move 24 10'; sleep .3
+   echo 'mouse_button 1'; sleep .1; echo 'mouse_button 0'; sleep .3
+   for _ in {1..10}; do echo 'mouse_move 100 0'; sleep .03; done
+   sleep .3
+   echo 'mouse_move 0 24'; sleep .3
+   echo 'mouse_button 1'; sleep .1; echo 'mouse_button 0'
+   break
+  fi
+  sleep .1
+ done
+ exit 0
+fi
+if [[ -f root/layer ]]; then
  for state in BAR_INITIAL BAR_VISIBLE BAR_FOCUS BAR_FULL BAR_RESTORED BAR_CLOSED DEMAND_VISIBLE DEMAND_CLICK EXCLUSIVE_VISIBLE DEMAND_RESTORED APP_CLICK; do
   for _ in {1..200}; do
    grep -qs "Power down" console && exit 1
@@ -731,6 +782,13 @@ fi
 		) >monitor 2>&1
 )
 cat "$work/console"
+if [[ -x "$root/bin/rshell-probe" ]]; then
+ grep -q RSHELL_DONE "$work/console"
+ grep -q 'layer control click output=.* count=1' "$work/console"
+ grep -q 'underlay click count=1' "$work/console"
+ test -s "$work/RSHELL.ppm"
+ exit 0
+fi
 if [[ -f "$root/layer" ]]; then
  grep -q FOCUS_OK "$work/console"
  for state in DEMAND_VISIBLE DEMAND_CLICK DEMAND_RESTORED APP_CLICK; do

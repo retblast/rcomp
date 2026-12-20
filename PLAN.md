@@ -454,11 +454,12 @@ release. Shell drag events remain open.
 
 ### Standalone layer surfaces
 
-The KMS session advertises wlr-layer-shell v4. An explicit output selects
+The KMS session advertises wlr-layer-shell v5. An explicit output selects
 the display. An unassigned surface uses the display under the pointer.
 The compositor configures the surface on its first commit. It applies
 anchors, margins and exclusive zones in logical coordinates. Mapped panels
 reserve space for applications. Removing a panel restores the work area.
+A corner panel can select one anchored edge for its reservation.
 Removing an output closes its panels.
 
 Vulkan draws background and bottom surfaces below windows. Top and overlay
@@ -482,3 +483,8 @@ the keyboard event logs for misdirected keys and compares the overlay
 position and restored panel against the expected pixels. The fixture uses
 protocol clients. The complete RShell session, XDG popups attached to layer
 surfaces and blur remain open. Keyboard focus alone cannot lock a session.
+
+Run `RCOMP_TEST_RSHELL=1 scripts/test-kms` with the installed NixOS
+RShell package and fontconfig. The VM runs the RShell layer harness with
+its own Vulkan driver. It checks a control click and a click through the
+panel to the application below. The guest retains no host shell settings.

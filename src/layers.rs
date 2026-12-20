@@ -1,5 +1,6 @@
 //! Output-local layer surfaces. A panel reserves space only while mapped.
 mod focus;
+pub(crate) mod protocol;
 use crate::{
 	outputs::Scene,
 	server::{App, copy_shm},
@@ -24,8 +25,16 @@ pub struct Panel {
 	pub rect: Rect,
 	pub state: State,
 	committed: bool,
+	edge: Option<Anchor>,
+	pending_edge: Option<Anchor>,
 }
 impl Panel {
+	fn reservation(&self) -> State {
+		State {
+			anchor: self.edge.unwrap_or(self.state.anchor),
+			..self.state
+		}
+	}
 	pub fn above(&self) -> bool {
 		matches!(self.state.layer, Layer::Top | Layer::Overlay)
 	}
@@ -124,7 +133,7 @@ impl Scene {
 		let mut area = self.full_area();
 		for panel in &self.panels {
 			if panel.frame.is_some() {
-				reserve(panel.state, &mut area);
+				reserve(panel.reservation(), &mut area);
 			}
 		}
 		area
@@ -153,7 +162,7 @@ impl Scene {
 				p.role.send_pending_configure();
 				self.scale.notify(p.surface());
 				if p.frame.is_some() {
-					reserve(p.state, &mut area);
+					reserve(p.reservation(), &mut area);
 				}
 			}
 		}
@@ -201,11 +210,26 @@ impl App {
 		panel.committed = true;
 		let buffer = with_states(surface, |s| {
 			panel.state = *s.cached_state.get::<State>().current();
+			panel.edge = panel.pending_edge;
 			let mut attrs = s.cached_state.get::<SurfaceAttributes>();
 			let current = attrs.current();
 			current.damage.clear();
 			current.buffer.take()
 		});
+		if panel
+			.edge
+			.is_some_and(|edge| !panel.state.anchor.contains(edge))
+		{
+			use smithay::reexports::{
+				wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_surface_v1::Error,
+				wayland_server::Resource,
+			};
+			panel
+				.role
+				.shell_surface()
+				.post_error(Error::InvalidExclusiveEdge, "edge must be anchored");
+			return true;
+		}
 		match buffer {
 			Some(BufferAssignment::NewBuffer(b)) => {
 				if !panel.role.ensure_configured() {
@@ -223,6 +247,8 @@ impl App {
 			Some(BufferAssignment::Removed) => {
 				panel.frame = None;
 				panel.committed = false;
+				panel.edge = None;
+				panel.pending_edge = None;
 			}
 			None => {}
 		}
@@ -284,13 +310,14 @@ impl WlrLayerShellHandler for App {
 				..Default::default()
 			},
 			committed: false,
+			edge: None,
+			pending_edge: None,
 		});
 	}
 	fn layer_destroyed(&mut self, role: LayerSurface) {
 		self.remove_panel(role.wl_surface());
 	}
 }
-smithay::delegate_layer_shell!(App);
 
 #[test]
 fn test_layer_reservations_and_margins() {

@@ -274,10 +274,7 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 			intercepted_vts: 0,
 			layouts: Default::default(),
 			standalone,
-			layer_shell: smithay::wayland::shell::wlr_layer::WlrLayerShellState::new_with_filter::<
-				App,
-				_,
-			>(&dh, move |_| standalone),
+			layer_shell: crate::layers::protocol::init(&dh, standalone),
 			relay: None,
 			dmabuf: smithay::wayland::dmabuf::DmabufState::new(),
 			dh: dh.clone(),
