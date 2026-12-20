@@ -142,8 +142,11 @@ pub fn dispatch(
 			Event::Gesture(GestureEvent::Swipe(event)) => {
 				let device = event.device();
 				let id = device.sysname();
+				app.idle.activity(std::time::Instant::now());
 				match event {
-					GestureSwipeEvent::Begin(e) => app.swipe.begin(id, e.finger_count()),
+					GestureSwipeEvent::Begin(e) if !app.is_locked() => {
+						app.swipe.begin(id, e.finger_count())
+					}
 					GestureSwipeEvent::Update(e) => app.swipe.update(id, e.time(), e.dx(), e.dy()),
 					GestureSwipeEvent::End(e) => {
 						app.release_swipe(id, e.time(), e.cancelled());

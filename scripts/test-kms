@@ -305,7 +305,7 @@ if test -x /bin/rshell-probe; then
  exit 0
 fi
 if test -f /layer; then
- trap 'if [ "$?" != 0 ]; then tail -30 /run/log /run/app /run/panel; fi; poweroff -f' EXIT
+ trap 'if [ "$?" != 0 ]; then tail -30 /run/log /run/app /run/panel /run/popup; fi; poweroff -f' EXIT
  WAYLAND_DEBUG=client scanout_probe ff123456 2>/run/app &
  sleep 1
  echo BAR_INITIAL
@@ -367,6 +367,141 @@ if test -f /layer; then
  grep -q "KMS panel upload_bytes=0 reused_bytes=110592" /run/log
  test "$(grep -c "KMS panel upload_bytes=110592 reused_bytes=0" /run/log)" = 2
  echo FOCUS_OK
+ sleep .4
+ WAYLAND_DEBUG=client scanout_probe --bar popup 2>/run/popup &
+ menu=$!
+ sleep .8
+ grep -q BAR_FRAME_DONE /run/popup
+ echo POPUP_BAR
+ popup_wait() {
+  for i in $(seq 1 60); do test "$(grep -c "$1" /run/popup)" -ge "$2" && return 0; sleep .1; done
+  tail -30 /run/popup
+  exit 1
+ }
+ popup_wait POPUP_FRAME_DONE 1
+ sleep .5
+ echo POPUP_VISIBLE
+ popup_wait POPUP_CLICKED 1
+ grep -q 'wl_keyboard.*key(.*, 44, 1)' /run/popup
+ if grep -q 'wl_keyboard.*key(.*, 44, ' /run/app; then exit 1; fi
+ echo POPUP_CLICKED
+ popup_wait POPUP_DONE 1
+ sleep .5
+ echo POPUP_DISMISSED
+ wait_key app 38
+ if grep -q 'wl_keyboard.*key(.*, 38, ' /run/popup; then exit 1; fi
+ popup_wait POPUP_FRAME_DONE 2
+ sleep .5
+ echo POPUP_REOPENED
+ sleep .8
+ kill "$menu"
+ sleep 1
+ kill -0 "$server"
+ test "$(grep -c 'POPUP_CONFIGURE 568 36 200 150' /run/popup)" = 2
+ test "$(grep -c 'KMS panel upload_bytes=120000 reused_bytes=0' /run/log)" = 2
+ echo POPUP_CLOSED
+ sleep .6
+ exit 0
+fi
+if test -f /toplevel_popup; then
+ trap 'if [ "$?" != 0 ]; then tail -30 /run/log /run/tp; fi; poweroff -f' EXIT
+ WAYLAND_DEBUG=client scanout_probe --toplevel-popup 2>/run/tp &
+ tp=$!
+ tp_wait() {
+  for i in $(seq 1 60); do test "$(grep -c "$1" /run/tp)" -ge "$2" && return 0; sleep .1; done
+  tail -30 /run/tp
+  exit 1
+ }
+ tp_wait TOPLEVEL_FRAME_DONE 1
+ sleep .5
+ echo TP_READY
+ tp_wait TOPLEVEL_POPUP_FRAME_DONE 1
+ sleep .5
+ echo TP_VISIBLE
+ tp_wait TOPLEVEL_POPUP_CLICKED 1
+ grep -q 'wl_keyboard.*key(.*, 44, 1)' /run/tp
+ echo TP_CLICKED
+ tp_wait TOPLEVEL_POPUP_DONE 1
+ sleep .5
+ echo TP_DISMISSED
+ tp_wait 'wl_keyboard.*key(.*, 38, 1)' 1
+ tp_wait TOPLEVEL_POPUP_FRAME_DONE 2
+ sleep .5
+ echo TP_REOPENED
+ sleep .6
+ kill "$tp"
+ wait "$tp" || true
+ sleep .8
+ kill -0 "$server"
+ test "$(grep -c 'TOPLEVEL_POPUP_CONFIGURE 342 282 198 150' /run/tp)" = 2
+ echo TP_CLOSED
+ sleep .5
+ exit 0
+fi
+if test -f /idle; then
+ trap 'if [ "$?" != 0 ]; then tail -30 /run/log /run/idle; fi; poweroff -f' EXIT
+ sleep 1
+ scanout_probe --idle 300 2>/run/idle &
+ probe=$!
+ for i in $(seq 1 60); do grep -qs IDLE_IDLED /run/idle && break; sleep .1; done
+ grep -q IDLE_IDLED /run/idle
+ echo IDLE_IDLED
+ for i in $(seq 1 60); do grep -qs IDLE_RESUMED /run/idle && break; sleep .1; done
+ grep -q IDLE_RESUMED /run/idle
+ wait "$probe"
+ grep -q IDLE_OK /run/idle
+ kill -0 "$server"
+ echo IDLE_OK
+ sleep .4
+ exit 0
+fi
+if test -f /lock; then
+ trap 'if [ "$?" != 0 ]; then tail -30 /run/log /run/app /run/lock /run/second_lock; fi; poweroff -f' EXIT
+ WAYLAND_DEBUG=client scanout_probe ff123456 2>/run/app &
+ app=$!
+ for i in $(seq 1 60); do grep -qs 'wl_keyboard.*enter(' /run/app && break; sleep .1; done
+ grep -q 'wl_keyboard.*enter(' /run/app
+ sleep .5
+ echo LOCK_APP
+ sleep .6
+ scanout_probe --screencopy full 2>/run/sc_full
+ grep -q 'SCREENCOPY_OK full 1280x800' /run/sc_full
+ scanout_probe --screencopy region 2>/run/sc_region
+ grep -q 'SCREENCOPY_OK region 100x100' /run/sc_region
+ scanout_probe --lock ff00aa00 2>/run/lock &
+ locker=$!
+ for i in $(seq 1 60); do grep -qs LOCK_FRAME_DONE /run/lock && break; sleep .1; done
+ grep -q LOCK_LOCKED /run/lock
+ grep -q LOCK_FRAME_DONE /run/lock
+ scanout_probe --screencopy locked 2>/run/sc_locked
+ grep -q SCREENCOPY_LOCKED_FAILED /run/sc_locked
+ scanout_probe --lock second 2>/run/second_lock
+ grep -q LOCK_FINISHED /run/second_lock
+ sleep .5
+ echo LOCK_ACTIVE
+ for i in $(seq 1 60); do grep -qs 'LOCK_KEY 30 Pressed' /run/lock && break; sleep .1; done
+ grep -q 'LOCK_KEY 30 Pressed' /run/lock
+ if grep -q 'wl_keyboard.*key(.*, 30, ' /run/app; then exit 1; fi
+ touch /run/unlock
+ wait "$locker"
+ grep -q LOCK_UNLOCKED /run/lock
+ sleep .5
+ echo LOCK_RESTORED
+ for i in $(seq 1 60); do grep -q 'wl_keyboard.*key(.*, 48, 1)' /run/app && break; sleep .1; done
+ grep -q 'wl_keyboard.*key(.*, 48, 1)' /run/app
+ rm -f /run/unlock
+ scanout_probe --lock ff00aa00 2>/run/lock2 &
+ locker2=$!
+ for i in $(seq 1 60); do grep -qs LOCK_FRAME_DONE /run/lock2 && break; sleep .1; done
+ grep -q LOCK_FRAME_DONE /run/lock2
+ kill -KILL "$locker2"
+ wait "$locker2" || true
+ sleep .6
+ echo LOCK_BLANK
+ sleep .4
+ kill -0 "$server"
+ kill -0 "$app"
+ echo LOCK_OK
  sleep .4
  exit 0
 fi
@@ -699,6 +834,13 @@ echo BOTH_RESTORED
 sleep 1
 GUEST
 echo "$RCOMP_SCALE_120,160" > "$root/test-scale"
+if [[ ${RCOMP_TEST_LOCK:-0} == 1 ]]; then
+ test "$RCOMP_SCALE_120" = 200
+ touch "$root/lock"
+fi
+if [[ ${RCOMP_TEST_IDLE:-0} == 1 ]]; then
+ touch "$root/idle"
+fi
 if [[ ${RCOMP_SOFTWARE_CURSOR:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
  touch "$root/software"
@@ -706,6 +848,10 @@ fi
 if [[ ${RCOMP_TEST_LAYER:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
  touch "$root/tiles" "$root/layer"
+fi
+if [[ ${RCOMP_TEST_TOPLEVEL_POPUP:-0} == 1 ]]; then
+  test "$RCOMP_SCALE_120" = 200
+  touch "$root/tiles" "$root/toplevel_popup"
 fi
 if [[ ${RCOMP_TEST_CROSS:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
@@ -768,8 +914,57 @@ if [[ -x root/bin/rshell-probe ]]; then
  done
  exit 0
 fi
+if [[ -f root/idle ]]; then
+ for _ in {1..200}; do
+  grep -qs "Power down" console && exit 1
+  if grep -qs IDLE_IDLED console; then sleep .2; echo "sendkey a"; break; fi
+  sleep .1
+ done
+ for _ in {1..200}; do
+  grep -qs "Power down" console && exit 0
+  grep -qs IDLE_OK console && exit 0
+  sleep .1
+ done
+ exit 0
+fi
+if [[ -f root/toplevel_popup ]]; then
+ for state in TP_READY TP_VISIBLE TP_CLICKED TP_DISMISSED TP_REOPENED TP_CLOSED; do
+  for _ in {1..200}; do
+   grep -qs "Power down" console && exit 1
+   if grep -qs "$state" console; then
+    echo "screendump $state.ppm"
+    case "$state" in
+     TP_READY) for _ in {1..15}; do echo "mouse_move -100 -100"; sleep .02; done; sleep .3; echo "mouse_move 100 100"; sleep .3; echo "mouse_button 1"; sleep .1; echo "mouse_button 0" ;;
+     TP_VISIBLE) echo "sendkey z"; sleep .3; for _ in {1..3}; do echo "mouse_move 100 80"; sleep .05; done; sleep .3; echo "mouse_button 1"; sleep .1; echo "mouse_button 0" ;;
+     TP_CLICKED) for _ in {1..4}; do echo "mouse_move 100 -100"; sleep .05; done; sleep .3; echo "mouse_button 1"; sleep .1; echo "mouse_button 0" ;;
+     TP_DISMISSED) echo "sendkey l"; sleep .3; for _ in {1..15}; do echo "mouse_move -100 -100"; sleep .02; done; sleep .3; echo "mouse_move 100 100"; sleep .3; echo "mouse_button 1"; sleep .1; echo "mouse_button 0" ;;
+    esac
+    break
+   fi
+   sleep .1
+  done
+ done
+ exit 0
+fi
+if [[ -f root/lock ]]; then
+ for state in LOCK_APP LOCK_ACTIVE LOCK_RESTORED LOCK_BLANK; do
+  for _ in {1..200}; do
+   grep -qs "Power down" console && exit 1
+   if grep -qs "$state" console; then
+    echo "screendump $state.ppm"
+    case "$state" in
+     LOCK_ACTIVE) sleep .2; echo "sendkey a" ;;
+     LOCK_RESTORED) sleep .2; echo "sendkey b" ;;
+    esac
+    break
+   fi
+   sleep .1
+  done
+ done
+ exit 0
+fi
 if [[ -f root/layer ]]; then
- for state in BAR_INITIAL BAR_VISIBLE BAR_FOCUS BAR_FULL BAR_RESTORED BAR_CLOSED DEMAND_VISIBLE DEMAND_CLICK EXCLUSIVE_VISIBLE DEMAND_RESTORED APP_CLICK; do
+ for state in BAR_INITIAL BAR_VISIBLE BAR_FOCUS BAR_FULL BAR_RESTORED BAR_CLOSED DEMAND_VISIBLE DEMAND_CLICK EXCLUSIVE_VISIBLE DEMAND_RESTORED APP_CLICK POPUP_BAR POPUP_VISIBLE POPUP_CLICKED POPUP_DISMISSED POPUP_REOPENED POPUP_CLOSED; do
   for _ in {1..200}; do
    grep -qs "Power down" console && exit 1
    if grep -qs "$state" console; then
@@ -780,6 +975,10 @@ if [[ -f root/layer ]]; then
      EXCLUSIVE_VISIBLE) echo "mouse_move 0 100"; sleep .3; echo "sendkey h" ;;
      DEMAND_RESTORED) echo "sendkey j" ;;
      APP_CLICK) echo "mouse_button 1"; sleep .1; echo "mouse_button 0"; sleep .2; echo "sendkey k" ;;
+     POPUP_BAR) for _ in {1..15}; do echo "mouse_move -100 -100"; sleep .02; done; sleep .3; echo "mouse_move 24 10"; sleep .3; echo "mouse_button 1"; sleep .1; echo "mouse_button 0" ;;
+     POPUP_VISIBLE) echo "sendkey z"; sleep .3; for _ in {1..15}; do echo "mouse_move 100 0"; sleep .02; done; sleep .2; echo "mouse_move 0 100"; sleep .3; echo "mouse_button 1"; sleep .1; echo "mouse_button 0" ;;
+     POPUP_CLICKED) for _ in {1..15}; do echo "mouse_move -100 0"; sleep .02; done; sleep .2; echo "mouse_move 0 60"; sleep .3; echo "mouse_button 1"; sleep .1; echo "mouse_button 0" ;;
+     POPUP_DISMISSED) echo "sendkey l"; sleep .3; for _ in {1..10}; do echo "mouse_move 0 -100"; sleep .02; done; sleep .3; echo "mouse_button 1"; sleep .1; echo "mouse_button 0" ;;
     esac
     if [[ $state == BAR_FOCUS ]]; then echo "sendkey meta_l-f"; sleep .3; echo "sendkey s"; fi
     if [[ $state == BAR_FULL ]]; then echo "sendkey meta_l-f"; sleep .3; echo "sendkey d"; fi
@@ -1087,6 +1286,66 @@ if [[ -f "$root/layer" ]]; then
   my $expected="\x34\xcd\xef" x ($height*1280) . $row x 333 . "\0" x ((467-$height)*1280*3);
   die "bar pixels $file" unless $rgb eq $expected;
  }' "$work"/BAR_{INITIAL,VISIBLE}.ppm
+ cmp "$work/BAR_VISIBLE.ppm" "$work/POPUP_DISMISSED.ppm"
+ cmp "$work/BAR_INITIAL.ppm" "$work/POPUP_CLOSED.ppm"
+ cmp "$work/POPUP_VISIBLE.ppm" "$work/POPUP_REOPENED.ppm"
+ # The popup is 200x150 logical at (568,36). It extends below the 36 pixel bar.
+ perl -e '
+  local $/;
+  open my $bar, "<", shift or die $!;
+  my $expected=<$bar>;
+  my $start=length($expected)-1280*800*3;
+  for my $row (60..309) {
+   substr($expected,$start+($row*1280+947)*3,333*3)="\xa0\x50\x10" x 333;
+  }
+  open my $popup,"<",shift or die $!;
+  die "popup pixels" unless <$popup> eq $expected;
+ ' "$work/BAR_VISIBLE.ppm" "$work/POPUP_VISIBLE.ppm"
+ exit 0
+fi
+if [[ -f "$root/idle" ]]; then
+ grep -q IDLE_OK "$work/console"
+ exit 0
+fi
+if [[ -f "$root/toplevel_popup" ]]; then
+ grep -q TP_CLOSED "$work/console"
+ cmp "$work/TP_READY.ppm" "$work/TP_DISMISSED.ppm"
+ cmp "$work/TP_VISIBLE.ppm" "$work/TP_REOPENED.ppm"
+ # Window is 360x300 logical (600x500 px) at (0,0).
+ # Popup is 198x150 logical (330x250 px) at (342,282) -> (570,470) px, extending outside the window.
+ perl -e '
+  local $/;
+  open my $base, "<", shift or die $!;
+  my $expected = <$base>;
+  my $start = length($expected) - 1280 * 800 * 3;
+  for my $row (470..719) {
+   substr($expected, $start + ($row * 1280 + 570) * 3, 330 * 3) = "\xa0\x50\x10" x 330;
+  }
+  open my $popup, "<", shift or die $!;
+  die "toplevel popup pixels" unless <$popup> eq $expected;
+  open my $closed, "<", shift or die $!;
+  my $c = <$closed>;
+  my $cs = length($c) - 1280 * 800 * 3;
+  die "toplevel popup not cleared" unless substr($c, $cs) eq ("\0" x (1280 * 800 * 3));
+ ' "$work/TP_READY.ppm" "$work/TP_VISIBLE.ppm" "$work/TP_CLOSED.ppm"
+ echo TOPLEVEL_POPUP_OK
+ exit 0
+fi
+if [[ -f "$root/lock" ]]; then
+ grep -q LOCK_OK "$work/console"
+ cmp "$work/LOCK_APP.ppm" "$work/LOCK_RESTORED.ppm"
+ perl -e '
+  sub check {
+   my ($file, $pixel) = @_;
+   open my $fh, "<", $file or die $!;
+   die "header $file" unless <$fh> eq "P6\n" && <$fh> eq "1280 800\n" && <$fh> eq "255\n";
+   local $/;
+   my $rgb = <$fh>;
+   die "pixels $file" unless $rgb eq ($pixel x (1280 * 800));
+  }
+  check($ARGV[0], "\x00\xaa\x00");
+  check($ARGV[1], "\x00\x00\x00");
+ ' "$work/LOCK_ACTIVE.ppm" "$work/LOCK_BLANK.ppm"
  exit 0
 fi
 if [[ -f "$root/cross" ]]; then

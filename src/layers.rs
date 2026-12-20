@@ -1,5 +1,6 @@
 //! Output-local layer surfaces. A panel reserves space only while mapped.
 mod focus;
+pub(crate) mod popups;
 pub(crate) mod protocol;
 use crate::{
 	outputs::Scene,
@@ -12,9 +13,12 @@ use smithay::{
 	reexports::wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface},
 	wayland::{
 		compositor::{BufferAssignment, SurfaceAttributes, with_states},
-		shell::wlr_layer::{
-			Anchor, ExclusiveZone, Layer, LayerSurface, LayerSurfaceCachedState as State,
-			WlrLayerShellHandler, WlrLayerShellState,
+		shell::{
+			wlr_layer::{
+				Anchor, ExclusiveZone, Layer, LayerSurface, LayerSurfaceCachedState as State,
+				WlrLayerShellHandler, WlrLayerShellState,
+			},
+			xdg::PopupSurface,
 		},
 	},
 };
@@ -24,6 +28,7 @@ pub struct Panel {
 	pub frame: Option<(u32, u32, Vec<u8>)>,
 	pub revision: u64,
 	pub rect: Rect,
+	pub popups: Vec<popups::Frame>,
 	pub state: State,
 	committed: bool,
 	edge: Option<Anchor>,
@@ -180,6 +185,18 @@ impl Scene {
 				f64::from(self.output.current_location().x + p.rect.x),
 				f64::from(p.rect.y),
 			);
+			// Popups cover their panel and may extend outside it.
+			for popup in popups::placed(p.surface(), &p.popups, (0, 0)) {
+				let at = (
+					origin.0 + f64::from(popup.origin.0),
+					origin.1 + f64::from(popup.origin.1),
+				);
+				if popups::local_point(at, popup.frame.size, x, y)
+					.is_some_and(|point| popups::accepts(&popup.frame.surface, point))
+				{
+					return Some((popup.frame.surface.clone(), at));
+				}
+			}
 			let point = ((x - origin.0).floor() as i32, (y - origin.1).floor() as i32);
 			if (0..p.rect.w).contains(&point.0)
 				&& (0..p.rect.h).contains(&point.1)
@@ -262,6 +279,7 @@ impl App {
 		true
 	}
 	pub fn remove_panel(&mut self, surface: &WlSurface) {
+		self.popups_dismiss(surface);
 		for scene in &mut self.scenes {
 			if let Some(i) = scene.panels.iter().position(|p| p.surface() == surface) {
 				scene.panels.remove(i);
@@ -309,6 +327,7 @@ impl WlrLayerShellHandler for App {
 			frame: None,
 			revision: 0,
 			rect: scene.full_area(),
+			popups: Vec::new(),
 			state: State {
 				layer,
 				..Default::default()
@@ -317,6 +336,9 @@ impl WlrLayerShellHandler for App {
 			edge: None,
 			pending_edge: None,
 		});
+	}
+	fn new_popup(&mut self, _parent: LayerSurface, popup: PopupSurface) {
+		self.popup_attach(popup);
 	}
 	fn layer_destroyed(&mut self, role: LayerSurface) {
 		self.remove_panel(role.wl_surface());

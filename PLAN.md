@@ -504,9 +504,21 @@ an application returns focus to it. Compositor shortcuts remain active.
 
 The layer test also checks these transitions with three clients. It checks
 the keyboard event logs for misdirected keys and compares the overlay
-position and restored panel against the expected pixels. The fixture uses
-protocol clients. The complete RShell session, XDG popups attached to layer
-surfaces and blur remain open. Keyboard focus alone cannot lock a session.
+position and restored panel against the expected pixels. It also opens an
+`xdg_popup` attached to a layer panel that extends below the bar. The test
+checks unconstrained configure geometry, exact popup pixels, pointer and
+keyboard routing while grabbed, outside-click dismissal, reopening, and
+cleanup when the parent panel closes. Popup textures use the same per-output
+cache with separate keys so they do not clip to the panel rectangle.
+The complete RShell session and blur remain open.
+
+Toplevel `xdg_popup` surfaces reuse the same popup manager and texture cache.
+Popups unconstrain against the owning output using the window's tile or
+floating origin, render above windows and below top and overlay panels, and are
+dismissed on unmap, workspace switch, fullscreen toggle, or session lock.
+Run `RCOMP_TEST_TOPLEVEL_POPUP=1 scripts/test-kms` to verify exact popup pixels
+extending outside a `360×300` logical window, click-inside and keyboard grab
+routing, outside-click dismissal, reopening, and cleanup when the parent exits.
 
 Run `RCOMP_TEST_RSHELL=1 scripts/test-kms` with the installed NixOS
 RShell package and fontconfig. The VM runs the RShell layer harness with
@@ -592,6 +604,12 @@ The session test returns to a hidden window by ID, opens another client,
 selects the original window, closes it and checks the remaining client.
 It also checks stale session rejection and reuse of an expired ID.
 
+Standalone sessions also advertise `zwlr_foreign_toplevel_management_v1`
+version 3. It reports `title`, `app_id`, initial state, and `closed` for mapped
+toplevels and handles `activate`, `close`, `set_fullscreen`, and
+`unset_fullscreen`. All mutating requests are ignored while the session is
+locked.
+
 ### Keyboard layout
 
 The seat keymap holds two groups, `es` and `us`. Each snapshot reports
@@ -609,3 +627,58 @@ requests. A seat without a keyboard returns `unavailable`.
 
 The session test selects each target, checks the snapshot after each reply and
 rejects a stale generation and an unknown layout name.
+
+### Session lock
+
+Standalone sessions advertise `ext-session-lock-v1`. When a client requests a
+lock, RComp cancels active gestures, drags, and popups, clears focus from
+applications and panels, disables direct scanout, and invalidates every output.
+It sends `locked` only after each active output has presented a cleared or lock
+frame (or immediately when headless).
+
+A second lock request while locked receives `finished`. While locked,
+compositor shortcuts, gestures, and IPC workspace or window actions are blocked.
+Keyboard and pointer events reach only the lock surface for that output. If the
+locking client exits without unlocking, the session stays locked and outputs
+render solid black until unlocked by a new session state.
+
+Run `RCOMP_TEST_LOCK=1 scripts/test-kms` to verify lock confirmation, second
+lock rejection, isolated keyboard routing, exact `#00aa00` lock pixels, exact
+pixel and focus restoration after unlock, and pure-black output after killing
+the locking client.
+
+### Screencopy
+
+Standalone sessions advertise `zwlr_screencopy_manager_v1` version 3. Clients
+can capture a full output or a logical region scaled and clamped to physical
+pixels. Buffers use `Xrgb8888` shared memory (or `Argb8888` on copy). RComp
+reads the active output framebuffer or direct-scanout DMA-BUF without adding a
+periodic timer.
+
+Captures requested or copied while the session is locked fail immediately so
+hidden desktop pixels cannot leak. Cursor compositing into captures (`overlay_cursor`),
+DMA-BUF capture targets, and frame-synchronized damage updates remain open.
+
+`RCOMP_TEST_LOCK=1 scripts/test-kms` also verifies full-output capture
+(`1280×800`), logical region capture (`60×60` at 5/3 scale -> `100×100`),
+expected pixel content, and rejection while locked.
+
+### Idle notifications
+
+Standalone sessions advertise `ext_idle_notifier_v1` version 2. A client can ask
+for an `idled` event after a timeout without input. RComp sends `resumed` on
+the next input and starts the timeout again.
+
+Keyboard keys, pointer motion, buttons, axis events, and touchpad swipes count
+as input. RComp keeps no timers for this. The KMS loop uses the nearest
+pending timeout as its poll deadline and checks the notifications after each
+wake. With no pending notification, there is no extra wakeup.
+
+Standalone sessions also advertise `zwp_idle_inhibit_manager_v1` version 1.
+While any inhibitor with a live surface is active, `get_idle_notification`
+stays paused while `get_input_idle_notification` continues to fire. When the
+last inhibitor is removed, RComp restarts the idle window from the current
+time.
+
+`RCOMP_TEST_IDLE=1 scripts/test-kms` binds a notifier, waits for `idled` after
+300 ms, sends a key, waits for `resumed`, and prints `IDLE_OK`.

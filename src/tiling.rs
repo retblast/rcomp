@@ -78,13 +78,35 @@ impl Scene {
 	}
 	pub fn hit(&self, x: f64, y: f64) -> Option<(WlSurface, (f64, f64))> {
 		self.panel_hit(x, y, true)
+			.or_else(|| self.window_popup_hit(x, y))
 			.or_else(|| self.window_hit(x, y))
 			.or_else(|| self.panel_hit(x, y, false))
 	}
 	fn window_hit(&self, x: f64, y: f64) -> Option<(WlSurface, (f64, f64))> {
 		let offset = f64::from(self.output.current_location().x);
 		if self.tiles.is_empty() {
-			return self.mapped.clone().map(|s| (s, (offset, 0.)));
+			let surface = self.mapped.as_ref()?;
+			if let Some((w, h, _)) = &self.frame
+				&& self.direct.is_none()
+			{
+				let (lw, lh) = self.surface_blit(surface, *w, *h).map_or(
+					(
+						*w as f64 / self.scale.factor(),
+						*h as f64 / self.scale.factor(),
+					),
+					|b| {
+						(
+							f64::from(b.dst[0]) / self.scale.factor(),
+							f64::from(b.dst[1]) / self.scale.factor(),
+						)
+					},
+				);
+				let local = (x - offset, y);
+				if local.0 < 0. || local.1 < 0. || local.0 >= lw || local.1 >= lh {
+					return None;
+				}
+			}
+			return Some((surface.clone(), (offset, 0.)));
 		}
 		self.tiles
 			.iter()

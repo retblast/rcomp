@@ -101,16 +101,26 @@ impl XdgShellHandler for App {
 	fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
 		self.unmap(surface.wl_surface());
 	}
-	fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {}
+	fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+		// A layer popup gets its parent later and attaches from the layer handler.
+		self.popup_attach(surface);
+	}
 
-	fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
+	fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+		self.popup_grab(surface, seat, serial);
+	}
 
 	fn reposition_request(
 		&mut self,
-		_surface: PopupSurface,
-		_positioner: PositionerState,
-		_token: u32,
+		surface: PopupSurface,
+		positioner: PositionerState,
+		token: u32,
 	) {
+		self.popup_reposition(surface, positioner, token);
+	}
+
+	fn popup_destroyed(&mut self, surface: PopupSurface) {
+		self.popup_forget(surface.wl_surface());
 	}
 }
 
@@ -152,10 +162,12 @@ impl CompositorHandler for App {
 	}
 
 	fn destroyed(&mut self, surface: &WlSurface) {
+		self.lock_forget(surface);
+		self.popup_forget(surface);
 		self.remove_panel(surface);
 	}
 	fn commit(&mut self, surface: &WlSurface) {
-		if self.panel_commit(surface) {
+		if self.lock_commit(surface) || self.popup_commit(surface) || self.panel_commit(surface) {
 			return;
 		}
 		self.attach(surface);
@@ -186,6 +198,9 @@ impl SeatHandler for App {
 		let client = focused.and_then(Resource::client);
 		set_data_device_focus(&self.dh, seat, client.clone());
 		set_primary_focus(&self.dh, seat, client);
+		// A popup keeps its window active.
+		let owner = focused.map(|s| self.popup_root_of(s));
+		let focused = owner.as_ref().or(focused);
 		for top in self.xdg_shell_state.toplevel_surfaces() {
 			top.with_pending_state(|state| {
 				if focused == Some(top.wl_surface()) {
@@ -213,6 +228,9 @@ pub struct App {
 	pub windows: crate::windows::Windows,
 	pub focus: crate::layers::Focus,
 	pub layer_shell: smithay::wayland::shell::wlr_layer::WlrLayerShellState,
+	pub lock: crate::lock::Lock,
+	pub screencopy: crate::screencopy::Screencopy,
+	pub idle: crate::idle::Idle,
 	pub cursor: smithay::input::pointer::CursorImageStatus,
 	shortcuts: crate::shortcuts::Shortcuts,
 	pub clipboard: crate::clipboard::Clipboard,
@@ -233,6 +251,7 @@ pub struct App {
 	pub dh: wayland_server::DisplayHandle,
 	compositor_state: CompositorState,
 	pub(crate) xdg_shell_state: XdgShellState,
+	pub(crate) popups: smithay::desktop::PopupManager,
 	shm_state: ShmState,
 	seat_state: SeatState<Self>,
 	data_device_state: DataDeviceState,
@@ -272,6 +291,7 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 			scenes,
 			compositor_state,
 			xdg_shell_state: XdgShellState::new::<App>(&dh),
+			popups: Default::default(),
 			shm_state,
 			seat_state,
 			data_device_state: DataDeviceState::new::<App>(&dh),
@@ -283,6 +303,9 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 			layouts: Default::default(),
 			standalone,
 			layer_shell: crate::layers::protocol::init(&dh, standalone),
+			lock: crate::lock::Lock::new(&dh, standalone),
+			screencopy: Default::default(),
+			idle: crate::idle::Idle::new(&dh, standalone),
 			relay: None,
 			dmabuf: smithay::wayland::dmabuf::DmabufState::new(),
 			dh: dh.clone(),
@@ -358,6 +381,7 @@ delegate_data_device!(App);
 
 impl App {
 	fn unmap(&mut self, surface: &WlSurface) {
+		self.popups_dismiss(surface);
 		self.windows.unmap(surface);
 		self.floating.forget(surface);
 		self.fullscreen.retain(|s| s != surface);
@@ -508,6 +532,7 @@ impl App {
 	}
 	pub(crate) fn configure_windows(&mut self) {
 		self.reflow();
+		self.popups_dismiss_hidden();
 		for t in self.xdg_shell_state.toplevel_surfaces() {
 			let scene = &self.scenes[self.scene_index(t.wl_surface())];
 			if !scene.contains(t.wl_surface())
@@ -571,17 +596,20 @@ impl App {
 		true
 	}
 	pub fn device_key(&mut self, code: u32, pressed: bool, time: u32, us_first: bool) {
+		self.idle.activity(std::time::Instant::now());
 		use smithay::backend::input::KeyState;
 		if let Some(k) = self.seat.get_keyboard() {
 			let mods = k.modifier_state();
-			let (handled, action) = self
-				.shortcuts
-				.intercept(code, pressed, mods, self.standalone);
-			if let Some(action) = action {
-				self.perform(action);
-			}
-			if handled {
-				return;
+			if !self.is_locked() {
+				let (handled, action) =
+					self.shortcuts
+						.intercept(code, pressed, mods, self.standalone);
+				if let Some(action) = action {
+					self.perform(action);
+				}
+				if handled {
+					return;
+				}
 			}
 			let shortcut = mods.logo
 				&& !mods.ctrl
@@ -638,7 +666,8 @@ mod terminal_test;
 
 impl App {
 	pub fn pointer_motion(&mut self, position: Option<(f64, f64)>, time: u32) {
-		let dragging = position.is_some_and(|pos| self.float_motion(pos));
+		self.idle.activity(std::time::Instant::now());
+		let dragging = !self.is_locked() && position.is_some_and(|pos| self.float_motion(pos));
 		self.route_pointer(position, time, !dragging);
 	}
 
@@ -661,8 +690,14 @@ impl App {
 			return;
 		};
 		let position = position.map(|(x, y)| (x, y.min(f64::from(self.at_x(x).size.1 - 1))));
-		let focus = position
-			.and_then(|(x, y)| self.at_x(x).hit(x, y).map(|(s, origin)| (s, origin.into())));
+		let focus = position.and_then(|(x, y)| {
+			let hit = if self.is_locked() {
+				self.lock_hit(x, y)
+			} else {
+				self.at_x(x).hit(x, y)
+			};
+			hit.map(|(s, origin)| (s, origin.into()))
+		});
 		if self.standalone
 			&& follow && let Some((surface, _)) = &focus
 		{
@@ -692,11 +727,12 @@ impl App {
 			.unwrap_or_default()
 	}
 	pub fn pointer_button(&mut self, button: u32, pressed: bool, time: u32) {
+		self.idle.activity(std::time::Instant::now());
 		use smithay::{backend::input::ButtonState, input::pointer::ButtonEvent};
 		let Some(p) = self.seat.get_pointer() else {
 			return;
 		};
-		if self.standalone && self.float_button(button, pressed) {
+		if self.standalone && !self.is_locked() && self.float_button(button, pressed) {
 			return;
 		}
 		if self.standalone && pressed && !p.is_grabbed() {
@@ -717,9 +753,15 @@ impl App {
 			},
 		);
 		p.frame(self);
+		// A popup grab can end on this click and hand keyboard focus to its panel.
+		if self.standalone {
+			self.sync_focus();
+		}
 	}
 	pub fn pointer_axis(&mut self, frame: smithay::input::pointer::AxisFrame) {
+		self.idle.activity(std::time::Instant::now());
 		if self.standalone
+			&& !self.is_locked()
 			&& let Some((_, units)) = frame.v120
 			&& units != 0
 			&& let Some(k) = self.seat.get_keyboard()
@@ -808,8 +850,9 @@ pub(crate) fn copy_shm(
 }
 
 impl App {
-	fn set_fullscreen(&mut self, top: &ToplevelSurface, enabled: bool) {
+	pub(crate) fn set_fullscreen(&mut self, top: &ToplevelSurface, enabled: bool) {
 		let surface = top.wl_surface();
+		self.popups_dismiss(surface);
 		self.fullscreen.retain(|s| s != surface);
 		if enabled {
 			self.fullscreen.push(surface.clone());

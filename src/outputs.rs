@@ -12,6 +12,8 @@ use smithay::{
 pub struct Scene {
 	pub fullscreen: bool,
 	pub panels: Vec<crate::layers::Panel>,
+	/// Staged popups of toplevel windows on this output.
+	pub popups: Vec<crate::layers::popups::Frame>,
 	pub output: Output,
 	global: GlobalId,
 	pub scale: Scale,
@@ -40,6 +42,7 @@ impl Scene {
 			output,
 			global,
 			panels: Vec::new(),
+			popups: Vec::new(),
 			fullscreen: false,
 			scale: Scale::ONE,
 			size: (800, 600),
@@ -105,11 +108,17 @@ impl Scene {
 		let mut callbacks = FrameCallbacks::default();
 		for p in &self.panels {
 			callbacks.collect(p.surface());
+			for popup in &p.popups {
+				callbacks.collect(&popup.surface);
+			}
 		}
 		for (s, _) in &self.tiles {
 			if self.mapped.as_ref() != Some(s) {
 				callbacks.collect(s);
 			}
+		}
+		for popup in &self.popups {
+			callbacks.collect(&popup.surface);
 		}
 		if let Some(surface) = &self.mapped {
 			callbacks.collect(surface);
@@ -121,7 +130,11 @@ impl App {
 	pub fn scene_index(&self, surface: &WlSurface) -> usize {
 		self.scenes
 			.iter()
-			.position(|s| s.contains(surface) || s.panels.iter().any(|p| p.surface() == surface))
+			.position(|s| {
+				s.contains(surface)
+					|| s.owns_window_popup(surface)
+					|| s.panels.iter().any(|p| p.owns(surface))
+			})
 			.or_else(|| self.scenes.iter().position(|s| s.mapped.is_none()))
 			.unwrap_or(0)
 	}
@@ -179,6 +192,7 @@ impl App {
 		}
 		self.restore_windows();
 		self.configure_windows();
+		self.resize_lock_surfaces();
 		self.refresh_pointer();
 		self.sync_focus();
 	}

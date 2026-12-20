@@ -54,9 +54,32 @@ impl DisplayHead {
 		card: &Card,
 		app: &mut Scene,
 		parked: &mut [crate::outputs::Parked],
+		lock: Option<Option<&crate::lock::Entry>>,
 		stats: bool,
 		sliding: bool,
 	) -> Result<()> {
+		if let Some(entry) = lock {
+			let frame = entry.and_then(|e| e.frame.as_ref());
+			let blit = entry.and_then(|e| {
+				e.frame
+					.as_ref()
+					.and_then(|(w, h, _)| app.surface_blit(&e.surface, *w, *h))
+			});
+			let (buffer, fb) = &mut self.buffers[self.back];
+			let pitch = buffer.pitch() as usize;
+			self.renderer.render(
+				frame,
+				blit,
+				card.map_dumb_buffer(buffer)?.as_mut(),
+				pitch,
+				self.cursor.overlay.as_ref(),
+				true,
+			)?;
+			card.page_flip(self.output.crtc, *fb, PageFlipFlags::EVENT, None)?;
+			self.retired = self.front.take();
+			self.back ^= 1;
+			return Ok(());
+		}
 		if !sliding {
 			self.renderer.prune_panels(app);
 		}
@@ -64,6 +87,7 @@ impl DisplayHead {
 		if !sliding && let Some(frame) = &app.direct {
 			let (w, h) = self.output.mode.size();
 			if !app.has_panels()
+				&& !app.has_window_popups()
 				&& app.tiles.is_empty()
 				&& self.cursor.overlay.is_none()
 				&& frame.plain
@@ -94,7 +118,7 @@ impl DisplayHead {
 		if stats && !refresh {
 			eprintln!("KMS cursor-only app_upload_bytes=0");
 		}
-		let composed = app.has_panels() || !app.tiles.is_empty();
+		let composed = app.has_panels() || !app.tiles.is_empty() || app.has_window_popups();
 		if !sliding && refresh && composed {
 			self.renderer.compose_tiles(app, parked);
 		}
@@ -118,6 +142,25 @@ impl DisplayHead {
 		if let Some(old) = self.retired.take() {
 			card.destroy_framebuffer(old.fb)?;
 		}
+		Ok(())
+	}
+
+	pub(super) fn copy_to(
+		&mut self,
+		card: &Card,
+		region: crate::screencopy::Region,
+		dst: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+	) -> Result<()> {
+		if let Some(front) = &self.front {
+			let (_, _, pixels) = front._frame.copy()?;
+			let pitch = front._frame.dma.width() as usize * 4;
+			crate::screencopy::copy_region(&pixels, pitch, region, dst)?;
+			return Ok(());
+		}
+		let index = self.back ^ 1;
+		let pitch = self.buffers[index].0.pitch() as usize;
+		let map = card.map_dumb_buffer(&mut self.buffers[index].0)?;
+		crate::screencopy::copy_region(map.as_ref(), pitch, region, dst)?;
 		Ok(())
 	}
 }

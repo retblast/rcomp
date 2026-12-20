@@ -180,6 +180,13 @@ impl App {
 		self.focus_window(Some(surface.clone()));
 		self.refresh_pointer();
 	}
+	pub fn cancel_drag(&mut self) {
+		if let Some(drag) = self.floating.drag.take()
+			&& drag.edge != Edge::None
+		{
+			self.resizing(&drag.surface, false);
+		}
+	}
 	pub fn client_drag(&mut self, surface: &WlSurface, seat: WlSeat, serial: Serial, edge: Edge) {
 		if !self.standalone || !self.seat.owns(&seat) || self.floating.drag.is_some() {
 			return;

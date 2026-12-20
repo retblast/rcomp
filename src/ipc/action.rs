@@ -67,6 +67,7 @@ impl Request {
 					Status::Unavailable
 				}
 			}
+			_ if app.is_locked() => Status::Unavailable,
 			Command::FocusWorkspace(id) => match app.focus_workspace(*id) {
 				Err(FocusError::Unknown) => Status::UnknownWorkspace,
 				Err(FocusError::Unavailable) => Status::Unavailable,

@@ -239,6 +239,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 	let _preferences = crate::preferences::start(app.reduced_motion.clone());
 	smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<server::App>(&app.dh);
 	smithay::wayland::viewporter::ViewporterState::new::<server::App>(&app.dh);
+	crate::screencopy::Screencopy::init(&app.dh, true);
 	app.dmabuf
 		.create_global::<server::App>(&app.dh, [crate::direct::FORMAT]);
 	let mut heads = enable(&card, card.outputs()?, &mut app)?;
@@ -275,7 +276,22 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			PollFd::new(&sessions, PollFlags::IN),
 			PollFd::new(&monitor, PollFlags::IN),
 		];
-		let timeout = if active { animation.timeout() } else { None };
+		let animation_wait = if active { animation.timeout() } else { None };
+		let idle_wait = app
+			.idle
+			.timeout(Instant::now())
+			.map(|wait| rustix::event::Timespec {
+				tv_sec: wait.as_secs() as i64,
+				tv_nsec: wait.subsec_nanos().into(),
+			});
+		let timeout = match (animation_wait, idle_wait) {
+			(Some(a), Some(b)) => Some(if (a.tv_sec, a.tv_nsec) <= (b.tv_sec, b.tv_nsec) {
+				a
+			} else {
+				b
+			}),
+			(a, b) => a.or(b),
+		};
 		let (mut ready, incoming) = match feed.wait(&fds, timeout.as_ref()) {
 			Err(rustix::io::Errno::INTR) => continue,
 			Err(e) => return Err(e.into()),
@@ -356,11 +372,16 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		if active && ready[0].contains(PollFlags::IN) {
 			for event in card.receive_events()? {
 				if let Event::PageFlip(flip) = event
-					&& let Some(head) = heads.iter_mut().find(|h| h.output.crtc == flip.crtc)
+					&& let Some((index, head)) = heads
+						.iter_mut()
+						.enumerate()
+						.find(|(_, h)| h.output.crtc == flip.crtc)
 					&& let Some(callbacks) = head.pending.take()
 				{
 					head.retire(&card)?;
 					callbacks.complete(start.elapsed().as_millis() as u32);
+					app.lock.mark_presented(index);
+					app.lock.confirm_if_ready();
 					if stats {
 						eprintln!("KMS flip complete sequence={}", flip.frame);
 					}
@@ -375,6 +396,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		if active && input_ready {
 			crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
 		}
+		app.idle.tick(Instant::now());
 		if active && !heads.is_empty() {
 			let (x, _) = app.pointer_position();
 			let refresh = app
@@ -387,9 +409,32 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			animation = Default::default();
 		}
 		feed.dispatch(&mut app, active && !heads.is_empty());
+		if active {
+			let pending = app.screencopy.take_pending();
+			for req in pending {
+				if app.is_locked() {
+					req.frame.failed();
+					continue;
+				}
+				let head = app
+					.scenes
+					.iter()
+					.position(|s| s.output.owns(&req.output))
+					.and_then(|i| heads.get_mut(i));
+				match head.map(|h| h.copy_to(&card, req.region, &req.buffer)) {
+					Some(Ok(())) => {
+						crate::screencopy::finish_frame(&req.frame, req.region, req.with_damage);
+					}
+					_ => req.frame.failed(),
+				}
+			}
+		}
 		display.flush_clients()?;
 		if let Err(error) = feed.publish(&app, heads.len(), incoming) {
 			eprintln!("Shell snapshot failed: {error}");
+		}
+		if active && heads.is_empty() {
+			app.lock.confirm_if_ready();
 		}
 		if active {
 			let pointer = crate::pointer_image::Pointer::new(&app.cursor, app.pointer_position());
@@ -410,17 +455,30 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				}
 				previous_slide = slide;
 			}
+			let locked = app.is_locked();
 			for (i, head) in heads.iter_mut().enumerate() {
 				let scene = &mut app.scenes[i];
 				head.cursor
 					.update(&card, &head.output, scene, &pointer, stats);
 				if (scene.dirty || head.cursor.dirty) && head.pending.is_none() {
-					if slide != 0. {
+					if !locked && slide != 0. {
 						head.renderer.slide(&app, i, slide);
 					}
 					let scene = &mut app.scenes[i];
-					head.submit(&card, scene, &mut app.parked, stats, slide != 0.)?;
-					head.pending = Some(scene.callbacks());
+					let lock_view = locked.then(|| app.lock.for_output(&scene.output));
+					head.submit(
+						&card,
+						scene,
+						&mut app.parked,
+						lock_view,
+						stats,
+						!locked && slide != 0.,
+					)?;
+					let mut callbacks = scene.callbacks();
+					if let Some(Some(entry)) = lock_view {
+						callbacks.collect(&entry.surface);
+					}
+					head.pending = Some(callbacks);
 					scene.dirty = false;
 					scene.changed_tiles.clear();
 					head.cursor.dirty = false;

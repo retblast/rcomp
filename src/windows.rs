@@ -1,4 +1,5 @@
 //! Mapped XDG toplevels share one identity across Wayland and shell IPC.
+mod management;
 use crate::server::App;
 use serde::Serialize;
 use smithay::{
@@ -27,6 +28,7 @@ struct Entry {
 
 pub struct Windows {
 	list: ForeignToplevelListState,
+	management: management::Management,
 	mapped: HashMap<WlSurface, Entry>,
 }
 
@@ -47,12 +49,26 @@ impl Windows {
 	pub fn new(dh: &DisplayHandle, standalone: bool) -> Self {
 		Self {
 			list: ForeignToplevelListState::new_with_filter::<App>(dh, move |_| standalone),
+			management: management::Management::new(dh, standalone),
 			mapped: HashMap::new(),
 		}
+	}
+	pub fn snapshot(&self) -> Vec<(WlSurface, String, String)> {
+		self.mapped
+			.iter()
+			.map(|(surface, entry)| {
+				(
+					surface.clone(),
+					entry.metadata.title.clone(),
+					entry.metadata.app_id.clone(),
+				)
+			})
+			.collect()
 	}
 	pub fn map(&mut self, surface: &WlSurface) {
 		let (title, app_id) = properties(surface);
 		let handle = self.list.new_toplevel::<App>(&title, &app_id);
+		self.management.map(surface, &title, &app_id);
 		let metadata = Rc::new(Metadata {
 			id: handle.identifier(),
 			title,
@@ -69,6 +85,7 @@ impl Windows {
 		entry.handle.send_title(&title);
 		entry.handle.send_app_id(&app_id);
 		entry.handle.send_done();
+		self.management.update(surface, &title, &app_id);
 		entry.metadata = Rc::new(Metadata {
 			id: entry.handle.identifier(),
 			title,
@@ -78,6 +95,7 @@ impl Windows {
 	pub fn unmap(&mut self, surface: &WlSurface) {
 		if let Some(entry) = self.mapped.remove(surface) {
 			self.list.remove_toplevel(&entry.handle);
+			self.management.unmap(surface);
 		}
 	}
 	pub fn find(&self, id: &str) -> Option<WlSurface> {

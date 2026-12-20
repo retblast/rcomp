@@ -1,4 +1,12 @@
 //! VM-only test client. Export three virtio dumb buffers to the Wayland server.
+#[path = "scanout_probe/idle.rs"]
+mod idle;
+#[path = "scanout_probe/lock.rs"]
+mod lock;
+#[path = "scanout_probe/screencopy.rs"]
+mod screencopy;
+#[path = "scanout_probe/toplevel_popup.rs"]
+mod toplevel_popup;
 #[path = "scanout_probe/windows.rs"]
 mod windows;
 use drm::{
@@ -50,6 +58,18 @@ struct State {
 	configured: bool,
 	presented: bool,
 	released: [bool; 3],
+	popup: Popup,
+}
+/// Pointer and popup bookkeeping for `--bar popup`.
+#[derive(Default)]
+struct Popup {
+	bar: Option<wl_surface::WlSurface>,
+	surface: Option<wl_surface::WlSurface>,
+	focus: Option<wl_surface::WlSurface>,
+	press: Option<u32>,
+	geometry: Option<(i32, i32, i32, i32)>,
+	done: bool,
+	toplevel: bool,
 }
 delegate_noop!(State: ignore wl_surface::WlSurface);
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
@@ -139,6 +159,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
 	let q = &queue.handle();
 	let mut state = State::default();
+	if std::env::args().nth(1).as_deref() == Some("--screencopy") {
+		let mode = std::env::args().nth(2).unwrap_or_else(|| "full".into());
+		return screencopy::run(&mode);
+	}
+	if std::env::args().nth(1).as_deref() == Some("--idle") {
+		let ms = std::env::args()
+			.nth(2)
+			.and_then(|v| v.parse().ok())
+			.unwrap_or(300);
+		return idle::run(ms);
+	}
+	if std::env::args().nth(1).as_deref() == Some("--lock") {
+		let mode = std::env::args().nth(2).unwrap_or_else(|| "ff00aa00".into());
+		return lock::run(&mode);
+	}
 	if std::env::args().nth(1).as_deref() == Some("--windows") {
 		let _list:wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1=globals.bind(q,1..=1,())?;
 		while !state.closed {
@@ -221,10 +256,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			queue.blocking_dispatch(&mut state)?;
 		}
 		eprintln!("BAR_FRAME_DONE");
+		if mode.as_deref() == Some("popup") {
+			state.popup.bar = Some(surface.clone());
+			let mut open = None;
+			while !state.closed {
+				queue.blocking_dispatch(&mut state)?;
+				if let Some(serial) = state.popup.press.take() {
+					open = Some(open_popup(&mut state, &mut queue, &globals, &bar, serial)?);
+				}
+				if state.popup.done {
+					state.popup.done = false;
+					state.popup.surface = None;
+					if let Some((surface, popup, xdg)) = open.take() {
+						popup.destroy();
+						xdg.destroy();
+						surface.destroy();
+					}
+					eprintln!("POPUP_DONE");
+				}
+			}
+			return Ok(());
+		}
 		while !state.closed {
 			queue.blocking_dispatch(&mut state)?;
 		}
 		return Ok(());
+	}
+	if std::env::args().nth(1).as_deref() == Some("--toplevel-popup") {
+		return toplevel_popup::run(&mut state, &mut queue, &globals, &shell, &surface);
 	}
 	let xdg = shell.get_xdg_surface(&surface, q, ());
 	let top = xdg.get_toplevel(q, ());
@@ -485,6 +544,26 @@ impl Dispatch<wl_pointer::WlPointer, bool> for State {
 				top.resize(seat, serial, edge);
 			}
 		}
+		let popup = &mut state.popup;
+		match &event {
+			wl_pointer::Event::Enter { surface, .. } => popup.focus = Some(surface.clone()),
+			wl_pointer::Event::Leave { .. } => popup.focus = None,
+			wl_pointer::Event::Button {
+				serial,
+				state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
+				..
+			} if popup.bar.is_some() => {
+				if popup.focus.is_some() && popup.focus == popup.surface {
+					eprintln!(
+						"{}POPUP_CLICKED",
+						if popup.toplevel { "TOPLEVEL_" } else { "" }
+					);
+				} else if popup.focus == popup.bar && popup.surface.is_none() {
+					popup.press = Some(*serial);
+				}
+			}
+			_ => {}
+		}
 		if let wl_pointer::Event::Enter { serial, .. } = event {
 			if let Some(cursor) = &state.cursor {
 				pointer.set_cursor(serial, Some(cursor), 6, 6);
@@ -522,4 +601,97 @@ impl Dispatch<panel::ZwlrLayerSurfaceV1, ()> for State {
 			_ => {}
 		}
 	}
+}
+
+use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner};
+delegate_noop!(State: ignore xdg_positioner::XdgPositioner);
+impl Dispatch<xdg_popup::XdgPopup, ()> for State {
+	fn event(
+		s: &mut Self,
+		_: &xdg_popup::XdgPopup,
+		event: xdg_popup::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		match event {
+			xdg_popup::Event::Configure {
+				x,
+				y,
+				width,
+				height,
+			} => s.popup.geometry = Some((x, y, width, height)),
+			xdg_popup::Event::PopupDone => s.popup.done = true,
+			_ => {}
+		}
+	}
+}
+
+/// Menu probe. A click on the bar opens a grabbed popup below it. The
+/// positioner asks for a spot beyond the right output edge.
+fn open_popup(
+	state: &mut State,
+	queue: &mut wayland_client::EventQueue<State>,
+	globals: &wayland_client::globals::GlobalList,
+	bar: &panel::ZwlrLayerSurfaceV1,
+	serial: u32,
+) -> Result<
+	(
+		wl_surface::WlSurface,
+		xdg_popup::XdgPopup,
+		xdg_surface::XdgSurface,
+	),
+	Box<dyn std::error::Error>,
+> {
+	let q = &queue.handle();
+	let compositor: wl_compositor::WlCompositor = globals.bind(q, 4..=4, ())?;
+	let shell: xdg_wm_base::XdgWmBase = globals.bind(q, 1..=1, ())?;
+	let seat: wl_seat::WlSeat = globals.bind(q, 5..=5, ())?;
+	let shm: wl_shm::WlShm = globals.bind(q, 1..=1, ())?;
+	let (width, height) = (200, 150);
+	let positioner = shell.create_positioner(q, ());
+	positioner.set_size(width, height);
+	positioner.set_anchor_rect(700, 0, 60, 36);
+	positioner.set_anchor(xdg_positioner::Anchor::BottomLeft);
+	positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
+	positioner.set_constraint_adjustment(
+		xdg_positioner::ConstraintAdjustment::SlideX | xdg_positioner::ConstraintAdjustment::SlideY,
+	);
+	let surface = compositor.create_surface(q, ());
+	let xdg = shell.get_xdg_surface(&surface, q, ());
+	let popup = xdg.get_popup(None, &positioner, q, ());
+	bar.get_popup(&popup);
+	popup.grab(&seat, serial);
+	state.popup.geometry = None;
+	state.configured = false;
+	surface.commit();
+	while !state.configured {
+		queue.blocking_dispatch(state)?;
+	}
+	let (x, y, w, h) = state.popup.geometry.ok_or("missing popup configure")?;
+	eprintln!("POPUP_CONFIGURE {x} {y} {w} {h}");
+	assert_eq!((x, y, w, h), (568, 36, width, height));
+	let mut file = File::from(rustix::fs::memfd_create(
+		"popup",
+		rustix::fs::MemfdFlags::CLOEXEC,
+	)?);
+	use std::io::Write;
+	file.write_all(
+		&0xffa05010u32
+			.to_ne_bytes()
+			.repeat((width * height) as usize),
+	)?;
+	let pool = shm.create_pool(file.as_fd(), width * height * 4, q, ());
+	let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, q, 0);
+	state.presented = false;
+	surface.attach(Some(&buffer), 0, 0);
+	surface.damage_buffer(0, 0, width, height);
+	surface.frame(q, ());
+	surface.commit();
+	state.popup.surface = Some(surface.clone());
+	while !state.presented {
+		queue.blocking_dispatch(state)?;
+	}
+	eprintln!("POPUP_FRAME_DONE");
+	Ok((surface, popup, xdg))
 }

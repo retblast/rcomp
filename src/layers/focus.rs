@@ -32,6 +32,13 @@ impl App {
 		let Some(k) = self.seat.get_keyboard() else {
 			return;
 		};
+		if self.is_locked() {
+			let next = self.lock_focus_surface();
+			if k.current_focus() != next {
+				k.set_focus(self, next, SERIAL_COUNTER.next_serial());
+			}
+			return;
+		}
 		if let Some(demand) = &self.focus.demand
 			&& !self
 				.visible_panels()
@@ -53,7 +60,7 @@ impl App {
 		}
 	}
 	pub fn click_focus(&mut self) {
-		if self.exclusive_panel().is_some() {
+		if self.is_locked() || self.exclusive_panel().is_some() {
 			return;
 		}
 		let (x, y) = self.pointer_position();
@@ -63,17 +70,20 @@ impl App {
 			self.sync_focus();
 			return;
 		};
-		if let Some(panel) = scene.panels.iter().find(|p| p.surface() == &surface) {
+		if let Some(panel) = scene.panels.iter().find(|p| p.owns(&surface)) {
 			if panel.state.keyboard_interactivity == Keys::OnDemand {
-				self.focus.demand = Some(surface);
+				self.focus.demand = Some(panel.surface().clone());
 				self.sync_focus();
 			}
 		} else {
-			self.focus_window(Some(surface));
+			// A popup click focuses the window that owns the popup.
+			let root = self.popup_root_of(&surface);
+			self.focus_window(Some(root));
 		}
 	}
 	pub fn follow_window(&mut self, surface: &WlSurface) {
-		if self.focus.demand.is_none()
+		if !self.is_locked()
+			&& self.focus.demand.is_none()
 			&& self.focus.window.as_ref() != Some(surface)
 			&& self.scenes.iter().any(|s| s.contains(surface))
 			&& self.exclusive_panel().is_none()

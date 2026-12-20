@@ -253,9 +253,15 @@ impl Scanout {
 		parked: &mut [crate::outputs::Parked],
 	) {
 		let partial = !scene.has_panels()
+			&& !scene.has_window_popups()
 			&& !scene.changed_tiles.is_empty()
 			&& scene.changed_tiles.len() < scene.tiles.len();
-		if !partial {
+		if scene.tiles.is_empty() && scene.has_window_popups() {
+			// A lone window has no tile. Draw it as the base for its popups.
+			let frame = scene.frame.as_ref();
+			let blit = frame.and_then(|(w, h, _)| scene.blit(*w, *h));
+			self.upload(frame, blit);
+		} else if !partial {
 			self.upload(None, None);
 		}
 		self.paint_panels(scene, false);
@@ -319,6 +325,7 @@ impl Scanout {
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true))
 				.draw(&self.device, &self.queue, &self.image, frame, blit);
 		}
+		self.paint_window_popups(scene);
 		self.paint_panels(scene, true);
 		if self.stats {
 			eprintln!("KMS tiles uploaded={uploads} app_upload_bytes={bytes}");
@@ -357,12 +364,69 @@ impl Scanout {
 			let scaler = self
 				.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
+			let source = panels::Source {
+				surface: panel.surface(),
+				frame,
+				revision: panel.revision,
+			};
 			if let Some(group) =
 				self.panels
-					.texture(panel, scaler, &self.device, &self.queue, self.stats)
+					.texture(source, scaler, &self.device, &self.queue, self.stats)
 			{
 				scaler.paint(&self.device, &self.queue, &self.image, &group, blit);
 			}
+			// Popups draw right after their panel. They are not clipped to it.
+			for popup in crate::layers::popups::placed(panel.surface(), &panel.popups, (0, 0))
+				.iter()
+				.rev()
+			{
+				self.paint_popup(scene, popup, (panel.rect.x, panel.rect.y));
+			}
+		}
+	}
+	/// Toplevel popups draw above every window and below the upper panels.
+	/// They are not clipped to the parent tile.
+	fn paint_window_popups(&mut self, scene: &crate::outputs::Scene) {
+		for popup in scene.window_popups().iter().rev() {
+			self.paint_popup(scene, popup, (0, 0));
+		}
+	}
+	/// Draw one popup at `base` plus its own origin, in logical pixels.
+	fn paint_popup(
+		&mut self,
+		scene: &crate::outputs::Scene,
+		popup: &crate::layers::popups::Placed<'_>,
+		base: (i32, i32),
+	) {
+		let px = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
+		let Some(frame) = popup.frame.frame.as_ref() else {
+			return;
+		};
+		let (w, h, _) = *frame;
+		let surface = &popup.frame.surface;
+		let mut blit = scene
+			.surface_blit(surface, w, h)
+			.unwrap_or(crate::scale::Blit {
+				opaque: false,
+				src: [0., 0., w as f32, h as f32],
+				dst: [w, h],
+				origin: [0, 0],
+				clip: [w, h],
+			});
+		blit.origin = [px(base.0 + popup.origin.0), px(base.1 + popup.origin.1)];
+		let scaler = self
+			.overlay
+			.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
+		let source = panels::Source {
+			surface,
+			frame,
+			revision: popup.frame.revision,
+		};
+		if let Some(group) =
+			self.panels
+				.texture(source, scaler, &self.device, &self.queue, self.stats)
+		{
+			scaler.paint(&self.device, &self.queue, &self.image, &group, blit);
 		}
 	}
 	pub fn prune_panels(&mut self, scene: &crate::outputs::Scene) {
