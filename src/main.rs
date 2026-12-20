@@ -11,6 +11,7 @@ mod scale;
 mod scanout;
 mod scroll;
 mod server;
+mod shortcuts;
 use rustix::event::{PollFd, PollFlags, poll};
 use std::{
 	sync::Arc,

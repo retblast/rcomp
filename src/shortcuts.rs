@@ -1,0 +1,135 @@
+//! Match evdev keys before forwarding them to the focused surface.
+use smithay::input::keyboard::ModifiersState;
+use std::{
+	collections::HashSet,
+	ffi::OsString,
+	process::{Command, Stdio},
+};
+
+#[derive(Debug, PartialEq)]
+pub enum Action {
+	Close,
+	Fullscreen,
+	Cycle,
+	Terminal,
+	Run(&'static str, &'static [&'static str]),
+}
+
+fn binding(code: u32, mods: ModifiersState, standalone: bool) -> Option<Action> {
+	use Action::*;
+	if mods.iso_level3_shift || mods.iso_level5_shift || mods.ctrl {
+		return None;
+	}
+	match (mods.logo, mods.alt, mods.shift, code) {
+		(true, false, false, 28) | (false, false, false, 88) => Some(Terminal),
+		(true, false, false, 16) => Some(Close),
+		(true, false, false, 33) => Some(Fullscreen),
+		(false, true, false, 15) if standalone => Some(Cycle),
+		_ if !standalone => None,
+		(true, false, false, 18) => Some(Run("nautilus", &[])),
+		(true, false, false, 57) => Some(Run("rshell", &["launcher"])),
+		(false, false, false, 164) => Some(Run("playerctl", &["play-pause"])),
+		(false, false, false, 163) => Some(Run("playerctl", &["next"])),
+		(false, false, false, 165) => Some(Run("playerctl", &["previous"])),
+		(false, false, false, 115) => Some(Run("pamixer", &["-i", "5"])),
+		(false, false, false, 114) => Some(Run("pamixer", &["-d", "5"])),
+		(false, false, false, 113) => Some(Run("pamixer", &["-t"])),
+		(false, false, false, 225) => Some(Run("brightnessctl", &["set", "+5%"])),
+		(false, false, false, 224) => Some(Run("brightnessctl", &["set", "5%-"])),
+		_ => None,
+	}
+}
+
+pub struct Shortcuts {
+	display: OsString,
+	held: HashSet<u32>,
+}
+impl Shortcuts {
+	pub fn new(display: OsString) -> Self {
+		Self {
+			display,
+			held: HashSet::new(),
+		}
+	}
+	pub fn intercept(
+		&mut self,
+		code: u32,
+		pressed: bool,
+		mods: ModifiersState,
+		standalone: bool,
+	) -> (bool, Option<Action>) {
+		if !pressed {
+			return (self.held.remove(&code), None);
+		}
+		if self.held.contains(&code) {
+			return (true, None);
+		}
+		let Some(action) = binding(code, mods, standalone) else {
+			return (false, None);
+		};
+		self.held.insert(code);
+		(true, Some(action))
+	}
+
+	pub fn launch(&self, program: OsString, args: &[&str]) {
+		let mut command = Command::new(&program);
+		command
+			.args(args)
+			.env("WAYLAND_DISPLAY", &self.display)
+			.env("XDG_SESSION_TYPE", "wayland")
+			.env("XDG_CURRENT_DESKTOP", "rcomp")
+			.env_remove("WAYLAND_SOCKET")
+			.env_remove("DISPLAY")
+			.env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+			.stdin(Stdio::null());
+		// Spawn and reap outside the compositor thread. No periodic child polling.
+		if let Err(error) = std::thread::Builder::new()
+			.name("app-launch".into())
+			.spawn(move || match command.status() {
+				Ok(status) if !status.success() => eprintln!("{program:?} exited with {status}"),
+				Err(error) => eprintln!("Cannot launch {program:?}: {error}"),
+				_ => {}
+			}) {
+			eprintln!("Cannot start application worker: {error}");
+		}
+	}
+}
+
+#[test]
+fn test_shortcuts_suppress_both_edges_and_leave_modified_keys_alone() {
+	let mut keys = Shortcuts::new("test".into());
+	let logo = ModifiersState {
+		logo: true,
+		..Default::default()
+	};
+	assert_eq!(
+		keys.intercept(16, true, logo, true),
+		(true, Some(Action::Close))
+	);
+	assert_eq!(keys.intercept(16, true, logo, true), (true, None));
+	assert_eq!(
+		keys.intercept(16, false, Default::default(), true),
+		(true, None)
+	);
+	assert_eq!(
+		binding(
+			16,
+			ModifiersState {
+				shift: true,
+				..logo
+			},
+			true
+		),
+		None
+	);
+	assert_eq!(
+		binding(88, Default::default(), true),
+		Some(Action::Terminal)
+	);
+	assert_eq!(binding(28, logo, true), Some(Action::Terminal));
+	assert_eq!(binding(115, Default::default(), false), None);
+	assert_eq!(
+		binding(115, Default::default(), true),
+		Some(Action::Run("pamixer", &["-i", "5"]))
+	);
+}

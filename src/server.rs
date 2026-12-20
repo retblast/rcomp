@@ -63,6 +63,16 @@ impl XdgShellHandler for App {
 		surface.send_configure();
 	}
 
+	fn fullscreen_request(
+		&mut self,
+		surface: ToplevelSurface,
+		_output: Option<wayland_server::protocol::wl_output::WlOutput>,
+	) {
+		self.set_fullscreen(&surface, true);
+	}
+	fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+		self.set_fullscreen(&surface, false);
+	}
 	fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
 		self.unmap(surface.wl_surface());
 	}
@@ -140,6 +150,16 @@ impl SeatHandler for App {
 		let client = focused.and_then(Resource::client);
 		set_data_device_focus(&self.dh, seat, client.clone());
 		set_primary_focus(&self.dh, seat, client);
+		for top in self.xdg_shell_state.toplevel_surfaces() {
+			top.with_pending_state(|state| {
+				if focused == Some(top.wl_surface()) {
+					state.states.set(xdg_toplevel::State::Activated);
+				} else {
+					state.states.unset(xdg_toplevel::State::Activated);
+				}
+			});
+			top.send_pending_configure();
+		}
 	}
 	fn cursor_image(
 		&mut self,
@@ -153,6 +173,7 @@ use smithay::output::Mode;
 impl smithay::wayland::output::OutputHandler for App {}
 smithay::delegate_output!(App);
 pub struct App {
+	shortcuts: crate::shortcuts::Shortcuts,
 	pub clipboard: crate::clipboard::Clipboard,
 	pub parked: Vec<crate::outputs::Parked>,
 	pub scenes: Vec<crate::outputs::Scene>,
@@ -173,6 +194,10 @@ pub struct App {
 	pub(crate) seat: Seat<Self>,
 }
 pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
+	let listener = ListeningSocket::bind_auto("rcomp", 0..32)?;
+	let shortcuts = crate::shortcuts::Shortcuts::new(
+		listener.socket_name().ok_or("missing socket")?.to_owned(),
+	);
 	let display: Display<App> = Display::new()?;
 	let dh = display.handle();
 	let scenes = vec![crate::outputs::Scene::new(&dh, "nested-0")];
@@ -187,6 +212,7 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 	let mut state = {
 		App {
 			parked: Vec::new(),
+			shortcuts,
 			scenes,
 			compositor_state,
 			xdg_shell_state: XdgShellState::new::<App>(&dh),
@@ -214,7 +240,7 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 		25,
 	)?;
 	state.seat.add_pointer();
-	Ok((display, state, ListeningSocket::bind_auto("rcomp", 0..32)?))
+	Ok((display, state, listener))
 }
 #[derive(Default)]
 pub struct FrameCallbacks(Vec<wayland_server::protocol::wl_callback::WlCallback>);
@@ -421,6 +447,15 @@ impl App {
 		use smithay::backend::input::KeyState;
 		if let Some(k) = self.seat.get_keyboard() {
 			let mods = k.modifier_state();
+			let (handled, action) = self
+				.shortcuts
+				.intercept(code, pressed, mods, self.standalone);
+			if let Some(action) = action {
+				self.perform(action);
+			}
+			if handled {
+				return;
+			}
 			let shortcut = mods.logo
 				&& !mods.ctrl
 				&& !mods.alt && !mods.shift
@@ -612,4 +647,50 @@ fn copy_shm(
 	})
 	.ok()
 	.flatten()
+}
+
+impl App {
+	fn set_fullscreen(&self, top: &ToplevelSurface, enabled: bool) {
+		let size = self.scenes[self.scene_index(top.wl_surface())].size;
+		top.with_pending_state(|state| {
+			if enabled {
+				state.states.set(xdg_toplevel::State::Fullscreen);
+			} else {
+				state.states.unset(xdg_toplevel::State::Fullscreen);
+			}
+			state.size = Some(size.into());
+		});
+		top.send_configure();
+	}
+	fn perform(&mut self, action: crate::shortcuts::Action) {
+		use crate::shortcuts::Action;
+		match action {
+			Action::Terminal => match std::env::var_os("RCOMP_TERMINAL") {
+				Some(program) => self.shortcuts.launch(program, &[]),
+				None => self.shortcuts.launch("ptyxis".into(), &["--standalone"]),
+			},
+			Action::Run(program, args) => self.shortcuts.launch(program.into(), args),
+			Action::Cycle => self.cycle_window(),
+			Action::Close | Action::Fullscreen => {
+				let Some(focus) = self.seat.get_keyboard().and_then(|k| k.current_focus()) else {
+					return;
+				};
+				let Some(top) = self
+					.xdg_shell_state
+					.toplevel_surfaces()
+					.iter()
+					.find(|t| *t.wl_surface() == focus)
+				else {
+					return;
+				};
+				if action == Action::Close {
+					top.send_close();
+				} else {
+					let fullscreen = top
+						.with_pending_state(|s| s.states.contains(xdg_toplevel::State::Fullscreen));
+					self.set_fullscreen(top, !fullscreen);
+				}
+			}
+		}
+	}
 }

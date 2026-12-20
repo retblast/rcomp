@@ -239,3 +239,78 @@ fn check_pointer(app: &mut super::App, time: u32) -> Result<()> {
 	assert!(pointer.current_focus().is_none());
 	Ok(())
 }
+
+#[test]
+#[ignore = "run scripts/test-terminal with the sibling rterm binary"]
+fn test_server_shortcuts_launch_fullscreen_close() -> Result<()> {
+	let root =
+		PathBuf::from(std::env::var_os("RCOMP_TEST_HOME").ok_or("use scripts/test-terminal")?);
+	if std::env::var_os("RCOMP_TERMINAL").as_deref() != Some(root.join("launch").as_os_str()) {
+		return Err("missing terminal fixture".into());
+	}
+	let (mut display, mut app, listener) = init()?;
+	app.resize(800, 600);
+	let chord = |app: &mut super::App, key, time| {
+		app.key(125, true, time);
+		app.key(key, true, time);
+		app.key(125, false, time);
+		app.key(key, false, time);
+	};
+	chord(&mut app, 28, 0);
+	let start = Instant::now();
+	let mut step = 0;
+	while start.elapsed() < Duration::from_secs(20) {
+		while let Some(socket) = listener.accept()? {
+			app.connect_client(socket)?;
+		}
+		display.dispatch_clients(&mut app)?;
+		let time = start.elapsed().as_millis() as u32;
+		if app.scenes[0].dirty {
+			app.scenes[0].dirty = false;
+			app.done(time);
+		}
+		if let Some(top) = app.xdg_shell_state.toplevel_surfaces().first() {
+			let fullscreen = top
+				.current_state()
+				.states
+				.contains(super::xdg_toplevel::State::Fullscreen);
+			match step {
+				0 if app.scenes[0].mapped.is_some() => {
+					chord(&mut app, 33, time);
+					step = 1;
+				}
+				1 if fullscreen => {
+					chord(&mut app, 33, time);
+					step = 2;
+				}
+				2 if !fullscreen => {
+					chord(&mut app, 16, time);
+					step = 3;
+				}
+				_ => {}
+			}
+		}
+		display.flush_clients()?;
+		if root.join("closed").exists() {
+			assert_eq!(step, 3);
+			let trace = fs::read_to_string(root.join("launched-wire"))?;
+			assert!(
+				trace
+					.lines()
+					.any(|l| l.contains("xdg_toplevel") && l.contains(".close("))
+			);
+			for line in trace
+				.lines()
+				.filter(|l| l.contains("wl_keyboard") && l.contains(".key("))
+			{
+				assert!(
+					!line.contains(", 16, ") && !line.contains(", 33, "),
+					"{line}"
+				);
+			}
+			return Ok(());
+		}
+		thread::sleep(Duration::from_millis(5));
+	}
+	Err(format!("shortcut test timed out at step {step}").into())
+}

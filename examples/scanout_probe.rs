@@ -37,6 +37,7 @@ impl Device for Card {}
 
 #[derive(Default)]
 struct State {
+	closed: bool,
 	scale: u32,
 	logical: (i32, i32),
 	configured: bool,
@@ -137,6 +138,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	while !state.configured {
 		queue.blocking_dispatch(&mut state)?;
 	}
+	if let Some(color) = std::env::args().nth(1) {
+		let seat: wl_seat::WlSeat = globals.bind(q, 5..=5, ())?;
+		let _keyboard = seat.get_keyboard(q, ());
+		let _pointer = seat.get_pointer(q, ());
+		for global in globals
+			.contents()
+			.clone_list()
+			.iter()
+			.filter(|g| g.interface == "wl_output")
+		{
+			let _: wl_output::WlOutput = globals.registry().bind(global.name, 3, q, ());
+		}
+		let shm: wl_shm::WlShm = globals.bind(q, 1..=1, ())?;
+		let mut file = File::from(rustix::fs::memfd_create(
+			"solid",
+			rustix::fs::MemfdFlags::CLOEXEC,
+		)?);
+		use std::io::Write;
+		let pixel = u32::from_str_radix(&color, 16)?.to_ne_bytes();
+		file.write_all(&pixel.repeat(200 * 200))?;
+		let pool = shm.create_pool(file.as_fd(), 160000, q, ());
+		let buffer = pool.create_buffer(0, 200, 200, 800, wl_shm::Format::Xrgb8888, q, 0);
+		surface.attach(Some(&buffer), 0, 0);
+		surface.damage_buffer(0, 0, 200, 200);
+		surface.commit();
+		while !state.closed {
+			queue.blocking_dispatch(&mut state)?;
+		}
+		return Ok(());
+	}
 	let units = std::env::var("RCOMP_SCALE_120")?
 		.split(',')
 		.next()
@@ -229,8 +260,19 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
 		_: &Connection,
 		_: &QueueHandle<Self>,
 	) {
+		if let xdg_toplevel::Event::Close = event {
+			s.closed = true;
+		}
 		if let xdg_toplevel::Event::Configure { width, height, .. } = event {
 			s.logical = (width, height);
 		}
 	}
 }
+
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_shm_pool};
+delegate_noop!(State: ignore wl_seat::WlSeat);
+delegate_noop!(State: ignore wl_keyboard::WlKeyboard);
+delegate_noop!(State: ignore wl_pointer::WlPointer);
+delegate_noop!(State: ignore wl_output::WlOutput);
+delegate_noop!(State: ignore wl_shm::WlShm);
+delegate_noop!(State: ignore wl_shm_pool::WlShmPool);

@@ -1,6 +1,6 @@
 # rcomp Architecture and Roadmap
 
-Status: nested single-window prototype and experimental standalone multi-output KMS backend. Phases 0 through 2 are in progress. The v0.5 target is a full workday on the standalone desktop.
+Status: nested single-window prototype and experimental standalone multi-output KMS backend. Phases 0 through 4 are in progress. The v0.5 target is a full workday on the standalone desktop.
 
 ## 1. Goal
 
@@ -261,3 +261,29 @@ one-based DRM interface number. A single value applies to all connectors.
 
 Physical seat access, logind, physical cable hotplug, multiple windows on
 one output, Vulkan DMA-BUF image import and HDR remain open.
+
+## 10. Application shortcuts
+
+Super+Return and F12 start a separate Ptyxis instance. Set `RCOMP_TERMINAL`
+to an executable name or path to select another terminal. The launcher
+passes RComp's own Wayland socket and runs the executable directly. Use an
+executable wrapper if the terminal needs arguments. Super+Q requests a
+graceful close from the focused toplevel. Super+F toggles the XDG fullscreen
+state. Both states currently use the full output area.
+
+The following bindings apply in standalone sessions.
+
+| Keys | Action |
+| --- | --- |
+| Alt+Tab | Cycle through parked windows on the focused output, then use another output if no windows are parked. |
+| Super+Space | Run `rshell launcher`. |
+| Super+E | Run `nautilus`. |
+| Play, next, previous | Send the corresponding command to `playerctl`. |
+| Volume up, down, mute | Use `pamixer` with five-point steps or toggle mute. |
+| Brightness up, down | Use `brightnessctl` with five percent steps. |
+
+The terminal test launches RTerm through Super+Return, checks both fullscreen
+configures and closes it through Super+Q. The VM uses a fixed-color Wayland client
+as the F12 fixture and checks captures across two Alt+Tab switches and close.
+It uses a stub to verify the RShell command and socket. Running RShell itself
+and testing the hardware controls still require a complete session.

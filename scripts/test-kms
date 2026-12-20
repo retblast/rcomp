@@ -68,6 +68,18 @@ connector=$1
 second=$2
 echo off > "$second"
 echo off > "$connector"
+cat >/bin/terminal-probe <<'APP'
+#!/bin/sh
+export WAYLAND_DEBUG=client
+exec scanout_probe ff13579b 2>/run/launched
+APP
+chmod +x /bin/terminal-probe
+export RCOMP_TERMINAL=/bin/terminal-probe
+cat >/bin/rshell <<'APP'
+#!/bin/sh
+echo "$WAYLAND_DISPLAY $*" > /run/launcher-request
+APP
+chmod +x /bin/rshell
 rcomp --drm /dev/dri/card0 >/run/log 2>&1 &
 server=$!
 for i in $(seq 1 100); do test -S /run/rcomp-0 && grep -q 'KMS waiting' /run/log && break; sleep .1; done
@@ -143,6 +155,35 @@ kill -0 "$client"
 echo DISPLAY_RESTORED
 sleep 1
 kill "$client"
+sleep .4
+WAYLAND_DEBUG=client scanout_probe ff123456 2>/run/base &
+client=$!
+sleep 1
+echo BASE_WINDOW
+sleep .5
+echo LAUNCH_WINDOW
+for i in $(seq 1 80); do grep -qs 'wl_keyboard.*enter(' /run/launched && break; sleep .1; done
+grep -q 'wl_keyboard.*enter(' /run/launched
+sleep .5
+echo SECOND_WINDOW
+for i in $(seq 1 60); do grep -q 'wl_keyboard.*leave(' /run/launched && break; sleep .1; done
+grep -q 'wl_keyboard.*leave(' /run/launched
+sleep .5
+echo FIRST_AGAIN
+for i in $(seq 1 60); do [ "$(grep -c 'wl_keyboard.*enter(' /run/launched)" -ge 2 ] && break; sleep .1; done
+[ "$(grep -c 'wl_keyboard.*enter(' /run/launched)" -ge 2 ]
+sleep .5
+echo SECOND_AGAIN
+for i in $(seq 1 60); do grep -q 'xdg_toplevel.*close(' /run/launched && break; sleep .1; done
+grep -q 'xdg_toplevel.*close(' /run/launched
+if grep -Eq 'wl_keyboard.*\.key\(.*, (15|16|88), [01]\)' /run/launched /run/base; then exit 1; fi
+kill -0 "$client"
+sleep .5
+echo AFTER_CLOSE
+for i in $(seq 1 50); do test -s /run/launcher-request && break; sleep .1; done
+grep -qx 'rcomp-0 launcher' /run/launcher-request
+echo LAUNCHER_OK
+kill "$client"
 sleep 1
 cat /run/log
 kill -0 "$server"
@@ -157,10 +198,10 @@ echo change > /sys/class/drm/card0/uevent
 sleep 2
 grep "KMS active" /run/log
 test "$(cat "$second")" = connected
-WAYLAND_DEBUG=client weston-flower 2>/run/left &
+WAYLAND_DEBUG=client scanout_probe ff123456 2>/run/left &
 left=$!
 sleep 1
-WAYLAND_DEBUG=client weston-flower 2>/run/right &
+WAYLAND_DEBUG=client scanout_probe ff654321 2>/run/right &
 right=$!
 sleep 2
 grep -E "wl_output.*(name|geometry|mode)|xdg_toplevel.*configure" /run/right
@@ -198,12 +239,12 @@ chmod +x "$root/init"
 echo "Guest diagnostics in $work"
 (
 	cd "$work"
-	timeout 45 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 2048 -smp 2 -nodefaults \
+	timeout 60 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 2048 -smp 2 -nodefaults \
 		-device virtio-gpu-pci,id=gpu,max_outputs=2 -device qemu-xhci -device usb-kbd,id=kbd -device virtio-mouse-pci \
 		-display none -serial file:console -no-reboot \
 		-kernel "$kernel/bzImage" -initrd initrd -append 'console=ttyS0 quiet panic=-1' \
 		-monitor stdio < <(
-			for state in CLIENT_VISIBLE REMOVE_KEYBOARD REPLACE_KEYBOARD KEYBOARD_READY VT_REQUEST VT_INACTIVE VISIBLE_AGAIN DISPLAY_RESTORED CLIENT_CLOSED PROBE_FRAME_0 PROBE_FRAME_1 PROBE_FRAME_2 BOTH_VISIBLE RETURN_LEFT LEFT_ONLY BOTH_RESTORED; do
+			for state in CLIENT_VISIBLE REMOVE_KEYBOARD REPLACE_KEYBOARD KEYBOARD_READY VT_REQUEST VT_INACTIVE VISIBLE_AGAIN DISPLAY_RESTORED BASE_WINDOW LAUNCH_WINDOW SECOND_WINDOW FIRST_AGAIN SECOND_AGAIN AFTER_CLOSE CLIENT_CLOSED PROBE_FRAME_0 PROBE_FRAME_1 PROBE_FRAME_2 BOTH_VISIBLE RETURN_LEFT LEFT_ONLY BOTH_RESTORED; do
 				for _ in {1..300}; do
 					if grep -qs "Power down" console; then exit 1; fi
 					if grep -qs "$state" console; then
@@ -217,6 +258,7 @@ echo "Guest diagnostics in $work"
 							break
 						fi
 						if [[ $state == VT_REQUEST ]]; then echo "sendkey ctrl-alt-f2"; break; fi
+						if [[ $state == LAUNCH_WINDOW ]]; then echo "sendkey f12"; break; fi
 						if [[ $state == VT_INACTIVE ]]; then echo "sendkey c"; break; fi
 						if [[ $state == VISIBLE_AGAIN ]]; then echo "sendkey d"; sleep .3; fi
 						if [[ $state == BOTH_VISIBLE ]]; then
@@ -233,6 +275,9 @@ echo "Guest diagnostics in $work"
 						fi
 						if [[ $state == BOTH_RESTORED ]]; then echo "screendump LEFT_AGAIN.ppm gpu 0"; echo "screendump RIGHT_AGAIN.ppm gpu 1"; break; fi
 						echo "screendump $state.ppm"
+						if [[ $state == SECOND_WINDOW || $state == FIRST_AGAIN ]]; then echo "sendkey alt-tab"; fi
+						if [[ $state == SECOND_AGAIN ]]; then echo "sendkey meta_l-q"; fi
+						if [[ $state == AFTER_CLOSE ]]; then echo "sendkey meta_l-spc"; fi
 						if [[ $state == CLIENT_VISIBLE ]]; then
 							echo "sendkey a"
 							sleep .2
@@ -264,6 +309,10 @@ grep -q "VT_OK" "$work/console"
 grep -q "HEADLESS_OK" "$work/console"
 cmp "$work/CLIENT_VISIBLE.ppm" "$work/VISIBLE_AGAIN.ppm"
 cmp "$work/CLIENT_VISIBLE.ppm" "$work/DISPLAY_RESTORED.ppm"
+cmp "$work/BASE_WINDOW.ppm" "$work/FIRST_AGAIN.ppm"
+cmp "$work/BASE_WINDOW.ppm" "$work/AFTER_CLOSE.ppm"
+cmp "$work/SECOND_WINDOW.ppm" "$work/SECOND_AGAIN.ppm"
+if cmp -s "$work/BASE_WINDOW.ppm" "$work/SECOND_WINDOW.ppm"; then exit 1; fi
 perl -e '
 for my $file (@ARGV) {
 	open my $fh, "<", $file or die "$file: $!";
@@ -279,6 +328,7 @@ for my $file (@ARGV) {
 }' "$work"/CLIENT_{VISIBLE,CLOSED}.ppm
 grep -q 'PROBE_DONE' "$work/console"
 grep -q 'CROSSING_OK' "$work/console"
+grep -q 'LAUNCHER_OK' "$work/console"
 grep -q "geometry($((1280*120/RCOMP_SCALE_120)), 0, .*Virtual-2" "$work/console"
 grep -q 'xdg_toplevel.*configure(768, 576,' "$work/console"
 cmp "$work/LEFT.ppm" "$work/LEFT_ONLY.ppm"

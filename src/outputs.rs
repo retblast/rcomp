@@ -160,12 +160,7 @@ impl App {
 					continue;
 				};
 				let window = self.parked.remove(index);
-				scene.output.enter(&window.surface);
-				scene.scale.notify(&window.surface);
-				scene.mapped = Some(window.surface);
-				scene.frame = window.frame;
-				scene.direct = window.direct;
-				scene.dirty = true;
+				scene.show(window);
 			}
 		}
 	}
@@ -187,5 +182,55 @@ impl Scene {
 			direct: self.direct.take(),
 			frame: self.frame.take(),
 		})
+	}
+}
+
+impl App {
+	pub fn cycle_window(&mut self) {
+		let Some(keyboard) = self.seat.get_keyboard() else {
+			return;
+		};
+		let current = keyboard
+			.current_focus()
+			.as_ref()
+			.map(|s| self.scene_index(s))
+			.unwrap_or_default();
+		let name = self.scenes[current].output.name();
+		let target = if let Some(index) = self
+			.parked
+			.iter()
+			.position(|p| p.connector == name)
+			.or_else(|| (!self.parked.is_empty()).then_some(0))
+		{
+			let next = self.parked.remove(index);
+			let scene = &mut self.scenes[current];
+			if let Some(old) = scene.park() {
+				self.parked.push(old);
+			}
+			scene.show(next);
+			self.configure_windows();
+			current
+		} else {
+			let Some(other) = (1..self.scenes.len())
+				.map(|offset| (current + offset) % self.scenes.len())
+				.find(|&i| self.scenes[i].mapped.is_some())
+			else {
+				return;
+			};
+			other
+		};
+		let focus = self.scenes[target].mapped.clone();
+		keyboard.set_focus(self, focus, smithay::utils::SERIAL_COUNTER.next_serial());
+	}
+}
+
+impl Scene {
+	fn show(&mut self, window: Parked) {
+		self.output.enter(&window.surface);
+		self.scale.notify(&window.surface);
+		self.mapped = Some(window.surface);
+		self.frame = window.frame;
+		self.direct = window.direct;
+		self.dirty = true;
 	}
 }

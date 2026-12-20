@@ -10,4 +10,16 @@ mkdir "$runtime/bin"
 for tool in bash stty; do ln -s "$(command -v "$tool")" "$runtime/bin/$tool"; done
 export VK_DRIVER_FILES="${RCOMP_SOFTWARE_ICD:-/run/opengl-driver/share/vulkan/icd.d/lvp_icd.x86_64.json}"
 test -r "$VK_DRIVER_FILES"
-cargo test --locked --bin rcomp server::terminal_test::test_server_terminal_keyboard_resize_close -- --exact --ignored --nocapture
+export RCOMP_TERMINAL="$runtime/launch"
+cat >"$RCOMP_TERMINAL" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+[[ -z ${WAYLAND_SOCKET:-} && -z ${DISPLAY:-} && -z ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]
+export HOME="$RCOMP_TEST_HOME" XDG_CONFIG_HOME="$RCOMP_TEST_HOME" XDG_CACHE_HOME="$RCOMP_TEST_HOME" WAYLAND_DEBUG=client
+unset DBUS_SESSION_BUS_ADDRESS
+export PATH="$HOME/bin"
+"$RCOMP_TEST_CLIENT" -e bash --noprofile --norc -c 'IFS= read -r line' 2>"$HOME/launched-wire"
+echo done >"$HOME/closed"
+EOF
+chmod +x "$RCOMP_TERMINAL"
+cargo test --locked --bin rcomp server::terminal_test:: -- --test-threads=1 --ignored --nocapture
