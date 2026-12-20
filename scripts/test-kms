@@ -613,6 +613,10 @@ if test -f /lock; then
  for i in $(seq 1 60); do grep -qs LOCK_FRAME_DONE /run/lock && break; sleep .1; done
  grep -q LOCK_LOCKED /run/lock
  grep -q LOCK_FRAME_DONE /run/lock
+ generation=$(rcomp --snapshot | sed -n 's/.*"generation":"\([^"]*\)".*/\1/p')
+ if rcomp --logout "$generation" confirm 82 >/run/logout; then exit 1; fi
+ grep -q '"action":82,"result":"unavailable"' /run/logout
+ echo LOCK_LOGOUT_REJECTED
  scanout_probe --screencopy locked 2>/run/sc_locked
  grep -q SCREENCOPY_LOCKED_FAILED /run/sc_locked
  scanout_probe --lock second 2>/run/second_lock
@@ -1524,6 +1528,7 @@ fi
 if [[ -f "$root/lock" ]]; then
  grep -q LOCK_HEADLESS_OK "$work/console"
  grep -q LOCK_OK "$work/console"
+ grep -q LOCK_LOGOUT_REJECTED "$work/console"
  cmp "$work/LOCK_APP.ppm" "$work/LOCK_RESTORED.ppm"
  perl -e '
   sub check {

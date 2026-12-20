@@ -23,10 +23,17 @@ struct Request {
 #[derive(Deserialize, Serialize, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Command {
+	Logout(Logout),
 	KeyboardLayout(crate::keyboard::Selection),
 	FocusWorkspace(Id),
 	FocusWindow(String),
 	CloseWindow(String),
+}
+
+#[derive(Deserialize, Serialize, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Logout {
+	Confirm,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -56,7 +63,7 @@ impl Request {
 		if self.generation != generation {
 			return Status::StaleSession;
 		}
-		if !active {
+		if !active || app.logout_requested {
 			return Status::Inactive;
 		}
 		match &self.command {
@@ -68,6 +75,10 @@ impl Request {
 				}
 			}
 			_ if app.is_locked() => Status::Unavailable,
+			Command::Logout(Logout::Confirm) => {
+				app.logout_requested = true;
+				Status::Applied
+			}
 			Command::FocusWorkspace(id) => match app.focus_workspace(*id) {
 				Err(FocusError::Unknown) => Status::UnknownWorkspace,
 				Err(FocusError::Unavailable) => Status::Unavailable,
@@ -148,6 +159,8 @@ impl Input {
 pub fn parse(option: &str, target: String) -> Result<Command> {
 	use crate::keyboard::Selection;
 	Ok(match option {
+		"--logout" if target == "confirm" => Command::Logout(Logout::Confirm),
+		"--logout" => return Err("expected explicit logout confirmation".into()),
 		"--focus-window" => Command::FocusWindow(target),
 		"--close-window" => Command::CloseWindow(target),
 		"--focus-workspace" => Command::FocusWorkspace(Id::from_raw(target.parse()?)),
@@ -184,6 +197,20 @@ pub fn send(generation: String, command: Command, action: u64) -> Result<()> {
 		}
 	}
 	Err("shell stream closed before reply".into())
+}
+
+#[test]
+fn test_ipc_logout_requires_explicit_confirmation() -> Result<()> {
+	assert_eq!(
+		parse("--logout", "confirm".into())?,
+		Command::Logout(Logout::Confirm)
+	);
+	assert!(parse("--logout", "cancel".into()).is_err());
+	for value in ["null", "true", "false", "1", r#""cancel""#] {
+		let line = format!(r#"{{"version":1,"generation":"a","action":1,"logout":{value}}}"#);
+		assert!(serde_json::from_str::<Request>(&line).is_err());
+	}
+	Ok(())
 }
 
 #[test]

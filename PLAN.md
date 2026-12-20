@@ -199,7 +199,12 @@ The guest has no checkout or development shell. This passed on virtio-gpu
 with software Vulkan, a locally packaged RShell adapter and a Wayland-capable
 RTerm build. Another RTerm 0.1.0 package started a process without mapping
 a window. Check the exact package with `scripts/test-terminal "$RTERM_PACKAGE/bin/rterm"`
-before the VM run. The TTY test does not cover a display manager or logout.
+before the VM run. The guest opens another terminal, logs out over IPC
+and signs in again on tty1. It checks that the previous RComp, RShell
+and RTerm processes exit. The new session must have a fresh generation,
+a bar, no application windows and a working command socket. It must
+reject the previous generation's logout request. This passed in the TTY
+VM. A display-manager login still needs a separate test.
 
 ## 7. Traps to Avoid
 
@@ -660,6 +665,14 @@ The compositor polls up to 32 subscribers with the seat and display. It does
 not start a periodic timer. The session test counts connected endpoints
 for the watcher and shell. It checks that only the watcher remains after
 the shell exits.
+
+Use `rcomp --logout GENERATION confirm ACTION` to end the standalone
+session. The corresponding JSON command field is `"logout":"confirm"`.
+Use the current generation from a snapshot. The compositor rejects a
+stale generation, an inactive seat, a headless session or a locked session.
+After accepting the request it replies and exits the KMS loop. This closes
+Wayland connections immediately. Save work first. The command does not
+prompt applications to save documents or terminate unrelated user services.
 
 Use `rcomp --focus-workspace GENERATION ID ACTION` with the generation and
 stable workspace ID from a snapshot. Choose an unsigned 64-bit action ID

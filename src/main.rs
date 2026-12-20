@@ -108,7 +108,10 @@ fn main() -> Result<()> {
 			&& matches!(
 				option.to_str(),
 				Some(
-					"--focus-workspace" | "--focus-window" | "--close-window" | "--keyboard-layout"
+					"--focus-workspace"
+						| "--focus-window" | "--close-window"
+						| "--keyboard-layout"
+						| "--logout"
 				)
 			) {
 			let mut next = || {
@@ -141,7 +144,7 @@ fn main() -> Result<()> {
 			return kms::run(std::path::Path::new(&path), &inputs, rshell);
 		}
 		return Err(
-			"usage: rcomp [--snapshot | --watch | --keyboard-layout GENERATION es|us|next ACTION | (--focus-workspace | --focus-window | --close-window) GENERATION ID ACTION | --drm DEVICE|auto [--rshell] [--input DEVICE]...]"
+			"usage: rcomp [--snapshot | --watch | --logout GENERATION confirm ACTION | --keyboard-layout GENERATION es|us|next ACTION | (--focus-workspace | --focus-window | --close-window) GENERATION ID ACTION | --drm DEVICE|auto [--rshell] [--input DEVICE]...]"
 				.into(),
 		);
 	}

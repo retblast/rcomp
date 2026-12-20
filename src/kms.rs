@@ -483,6 +483,9 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			animation = Default::default();
 		}
 		feed.dispatch(&mut app, active && !heads.is_empty());
+		if app.logout_requested {
+			return Ok(());
+		}
 		if active {
 			let pending = app.screencopy.take_pending();
 			for req in pending {
