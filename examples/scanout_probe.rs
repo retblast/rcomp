@@ -37,6 +37,7 @@ impl Device for Card {}
 
 #[derive(Default)]
 struct State {
+	cursor: Option<wl_surface::WlSurface>,
 	closed: bool,
 	scale: u32,
 	logical: (i32, i32),
@@ -107,8 +108,16 @@ impl Dispatch<wl_callback::WlCallback, ()> for State {
 		_: wl_callback::Event,
 		_: &(),
 		_: &Connection,
-		_: &QueueHandle<Self>,
+		queue: &QueueHandle<Self>,
 	) {
+		if let Some(cursor) = &s.cursor {
+			if !s.presented {
+				cursor.frame(queue, ());
+				cursor.commit();
+			} else {
+				eprintln!("CURSOR_FRAME_DONE");
+			}
+		}
 		s.presented = true;
 	}
 }
@@ -159,6 +168,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			rustix::fs::MemfdFlags::CLOEXEC,
 		)?);
 		use std::io::Write;
+		if std::env::args().nth(2).as_deref() == Some("--crosshair") {
+			let cursor = compositor.create_surface(q, ());
+			let mut pixels = Vec::new();
+			for y in 0..24 {
+				for x in 0..24 {
+					let pixel: u32 = if (10..14).contains(&x) || (10..14).contains(&y) {
+						0xff34cdef
+					} else {
+						0
+					};
+					pixels.extend_from_slice(&pixel.to_ne_bytes());
+				}
+			}
+			let mut image = File::from(rustix::fs::memfd_create(
+				"crosshair",
+				rustix::fs::MemfdFlags::CLOEXEC,
+			)?);
+			image.write_all(&pixels)?;
+			let pool = shm.create_pool(image.as_fd(), 2304, q, ());
+			let bitmap = pool.create_buffer(0, 24, 24, 96, wl_shm::Format::Argb8888, q, 1);
+			cursor.set_buffer_scale(2);
+			cursor.attach(Some(&bitmap), 0, 0);
+			cursor.damage_buffer(0, 0, 24, 24);
+			cursor.frame(q, ());
+			cursor.commit();
+			state.cursor = Some(cursor);
+		}
 		let pixel = u32::from_str_radix(&color, 16)?.to_ne_bytes();
 		file.write_all(&pixel.repeat(200 * 200))?;
 		let pool = shm.create_pool(file.as_fd(), 160000, q, ());
@@ -281,15 +317,19 @@ delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 
 impl Dispatch<wl_pointer::WlPointer, bool> for State {
 	fn event(
-		_: &mut Self,
+		state: &mut Self,
 		pointer: &wl_pointer::WlPointer,
 		event: wl_pointer::Event,
 		hide: &bool,
 		_: &Connection,
 		_: &QueueHandle<Self>,
 	) {
-		if *hide && let wl_pointer::Event::Enter { serial, .. } = event {
-			pointer.set_cursor(serial, None, 0, 0);
+		if let wl_pointer::Event::Enter { serial, .. } = event {
+			if let Some(cursor) = &state.cursor {
+				pointer.set_cursor(serial, Some(cursor), 6, 6);
+			} else if *hide {
+				pointer.set_cursor(serial, None, 0, 0);
+			}
 		}
 	}
 }

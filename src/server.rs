@@ -166,7 +166,7 @@ impl SeatHandler for App {
 		_seat: &Seat<Self>,
 		image: smithay::input::pointer::CursorImageStatus,
 	) {
-		self.cursor_hidden = matches!(image, smithay::input::pointer::CursorImageStatus::Hidden);
+		self.cursor = image;
 	}
 }
 
@@ -174,7 +174,7 @@ use smithay::output::Mode;
 impl smithay::wayland::output::OutputHandler for App {}
 smithay::delegate_output!(App);
 pub struct App {
-	pub cursor_hidden: bool,
+	pub cursor: smithay::input::pointer::CursorImageStatus,
 	shortcuts: crate::shortcuts::Shortcuts,
 	pub clipboard: crate::clipboard::Clipboard,
 	pub parked: Vec<crate::outputs::Parked>,
@@ -213,7 +213,7 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 	let primary_selection = PrimarySelectionState::new::<App>(&dh);
 	let mut state = {
 		App {
-			cursor_hidden: false,
+			cursor: smithay::input::pointer::CursorImageStatus::default_named(),
 			parked: Vec::new(),
 			shortcuts,
 			scenes,
@@ -344,6 +344,9 @@ impl App {
 		});
 		let Some(BufferAssignment::NewBuffer(buffer)) = buffer else {
 			if matches!(buffer, Some(BufferAssignment::Removed)) {
+				if self.standalone {
+					crate::pointer_image::commit(surface, None);
+				}
 				self.unmap(surface);
 			} else if self.scenes[i].mapped.as_ref() == Some(surface) {
 				self.scenes[i].dirty = true;
@@ -396,6 +399,8 @@ impl App {
 				}
 			}
 			self.scenes[i].frame = copy_shm(&buffer, self.scenes[i].frame.take());
+		} else if self.standalone {
+			crate::pointer_image::commit(surface, Some(&buffer));
 		}
 		buffer.release();
 	}
@@ -641,7 +646,7 @@ impl App {
 	}
 }
 
-fn copy_shm(
+pub(crate) fn copy_shm(
 	buffer: &wl_buffer::WlBuffer,
 	previous: Option<(u32, u32, Vec<u8>)>,
 ) -> Option<(u32, u32, Vec<u8>)> {

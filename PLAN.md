@@ -295,9 +295,15 @@ and testing the hardware controls still require a complete session.
 The legacy KMS backend uses a 64 × 64 ARGB hardware cursor on each active
 display. The default arrow scales from 24 logical pixels. Pointer motion
 updates the cursor position without submitting a primary frame. A client can
-hide the pointer. Other cursor requests currently use the default arrow.
+hide the pointer or supply an ARGB8888 or XRGB8888 shared-memory surface.
+The compositor saves images up to 256 × 256 pixels. It scales the image and
+hotspot for the active output. It reuses two buffers so motion alone does
+not upload the image again. Cursor frame callbacks use a refresh timer that
+runs only while the active cursor has outstanding requests.
 
 The VM checks visibility after VT resume, application switches, close and
-crossing between displays. The backend logs a driver rejection and keeps the
-session running. A software fallback and client-provided images are still
-needed before the standalone desktop acceptance test.
+crossing between displays. A crosshair fixture commits its image before
+the pointer enters, requests two frames and reuses the image after Alt+Tab.
+The backend logs a driver rejection and keeps the session running. Large
+images can clip at the hardware plane edge. Software fallback, cursor
+viewport transforms and DMA-BUF cursor images remain open.

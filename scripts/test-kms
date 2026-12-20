@@ -157,16 +157,19 @@ echo DISPLAY_RESTORED
 sleep 1
 kill "$client"
 sleep .4
-WAYLAND_DEBUG=client scanout_probe ff123456 2>/run/base &
+WAYLAND_DEBUG=client scanout_probe ff123456 --crosshair 2>/run/base &
 client=$!
 sleep 1
+hotspot=$((6 * ${RCOMP_SCALE_120%,*} / 120))
+grep -q "client cursor Virtual-1 hotspot=($hotspot, $hotspot)" /run/log || { cat /run/log; exit 1; }
+grep -q CURSOR_FRAME_DONE /run/base || { tail -30 /run/base; exit 1; }
 echo BASE_WINDOW
 sleep .5
 echo LAUNCH_WINDOW
 for i in $(seq 1 80); do grep -qs 'wl_keyboard.*enter(' /run/launched && break; sleep .1; done
 grep -q 'wl_keyboard.*enter(' /run/launched
 sleep .5
-cursor_is() { grep "cursor Virtual-$1 " /run/log | tail -1 | grep -q "visible=$2"; }
+cursor_is() { grep "^cursor Virtual-$1 " /run/log | tail -1 | grep -q "visible=$2"; }
 cursor_is 1 false
 echo SECOND_WINDOW
 for i in $(seq 1 50); do grep -q "wl_pointer.*button(.*, 272, 0)" /run/launched && break; sleep .05; done
@@ -214,10 +217,10 @@ echo change > /sys/class/drm/card0/uevent
 sleep 2
 grep "KMS active" /run/log
 test "$(cat "$second")" = connected
-WAYLAND_DEBUG=client scanout_probe ff123456 2>/run/left &
+WAYLAND_DEBUG=client scanout_probe ff123456 --crosshair 2>/run/left &
 left=$!
 sleep 1
-WAYLAND_DEBUG=client scanout_probe ff654321 2>/run/right &
+WAYLAND_DEBUG=client scanout_probe ff654321 --crosshair 2>/run/right &
 right=$!
 sleep 2
 grep -E "wl_output.*(name|geometry|mode)|xdg_toplevel.*configure" /run/right
@@ -229,6 +232,7 @@ grep -Eq 'wl_pointer.*\.enter\(' /run/right
 grep -Eq 'wl_keyboard.*\.key\(.*, 18, 1\)' /run/right
 cursor_is 1 false
 cursor_is 2 true
+grep -q "client cursor Virtual-2 hotspot=(8, 8)" /run/log || { cat /run/log; exit 1; }
 echo RETURN_LEFT
 for i in $(seq 1 60); do grep -Eq 'wl_keyboard.*\.key\(.*, 33, 1\)' /run/left && break; sleep .1; done
 grep -Eq 'wl_pointer.*\.enter\(' /run/left

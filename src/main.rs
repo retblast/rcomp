@@ -5,6 +5,7 @@ mod direct;
 mod keyboard;
 mod kms;
 mod outputs;
+mod pointer_image;
 mod relay;
 mod renderer;
 mod scale;

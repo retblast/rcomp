@@ -1,5 +1,6 @@
 //! Hardware cursor for the legacy KMS backend. Keep moves off the primary plane.
 use super::{Card, Output};
+use crate::pointer_image::{Image, Pointer};
 use crate::{Result, outputs::Scene};
 use drm::{
 	buffer::{Buffer, DrmFourcc},
@@ -54,6 +55,8 @@ fn draw(data: &mut [u8], pitch: usize, size: usize) {
 #[derive(Default)]
 pub(super) struct Cursor {
 	buffer: Option<DumbBuffer>,
+	spare: Option<DumbBuffer>,
+	image: Option<Image>,
 	position: Option<(i32, i32)>,
 	initialized: bool,
 	failed: bool,
@@ -71,6 +74,9 @@ impl Cursor {
 		self.failed = false;
 	}
 	pub fn disable(&mut self, card: &Card, crtc: crtc::Handle) -> Result<()> {
+		if let Some(spare) = self.spare.take() {
+			card.destroy_dumb_buffer(spare)?;
+		}
 		if let Some(buffer) = self.buffer.take() {
 			let _ = card.set_cursor::<DumbBuffer>(crtc, None);
 			card.destroy_dumb_buffer(buffer)?;
@@ -82,14 +88,15 @@ impl Cursor {
 		card: &Card,
 		output: &Output,
 		scene: &Scene,
-		pointer: Option<(f64, f64)>,
+		pointer: &Pointer,
 		stats: bool,
 	) {
 		if self.failed {
 			return;
 		}
 		let scale = output.scale.factor();
-		let pos = pointer.and_then(|(x, y)| {
+		let image = pointer.image.as_ref();
+		let pos = pointer.position.and_then(|(x, y)| {
 			let x = x - f64::from(scene.output.current_location().x);
 			if !(0.0..f64::from(scene.size.0)).contains(&x) {
 				return None;
@@ -100,10 +107,13 @@ impl Cursor {
 				(y * scale).round().clamp(0., f64::from(h - 1)) as i32,
 			))
 		});
-		if self.initialized && self.position == pos {
+		if self.initialized
+			&& self.position == pos
+			&& (pos.is_none() || self.image.as_ref() == image)
+		{
 			return;
 		}
-		if let Err(err) = self.apply(card, output, pos) {
+		if let Err(err) = self.apply(card, output, pos, image, stats) {
 			eprintln!("{} hardware cursor unavailable: {err}", output.name);
 			self.failed = true;
 			let _ = self.disable(card, output.crtc);
@@ -115,26 +125,61 @@ impl Cursor {
 		self.position = pos;
 		self.initialized = true;
 	}
-	fn apply(&mut self, card: &Card, output: &Output, pos: Option<(i32, i32)>) -> Result<()> {
+	fn apply(
+		&mut self,
+		card: &Card,
+		output: &Output,
+		pos: Option<(i32, i32)>,
+		image: Option<&Image>,
+		stats: bool,
+	) -> Result<()> {
 		let Some(pos) = pos else {
 			card.set_cursor::<DumbBuffer>(output.crtc, None)?;
 			return Ok(());
 		};
-		if self.buffer.is_none() {
-			let buffer =
-				card.create_dumb_buffer((SIDE as u32, SIDE as u32), DrmFourcc::Argb8888, 32)?;
+		let scale = output.scale.factor();
+		let hotspot = image.map_or((0, 0), |i| {
+			(
+				(f64::from(i.hotspot.0) * scale).round() as i32,
+				(f64::from(i.hotspot.1) * scale).round() as i32,
+			)
+		});
+		let changed = self.buffer.is_none() || self.image.as_ref() != image;
+		if changed {
+			if self.spare.is_none() {
+				self.spare = Some(card.create_dumb_buffer(
+					(SIDE as u32, SIDE as u32),
+					DrmFourcc::Argb8888,
+					32,
+				)?);
+			}
+			let buffer = self.spare.as_mut().ok_or("missing cursor buffer")?;
 			let pitch = buffer.pitch() as usize;
-			let buffer = self.buffer.insert(buffer);
-			let mut mapping = card.map_dumb_buffer(buffer)?;
-			draw(
-				mapping.as_mut(),
-				pitch,
-				(24. * output.scale.factor()).round().clamp(1., SIDE as f64) as usize,
-			);
+			{
+				let mut mapping = card.map_dumb_buffer(buffer)?;
+				if let Some(image) = image {
+					draw_client(mapping.as_mut(), pitch, image, scale);
+				} else {
+					draw(
+						mapping.as_mut(),
+						pitch,
+						(24. * scale).round().clamp(1., SIDE as f64) as usize,
+					);
+				}
+			}
+			std::mem::swap(&mut self.spare, &mut self.buffer);
+			self.image = image.cloned();
 		}
-		if !self.initialized || self.position.is_none() {
+		if changed || !self.initialized || self.position.is_none() {
 			card.set_cursor(output.crtc, self.buffer.as_ref())?;
+			if stats && image.is_some() {
+				eprintln!("client cursor {} hotspot={hotspot:?}", output.name);
+			}
 		}
+		let pos = (
+			pos.0.saturating_sub(hotspot.0),
+			pos.1.saturating_sub(hotspot.1),
+		);
 		card.move_cursor(output.crtc, pos)?;
 		Ok(())
 	}
@@ -153,4 +198,46 @@ fn test_cursor_fractional_arrow_and_padding() {
 			.all(|row| row[100..].iter().all(|b| *b == 0))
 	);
 	assert!(data[39 * 260..].iter().all(|b| *b == 0));
+}
+
+fn draw_client(data: &mut [u8], pitch: usize, image: &Image, scale: f64) {
+	data.fill(0);
+	let src = &image.bitmap;
+	let factor = scale / f64::from(image.scale);
+	let width = ((src.width as f64 * factor).round() as usize).clamp(1, SIDE);
+	let height = ((src.height as f64 * factor).round() as usize).clamp(1, SIDE);
+	for y in 0..height {
+		let row = ((y as f64 + 0.5) / factor) as usize;
+		for x in 0..width {
+			let column = ((x as f64 + 0.5) / factor) as usize;
+			let start = (row.min(src.height - 1) * src.width + column.min(src.width - 1)) * 4;
+			let dst = y * pitch + x * 4;
+			data[dst..dst + 4].copy_from_slice(&src.pixels[start..start + 4]);
+		}
+	}
+}
+
+#[test]
+fn test_cursor_client_scale_alpha_and_stride() {
+	let image = Image {
+		bitmap: std::rc::Rc::new(crate::pointer_image::Bitmap {
+			width: 4,
+			height: 2,
+			pixels: [0x80304050u32, 0, 0, 0xff010203]
+				.repeat(2)
+				.into_iter()
+				.flat_map(u32::to_ne_bytes)
+				.collect(),
+		}),
+		scale: 2,
+		hotspot: (1, 0),
+	};
+	let mut data = vec![255; 260 * SIDE];
+	draw_client(&mut data, 260, &image, 2.);
+	assert_eq!(&data[260..264], &0x80304050u32.to_ne_bytes());
+	assert_eq!(&data[272..276], &0xff010203u32.to_ne_bytes());
+	assert!(data[276..].iter().all(|v| *v == 0));
+	draw_client(&mut data, 260, &image, 1.);
+	assert_eq!(&data[4..8], &0xff010203u32.to_ne_bytes());
+	assert!(data[8..].iter().all(|v| *v == 0));
 }

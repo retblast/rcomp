@@ -251,6 +251,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 
 	let start = Instant::now();
 	let stats = std::env::var_os("RCOMP_FRAME_STATS").is_some();
+	let mut animation = crate::pointer_image::Animation::default();
 	loop {
 		let device_events = if active {
 			PollFlags::IN
@@ -265,7 +266,8 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 			PollFd::new(&sessions, PollFlags::IN),
 			PollFd::new(&monitor, PollFlags::IN),
 		];
-		match poll(&mut fds, None) {
+		let timeout = if active { animation.timeout() } else { None };
+		match poll(&mut fds, timeout.as_ref()) {
 			Err(rustix::io::Errno::INTR) => continue,
 			Err(e) => return Err(e.into()),
 			Ok(_) => {}
@@ -364,12 +366,23 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 		if active && input_ready {
 			crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
 		}
+		if active && !heads.is_empty() {
+			let (x, _) = app.pointer_position();
+			let refresh = app
+				.at_x(x)
+				.output
+				.current_mode()
+				.map_or(60, |mode| (mode.refresh / 1000).max(1) as u32);
+			animation.advance(&app.cursor, start.elapsed().as_millis() as u32, refresh);
+		} else {
+			animation = Default::default();
+		}
 		display.flush_clients()?;
 		if active {
-			let pointer = (!app.cursor_hidden).then(|| app.pointer_position());
+			let pointer = crate::pointer_image::Pointer::new(&app.cursor, app.pointer_position());
 			for (head, scene) in heads.iter_mut().zip(&mut app.scenes) {
 				head.cursor
-					.update(&card, &head.output, scene, pointer, stats);
+					.update(&card, &head.output, scene, &pointer, stats);
 				if scene.dirty && head.pending.is_none() {
 					head.submit(&card, scene, stats)?;
 					head.pending = Some(scene.callbacks());
