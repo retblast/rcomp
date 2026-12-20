@@ -422,6 +422,7 @@ impl App {
 		if top {
 			if self.standalone {
 				crate::scanout::slide::new_buffer(surface);
+				crate::scale::record_format(surface, &buffer);
 			}
 			if let Some(hidden) = self.parked.iter_mut().find(|p| p.surface == *surface) {
 				if self.scenes[i].contains(surface) {

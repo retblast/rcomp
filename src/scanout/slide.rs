@@ -178,6 +178,7 @@ impl Scanout {
 				};
 				let (w, h) = preview.size;
 				let mut blit = target.surface_blit(&surface, w, h).unwrap_or(Blit {
+					opaque: false,
 					src: [0., 0., w as f32, h as f32],
 					dst: [w, h],
 					origin: [0, 0],

@@ -474,6 +474,8 @@ Run `RCOMP_TEST_LAYER=1 scripts/test-kms` to test a 36 logical pixel top
 bar at 5/3 scale. The guest checks the frame callback, pointer clicks,
 keyboard focus and application configure sizes. It checks the pixels before
 mapping, during use, in fullscreen, after restoring and after closing.
+The overlay overlaps a colored application. Its XRGB padding byte is zero.
+Vulkan must ignore that byte while preserving premultiplied ARGB alpha.
 
 A panel with no keyboard interaction leaves typing with the selected
 application. An on-demand panel takes focus on click. A visible exclusive

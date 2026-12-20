@@ -234,6 +234,7 @@ impl App {
 		match buffer {
 			Some(BufferAssignment::NewBuffer(b)) => {
 				panel.revision = panel.revision.wrapping_add(1);
+				crate::scale::record_format(surface, &b);
 				if !panel.role.ensure_configured() {
 					b.release();
 					return true;

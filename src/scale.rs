@@ -61,14 +61,32 @@ smithay::delegate_viewporter!(App);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Blit {
+	pub opaque: bool,
 	pub origin: [i32; 2],
 	pub clip: [u32; 2],
 	pub src: [f32; 4],
 	pub dst: [u32; 2],
 }
+#[derive(Default)]
+struct Opaque(std::cell::Cell<bool>);
+
+pub fn record_format(
+	surface: &WlSurface,
+	buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+) {
+	let opaque = smithay::backend::renderer::buffer_has_alpha(buffer) == Some(false);
+	with_states(surface, |s| {
+		s.data_map.insert_if_missing(Opaque::default);
+		if let Some(value) = s.data_map.get::<Opaque>() {
+			value.0.set(opaque);
+		}
+	});
+}
+
 impl crate::outputs::Scene {
 	pub fn blit(&self, w: u32, h: u32) -> Option<Blit> {
-		self.surface_blit(self.mapped.as_ref()?, w, h)
+		let blit = self.surface_blit(self.mapped.as_ref()?, w, h)?;
+		(blit.src != [0., 0., w as f32, h as f32] || blit.dst != [w, h]).then_some(blit)
 	}
 	pub fn surface_blit(&self, surface: &WlSurface, w: u32, h: u32) -> Option<Blit> {
 		with_states(surface, |s| {
@@ -92,7 +110,8 @@ impl crate::outputs::Scene {
 			let logical = viewport.size().unwrap_or(size);
 			let dst = [logical.w, logical.h]
 				.map(|v| (f64::from(v) * self.scale.factor()).round().max(1.) as u32);
-			(src != [0., 0., w as f32, h as f32] || dst != [w, h]).then_some(Blit {
+			Some(Blit {
+				opaque: s.data_map.get::<Opaque>().is_some_and(|v| v.0.get()),
 				src,
 				dst,
 				origin: [0, 0],

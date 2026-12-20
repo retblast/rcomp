@@ -149,7 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		let mode = std::env::args().nth(2);
 		let exclusive = mode.as_deref() == Some("exclusive");
 		let (width, height, color) = if exclusive {
-			(200, 100, 0xff654321u32)
+			(200, 100, 0x00654321u32)
 		} else {
 			(768, 36, 0xff34cdefu32)
 		};
@@ -160,8 +160,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		};
 		let bar = layers.get_layer_surface(&surface, None, level, "probe-bar".into(), q, ());
 		if exclusive {
-			bar.set_anchor(panel::Anchor::Top | panel::Anchor::Right);
-			bar.set_margin(8, 12, 0, 0);
+			bar.set_anchor(panel::Anchor::Top | panel::Anchor::Left);
+			bar.set_margin(8, 0, 0, 12);
 			bar.set_size(width, height);
 			bar.set_keyboard_interactivity(panel::KeyboardInteractivity::Exclusive);
 		} else {
@@ -190,8 +190,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		use std::io::Write;
 		file.write_all(&color.to_ne_bytes().repeat((width * height) as usize))?;
 		let pool = shm.create_pool(file.as_fd(), width * height * 4, q, ());
-		let buffer =
-			pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, q, 0);
+		let buffer = pool.create_buffer(
+			0,
+			width,
+			height,
+			width * 4,
+			if exclusive {
+				wl_shm::Format::Xrgb8888
+			} else {
+				wl_shm::Format::Argb8888
+			},
+			q,
+			0,
+		);
 		surface.attach(Some(&buffer), 0, 0);
 		surface.damage_buffer(0, 0, width, height);
 		surface.frame(q, ());

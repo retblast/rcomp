@@ -140,6 +140,7 @@ impl Scanout {
 			let (w, h, _) = &layer.frame;
 			let (x, y) = layer.origin;
 			let blit = crate::scale::Blit {
+				opaque: false,
 				src: [0., 0., *w as f32, *h as f32],
 				origin: [x, y],
 				clip: [*w, *h],
@@ -304,6 +305,7 @@ impl Scanout {
 			let mut blit = scene
 				.surface_blit(surface, *w, *h)
 				.unwrap_or(crate::scale::Blit {
+					opaque: false,
 					src: [0., 0., *w as f32, *h as f32],
 					dst: [*w, *h],
 					origin: [0, 0],
@@ -340,6 +342,7 @@ impl Scanout {
 				scene
 					.surface_blit(panel.surface(), w, h)
 					.unwrap_or(crate::scale::Blit {
+						opaque: false,
 						src: [0., 0., w as f32, h as f32],
 						dst: [w, h],
 						origin: [0, 0],

@@ -43,7 +43,7 @@ impl Scaler {
 		});
 		let uniform = device.create_buffer(&BufferDescriptor {
 			label: Some("Source rectangle"),
-			size: 16,
+			size: 32,
 			usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
 			mapped_at_creation: false,
 		});
@@ -137,7 +137,14 @@ impl Scaler {
 		let [left, top] = blit.origin.map(i64::from);
 		let dx = width / dw as f32;
 		let dy = height / dh as f32;
-		let values = [x - left as f32 * dx, y - top as f32 * dy, dx, dy].map(f32::to_ne_bytes);
+		let values = [
+			x - left as f32 * dx,
+			y - top as f32 * dy,
+			dx,
+			dy,
+			f32::from(blit.opaque),
+		]
+		.map(f32::to_ne_bytes);
 		queue.write_buffer(&self.uniform, 0, values.as_flattened());
 		let mut encoder = device.create_command_encoder(&Default::default());
 		let view = target.create_view(&Default::default());

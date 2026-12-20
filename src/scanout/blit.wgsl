@@ -1,6 +1,10 @@
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var linear_filter: sampler;
-@group(0) @binding(2) var<uniform> source: vec4f;
+struct Source {
+	rect: vec4f,
+	opaque: f32,
+}
+@group(0) @binding(2) var<uniform> source: Source;
 
 @vertex
 fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -10,8 +14,9 @@ fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
 
 @fragment
 fn fragment(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
-	let uv = (source.xy + pixel.xy * source.zw) / vec2f(textureDimensions(image));
-	return textureSample(image, linear_filter, uv);
+	let uv = (source.rect.xy + pixel.xy * source.rect.zw) / vec2f(textureDimensions(image));
+	let color = textureSample(image, linear_filter, uv);
+	return vec4f(color.rgb, max(color.a, source.opaque));
 }
 
 @fragment

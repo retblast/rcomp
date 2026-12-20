@@ -803,7 +803,7 @@ if [[ -f "$root/layer" ]]; then
   my $expected=<$bar>;
   my $start=length($expected)-1280*800*3;
   for my $row (73..239) {
-   substr($expected,$start+($row*1280+927)*3,333*3)="\x65\x43\x21" x 333;
+   substr($expected,$start+($row*1280+20)*3,333*3)="\x65\x43\x21" x 333;
   }
   open my $overlay,"<",shift or die $!;
   die "overlay pixels" unless <$overlay> eq $expected;
