@@ -95,3 +95,23 @@ as an integration client. Keep all three repositories read-only unless requested
 Run `nix-shell --run 'cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked && cargo build --locked'`.
 Check buffer lifetimes, output scale, idle wakeups and client disconnects.
 Measure copies and frame timing before reporting a performance improvement.
+
+### Rust and review
+
+Follow the [rust10x base guides](https://github.com/rust10x/rust10x/tree/main/pack/guide/base)
+for new Rust code. Keep main and module roots focused on wiring. Separate
+domain logic, protocol handlers and backend code. Use typed errors with
+readable messages. Prefer fallible operations and propagate failures.
+Use a narrow lint expectation with a reason only for a proven invariant.
+Name tests `test_<module>_<operation>_<case>` and keep fixtures local.
+
+Run `nix-shell --run scripts/check` before committing. Run both native
+smoke tests in PLAN.md after changes to input, rendering or protocols.
+Include the behavior change, tests, remaining risks and dependency order
+in PR descriptions. Review each diff against its declared base and test
+the combined stack. Recheck the base, head and CI after each landing.
+
+Keep commits atomic. Set the development version in Cargo.toml and update
+Cargo.lock with it. Review compatibility of the CLI, IPC, configuration
+and desktop behavior at each release. Version a release once across its
+commits. Reserve 0.5.0 for the full standalone acceptance gate in PLAN.md.

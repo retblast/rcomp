@@ -93,6 +93,10 @@ impl CompositorHandler for App {
 		&mut self.compositor_state
 	}
 
+	#[expect(
+		clippy::expect_used,
+		reason = "Smithay requires a reference and every socket is registered with ClientState"
+	)]
 	fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
 		&client
 			.get_data::<ClientState>()
