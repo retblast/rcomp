@@ -1,9 +1,11 @@
 //! Output-local layer surfaces. A panel reserves space only while mapped.
+mod focus;
 use crate::{
 	outputs::Scene,
 	server::{App, copy_shm},
 	tiling::Rect,
 };
+pub use focus::Focus;
 use smithay::{
 	output::Output,
 	reexports::wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface},
@@ -226,6 +228,7 @@ impl App {
 		}
 		scene.arrange_panels();
 		self.configure_windows();
+		self.sync_focus();
 		self.refresh_pointer();
 		true
 	}
@@ -236,6 +239,7 @@ impl App {
 				scene.output.leave(surface);
 				scene.arrange_panels();
 				self.configure_windows();
+				self.sync_focus();
 				self.refresh_pointer();
 				break;
 			}

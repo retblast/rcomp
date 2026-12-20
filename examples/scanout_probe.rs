@@ -146,16 +146,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let viewport = viewporter.get_viewport(&surface, q, ());
 	if std::env::args().nth(1).as_deref() == Some("--bar") {
 		let layers: layer::ZwlrLayerShellV1 = globals.bind(q, 4..=4, ())?;
-		let bar =
-			layers.get_layer_surface(&surface, None, layer::Layer::Top, "probe-bar".into(), q, ());
-		bar.set_anchor(panel::Anchor::Top | panel::Anchor::Left | panel::Anchor::Right);
-		bar.set_size(0, 36);
-		bar.set_exclusive_zone(36);
+		let mode = std::env::args().nth(2);
+		let exclusive = mode.as_deref() == Some("exclusive");
+		let (width, height, color) = if exclusive {
+			(200, 100, 0xff654321u32)
+		} else {
+			(768, 36, 0xff34cdefu32)
+		};
+		let level = if exclusive {
+			layer::Layer::Overlay
+		} else {
+			layer::Layer::Top
+		};
+		let bar = layers.get_layer_surface(&surface, None, level, "probe-bar".into(), q, ());
+		if exclusive {
+			bar.set_anchor(panel::Anchor::Top | panel::Anchor::Right);
+			bar.set_margin(8, 12, 0, 0);
+			bar.set_size(width, height);
+			bar.set_keyboard_interactivity(panel::KeyboardInteractivity::Exclusive);
+		} else {
+			bar.set_anchor(panel::Anchor::Top | panel::Anchor::Left | panel::Anchor::Right);
+			bar.set_size(0, height);
+			bar.set_exclusive_zone(height as i32);
+			if mode.as_deref() == Some("demand") {
+				bar.set_keyboard_interactivity(panel::KeyboardInteractivity::OnDemand);
+			}
+		}
+		let (width, height) = (width as i32, height as i32);
 		surface.commit();
 		while !state.configured {
 			queue.blocking_dispatch(&mut state)?;
 		}
-		assert_eq!(state.logical, (768, 36));
+		assert_eq!(state.logical, (width, height));
 		assert_eq!(state.scale, 200);
 		let seat: wl_seat::WlSeat = globals.bind(q, 5..=5, ())?;
 		let _pointer = seat.get_pointer(q, false);
@@ -166,11 +188,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			rustix::fs::MemfdFlags::CLOEXEC,
 		)?);
 		use std::io::Write;
-		file.write_all(&0xff34cdefu32.to_ne_bytes().repeat(768 * 36))?;
-		let pool = shm.create_pool(file.as_fd(), 768 * 36 * 4, q, ());
-		let buffer = pool.create_buffer(0, 768, 36, 768 * 4, wl_shm::Format::Argb8888, q, 0);
+		file.write_all(&color.to_ne_bytes().repeat((width * height) as usize))?;
+		let pool = shm.create_pool(file.as_fd(), width * height * 4, q, ());
+		let buffer =
+			pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, q, 0);
 		surface.attach(Some(&buffer), 0, 0);
-		surface.damage_buffer(0, 0, 768, 36);
+		surface.damage_buffer(0, 0, width, height);
 		surface.frame(q, ());
 		surface.commit();
 		while !state.presented {

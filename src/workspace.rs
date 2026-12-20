@@ -1,6 +1,6 @@
 //! A contiguous view onto stable workspace identities, ordered by output x.
 use crate::server::App;
-use smithay::utils::SERIAL_COUNTER;
+
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -127,10 +127,7 @@ impl App {
 	}
 	pub fn navigate(&mut self, nav: Navigation) {
 		self.swipe.cancel();
-		let Some(keyboard) = self.seat.get_keyboard() else {
-			return;
-		};
-		let focus = keyboard.current_focus();
+		let focus = self.window_focus();
 		let output = focus
 			.as_ref()
 			.map(|s| self.scene_index(s))
@@ -190,7 +187,7 @@ impl App {
 			return;
 		}
 		let next = self.scenes[destination].front_surface();
-		keyboard.set_focus(self, next, SERIAL_COUNTER.next_serial());
+		self.focus_window(next);
 	}
 }
 

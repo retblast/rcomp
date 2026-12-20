@@ -180,13 +180,7 @@ impl App {
 		self.restore_windows();
 		self.configure_windows();
 		self.refresh_pointer();
-		if let Some(keyboard) = self.seat.get_keyboard()
-			&& let Some(focus) = keyboard.current_focus()
-			&& !self.scenes.iter().any(|s| s.contains(&focus))
-		{
-			let next = self.scenes.iter().find_map(Scene::front_surface);
-			keyboard.set_focus(self, next, smithay::utils::SERIAL_COUNTER.next_serial());
-		}
+		self.sync_focus();
 	}
 
 	pub fn restore_windows(&mut self) {
@@ -223,11 +217,8 @@ impl Scene {
 
 impl App {
 	pub fn cycle_window(&mut self) {
-		let Some(keyboard) = self.seat.get_keyboard() else {
-			return;
-		};
-		let current = keyboard
-			.current_focus()
+		let current = self
+			.window_focus()
 			.as_ref()
 			.map(|s| self.scene_index(s))
 			.unwrap_or_default();
@@ -256,7 +247,7 @@ impl App {
 			other
 		};
 		let focus = self.scenes[target].front_surface();
-		keyboard.set_focus(self, focus, smithay::utils::SERIAL_COUNTER.next_serial());
+		self.focus_window(focus);
 	}
 }
 

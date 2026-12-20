@@ -204,6 +204,7 @@ use smithay::output::Mode;
 impl smithay::wayland::output::OutputHandler for App {}
 smithay::delegate_output!(App);
 pub struct App {
+	pub focus: crate::layers::Focus,
 	pub layer_shell: smithay::wayland::shell::wlr_layer::WlrLayerShellState,
 	pub cursor: smithay::input::pointer::CursorImageStatus,
 	shortcuts: crate::shortcuts::Shortcuts,
@@ -250,6 +251,7 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 	let primary_selection = PrimarySelectionState::new::<App>(&dh);
 	let mut state = {
 		App {
+			focus: Default::default(),
 			cursor: smithay::input::pointer::CursorImageStatus::default_named(),
 			floating: Default::default(),
 			stacked: std::env::var("RCOMP_LAYOUT").as_deref() == Ok("stack"),
@@ -361,14 +363,8 @@ impl App {
 			if self.scenes[i].contains(surface) {
 				self.configure_windows();
 				self.refresh_pointer();
-				if let Some(k) = self.seat.get_keyboard()
-					&& k.current_focus().as_ref() == Some(surface)
-				{
-					k.set_focus(
-						self,
-						self.scenes[i].front_surface(),
-						SERIAL_COUNTER.next_serial(),
-					);
+				if self.window_focus().as_ref() == Some(surface) {
+					self.focus_window(self.scenes[i].front_surface());
 				}
 			}
 		}
@@ -388,15 +384,13 @@ impl App {
 		if let Some(r) = &mut self.relay {
 			r.hide()
 		}
-		if let Some(k) = self.seat.get_keyboard()
-			&& k.current_focus().as_ref() == Some(surface)
-		{
+		if self.window_focus().as_ref() == Some(surface) {
 			let next = self.scenes[i].front_surface().or_else(|| {
 				self.scenes
 					.iter()
 					.find_map(crate::outputs::Scene::front_surface)
 			});
-			k.set_focus(self, next, SERIAL_COUNTER.next_serial());
+			self.focus_window(next);
 		}
 	}
 	fn attach(&mut self, surface: &WlSurface) {
@@ -467,9 +461,7 @@ impl App {
 				}
 				self.configure_windows();
 				self.refresh_pointer();
-				if let Some(k) = self.seat.get_keyboard() {
-					k.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
-				}
+				self.focus_window(Some(surface.clone()));
 			}
 			if let Some(r) = &mut self.relay {
 				if r.show(&buffer, &damage, plain) {
@@ -644,15 +636,9 @@ impl App {
 		let focus = position
 			.and_then(|(x, y)| self.at_x(x).hit(x, y).map(|(s, origin)| (s, origin.into())));
 		if self.standalone
-			&& follow && let Some(k) = self.seat.get_keyboard()
-			&& let Some((surface, _)) = &focus
-			&& !self
-				.scenes
-				.iter()
-				.any(|s| s.panels.iter().any(|p| p.surface() == surface))
-			&& k.current_focus().as_ref() != Some(surface)
+			&& follow && let Some((surface, _)) = &focus
 		{
-			k.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
+			self.follow_window(surface);
 		}
 		let location = position
 			.map(Into::into)
@@ -684,6 +670,9 @@ impl App {
 		};
 		if self.standalone && self.float_button(button, pressed) {
 			return;
+		}
+		if self.standalone && pressed && !p.is_grabbed() {
+			self.click_focus();
 		}
 		let state = if pressed {
 			ButtonState::Pressed
@@ -826,6 +815,7 @@ impl App {
 		});
 		top.send_configure();
 		self.configure_windows();
+		self.sync_focus();
 	}
 	fn perform(&mut self, action: crate::shortcuts::Action) {
 		use crate::shortcuts::Action;

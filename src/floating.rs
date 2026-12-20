@@ -2,7 +2,6 @@
 use crate::{server::App, tiling::Rect};
 use smithay::{
 	reexports::wayland_server::protocol::wl_surface::WlSurface,
-	utils::SERIAL_COUNTER,
 	wayland::{
 		compositor::{SurfaceAttributes, with_states},
 		shell::xdg::SurfaceCachedState,
@@ -178,9 +177,7 @@ impl App {
 	pub fn raise_float(&mut self, surface: &WlSurface) {
 		self.floating.raise(surface);
 		self.reflow();
-		if let Some(k) = self.seat.get_keyboard() {
-			k.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
-		}
+		self.focus_window(Some(surface.clone()));
 		self.refresh_pointer();
 	}
 	pub fn client_drag(&mut self, surface: &WlSurface, seat: WlSeat, serial: Serial, edge: Edge) {

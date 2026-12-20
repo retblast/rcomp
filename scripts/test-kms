@@ -134,6 +134,36 @@ if test -f /layer; then
  kill -0 "$server"
  echo BAR_CLOSED
  sleep .6
+ wait_key() {
+  for i in $(seq 1 60); do grep -q "wl_keyboard.*key(.*, $2, 0)" "/run/$1" && return 0; sleep .1; done
+  tail -20 /run/app /run/demand /run/exclusive
+  exit 1
+ }
+ WAYLAND_DEBUG=client scanout_probe --bar demand 2>/run/demand &
+ demand=$!
+ sleep .8
+ grep -q BAR_FRAME_DONE /run/demand
+ echo DEMAND_VISIBLE
+ wait_key app 33
+ if grep -q 'wl_keyboard.*enter(' /run/demand; then exit 1; fi
+ echo DEMAND_CLICK
+ wait_key demand 34
+ WAYLAND_DEBUG=client scanout_probe --bar exclusive 2>/run/exclusive &
+ overlay=$!
+ sleep .8
+ grep -q BAR_FRAME_DONE /run/exclusive
+ echo EXCLUSIVE_VISIBLE
+ wait_key exclusive 35
+ kill "$overlay"
+ sleep .5
+ echo DEMAND_RESTORED
+ wait_key demand 36
+ echo APP_CLICK
+ wait_key app 37
+ if grep -Eq 'wl_keyboard.*key(.*, (34|35|36), [01])' /run/app || grep -Eq 'wl_keyboard.*key(.*, (33|35|37), [01])' /run/demand; then exit 1; fi
+ kill "$demand"
+ echo FOCUS_OK
+ sleep .4
  exit 0
 fi
 if test -f /cross; then
@@ -486,11 +516,18 @@ echo "Guest diagnostics in $work"
 		-kernel "$kernel/bzImage" -initrd initrd -append 'console=ttyS0 quiet panic=-1' \
 		-monitor stdio < <(
 			if [[ -f root/layer ]]; then
- for state in BAR_INITIAL BAR_VISIBLE BAR_FOCUS BAR_FULL BAR_RESTORED BAR_CLOSED; do
+ for state in BAR_INITIAL BAR_VISIBLE BAR_FOCUS BAR_FULL BAR_RESTORED BAR_CLOSED DEMAND_VISIBLE DEMAND_CLICK EXCLUSIVE_VISIBLE DEMAND_RESTORED APP_CLICK; do
   for _ in {1..200}; do
    grep -qs "Power down" console && exit 1
    if grep -qs "$state" console; then
     echo "screendump $state.ppm"
+    case "$state" in
+     DEMAND_VISIBLE) echo "sendkey f" ;;
+     DEMAND_CLICK) echo "mouse_button 1"; sleep .1; echo "mouse_button 0"; sleep .2; echo "sendkey g" ;;
+     EXCLUSIVE_VISIBLE) echo "mouse_move 0 100"; sleep .3; echo "sendkey h" ;;
+     DEMAND_RESTORED) echo "sendkey j" ;;
+     APP_CLICK) echo "mouse_button 1"; sleep .1; echo "mouse_button 0"; sleep .2; echo "sendkey k" ;;
+    esac
     if [[ $state == BAR_FOCUS ]]; then echo "sendkey meta_l-f"; sleep .3; echo "sendkey s"; fi
     if [[ $state == BAR_FULL ]]; then echo "sendkey meta_l-f"; sleep .3; echo "sendkey d"; fi
     if [[ $state == BAR_VISIBLE ]]; then
@@ -695,6 +732,21 @@ fi
 )
 cat "$work/console"
 if [[ -f "$root/layer" ]]; then
+ grep -q FOCUS_OK "$work/console"
+ for state in DEMAND_VISIBLE DEMAND_CLICK DEMAND_RESTORED APP_CLICK; do
+  cmp "$work/BAR_VISIBLE.ppm" "$work/$state.ppm"
+ done
+ perl -e '
+  local $/;
+  open my $bar, "<", shift or die $!;
+  my $expected=<$bar>;
+  my $start=length($expected)-1280*800*3;
+  for my $row (73..239) {
+   substr($expected,$start+($row*1280+927)*3,333*3)="\x65\x43\x21" x 333;
+  }
+  open my $overlay,"<",shift or die $!;
+  die "overlay pixels" unless <$overlay> eq $expected;
+ ' "$work/BAR_VISIBLE.ppm" "$work/EXCLUSIVE_VISIBLE.ppm"
  cmp "$work/BAR_INITIAL.ppm" "$work/BAR_CLOSED.ppm"
  cmp "$work/BAR_INITIAL.ppm" "$work/BAR_FULL.ppm"
  cmp "$work/BAR_VISIBLE.ppm" "$work/BAR_RESTORED.ppm"

@@ -471,5 +471,14 @@ bar at 5/3 scale. The guest checks the frame callback, pointer clicks,
 keyboard focus and application configure sizes. It checks the pixels before
 mapping, during use, in fullscreen, after restoring and after closing.
 
-The fixture uses a protocol client. Running the complete RShell session,
-interactive keyboard layers, layer popups and blur remain open.
+A panel with no keyboard interaction leaves typing with the selected
+application. An on-demand panel takes focus on click. A visible exclusive
+overlay takes priority over an exclusive top panel. Closing the overlay
+restores the on-demand panel if it is still visible and eligible. Clicking
+an application returns focus to it. Compositor shortcuts remain active.
+
+The layer test also checks these transitions with three clients. It checks
+the keyboard event logs for misdirected keys and compares the overlay
+position and restored panel against the expected pixels. The fixture uses
+protocol clients. The complete RShell session, XDG popups attached to layer
+surfaces and blur remain open. Keyboard focus alone cannot lock a session.

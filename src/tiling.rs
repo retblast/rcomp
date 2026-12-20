@@ -1,6 +1,6 @@
 //! Logical tile rectangles drive XDG configure, input and Vulkan clipping.
 use crate::{outputs::Scene, server::App};
-use smithay::{reexports::wayland_server::protocol::wl_surface::WlSurface, utils::SERIAL_COUNTER};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -192,22 +192,20 @@ impl App {
 		if scene.tiles.len() < 2 {
 			return false;
 		}
-		let Some(keyboard) = self.seat.get_keyboard() else {
-			return false;
-		};
+
 		if scene.floating {
 			let next = scene.tiles[0].0.clone();
 			self.raise_float(&next);
 			return true;
 		}
-		let focus = keyboard.current_focus();
+		let focus = self.window_focus();
 		let i = scene
 			.tiles
 			.iter()
 			.position(|(s, _)| Some(s) == focus.as_ref())
 			.map_or(0, |i| (i + 1) % scene.tiles.len());
 		let next = scene.tiles[i].0.clone();
-		keyboard.set_focus(self, Some(next), SERIAL_COUNTER.next_serial());
+		self.focus_window(Some(next));
 		true
 	}
 }
