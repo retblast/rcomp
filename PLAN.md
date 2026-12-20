@@ -102,6 +102,27 @@ Observed from the host NixOS configuration (snapshot at planning time):
 | **5. Meniscus Vulkan pass** | Dual-Kawase blur pyramid, rounded clip masks, specular rims, projective tilt, spring animations, reduced-motion/transparency fallbacks. | Solid 60/120 Hz under damage tracking, zero idle repaints, verified text contrast. |
 | **6. Daily-driver polish** | XWayland (as needed), idle/DPMS, `xdg-desktop-portal`, crash recovery, NixOS module. | Runs a full workday without losing windows or falling back to Hyprland. |
 
+### v0.5.0 installation and login gate
+
+Before tagging v0.5.0, verify the installed session on a clean NixOS VM.
+Run it as a regular user without a checkout, development shell, or manual
+device paths.
+
+- Ship an RComp package, a NixOS module, and a Wayland session entry for
+  the display manager. Document installation, TTY startup, and rollback
+  for NixOS and the runtime requirements for other Linux distributions.
+- Provide the Vulkan loader and access to the host GPU driver, seat, input
+  devices, and keyboard data. Discover the session's DRM device at startup.
+  Set up the user session environment, D-Bus, and desktop portals.
+- Include RShell and RTerm in the default desktop profile. Start RShell
+  once after the display is ready. Verify its native RComp adapter with
+  live workspace changes in both directions. Open RTerm with Super+Return
+  and launch an application from RShell.
+- Verify locking, unlock, logout, and a second login. Check that session
+  processes exit on logout. Keep Hyprland selectable during migration.
+
+The installed session must also pass the full-workday test on hardware.
+
 ## 7. Traps to Avoid
 
 - Do not write GPU blur shaders before Phase 5. Prove nested rendering, DRM/KMS, and IPC with flat surfaces first.
