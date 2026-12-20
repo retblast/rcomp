@@ -8,15 +8,18 @@ use drm::{
 	},
 };
 use rustix::event::{PollFd, PollFlags, poll};
+use smithay::{
+	backend::session::{Event as SessionEvent, Session, libseat::LibSeatSession},
+	reexports::calloop::EventLoop,
+};
 use std::{
-	fs::File,
-	os::fd::{AsFd, BorrowedFd},
+	os::fd::{AsFd, BorrowedFd, OwnedFd},
 	path::Path,
 	sync::Arc,
 	time::Instant,
 };
 
-struct Card(File);
+struct Card(OwnedFd);
 impl AsFd for Card {
 	fn as_fd(&self) -> BorrowedFd<'_> {
 		self.0.as_fd()
@@ -69,13 +72,23 @@ impl Card {
 }
 
 pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
-	use drm::Device as _;
-	let card = Card(File::options().read(true).write(true).open(path)?);
-	card.acquire_master_lock()?;
+	let (mut session, notifier) = LibSeatSession::new()?;
+	let mut sessions = EventLoop::<Vec<SessionEvent>>::try_new()?;
+	sessions
+		.handle()
+		.insert_source(notifier, |event, _, events| events.push(event))
+		.map_err(|e| e.error)?;
+	let mut changes = Vec::new();
+	while !session.is_active() {
+		sessions.dispatch(None, &mut changes)?;
+		changes.clear();
+	}
+	let card = Card(session.open(path, rustix::fs::OFlags::RDWR)?);
+	let mut active = true;
 	let output = card.output()?;
 	let (w, h) = output.mode.size();
 	let size = (u32::from(w), u32::from(h));
-	let mut input = crate::devices::open(devices)?;
+	let mut input = crate::devices::open(devices, session.clone())?;
 	let renderer = Scanout::new(size.0, size.1)?;
 	let mut buffers = [card.buffer(size)?, card.buffer(size)?];
 	let (mut display, mut app, listener) = server::init()?;
@@ -106,27 +119,74 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 			.to_string_lossy()
 	);
 	// Initial device notifications can already be queued before the first poll.
-	crate::devices::dispatch(&mut input, &mut app, size)?;
+	crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
 	let mut back = 1;
 	let mut pending: Option<server::FrameCallbacks> = None;
 	let start = Instant::now();
 	let stats = std::env::var_os("RCOMP_FRAME_STATS").is_some();
 	loop {
+		let device_events = if active {
+			PollFlags::IN
+		} else {
+			PollFlags::empty()
+		};
 		let mut fds = [
-			PollFd::new(&card, PollFlags::IN),
+			PollFd::new(&card, device_events),
 			PollFd::new(&listener, PollFlags::IN),
 			PollFd::new(&display, PollFlags::IN),
-			PollFd::new(&input, PollFlags::IN),
+			PollFd::new(&input, device_events),
+			PollFd::new(&sessions, PollFlags::IN),
 		];
 		match poll(&mut fds, None) {
 			Err(rustix::io::Errno::INTR) => continue,
 			Err(e) => return Err(e.into()),
 			Ok(_) => {}
 		}
-		if fds[0].revents().intersects(PollFlags::ERR | PollFlags::HUP) {
+		let mut ready = fds.map(|fd| fd.revents());
+		if ready[4].intersects(PollFlags::ERR | PollFlags::HUP) {
+			return Err("seat connection lost".into());
+		}
+		if ready[4].contains(PollFlags::IN) {
+			sessions.dispatch(std::time::Duration::ZERO, &mut changes)?;
+			for change in changes.drain(..) {
+				match change {
+					SessionEvent::PauseSession if active => {
+						active = false;
+						input.suspend();
+						crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
+						eprintln!("session paused");
+					}
+					SessionEvent::ActivateSession if !active => {
+						input.resume().map_err(|_| "input resume failed")?;
+						crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
+						card.set_crtc(
+							output.crtc,
+							Some(buffers[back ^ 1].1),
+							(0, 0),
+							&[output.connector],
+							Some(output.mode),
+						)?;
+						if let Some(callbacks) = pending.take() {
+							callbacks.complete(start.elapsed().as_millis() as u32);
+							// The card was excluded from polling while paused. Consume
+							// any old flip event before submitting the resume frame.
+							let mut card_fd = [PollFd::new(&card, PollFlags::IN)];
+							poll(&mut card_fd, Some(&rustix::event::Timespec::default()))?;
+							ready[0] = card_fd[0].revents();
+						}
+						active = true;
+						app.dirty = true;
+						eprintln!("session resumed");
+					}
+					_ => {}
+				}
+			}
+		}
+
+		if ready[0].intersects(PollFlags::ERR | PollFlags::HUP) {
 			return Err("DRM device lost".into());
 		}
-		if fds[0].revents().contains(PollFlags::IN) {
+		if active && ready[0].contains(PollFlags::IN) {
 			for event in card.receive_events()? {
 				if let Event::PageFlip(flip) = event
 					&& flip.crtc == output.crtc
@@ -144,13 +204,13 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 				.handle()
 				.insert_client(stream, Arc::new(server::ClientState::default()))?;
 		}
-		let input_ready = fds[3].revents().contains(PollFlags::IN);
+		let input_ready = ready[3].contains(PollFlags::IN);
 		display.dispatch_clients(&mut app)?;
-		if input_ready {
-			crate::devices::dispatch(&mut input, &mut app, size)?;
+		if active && input_ready {
+			crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
 		}
 		display.flush_clients()?;
-		if app.dirty && pending.is_none() {
+		if active && app.dirty && pending.is_none() {
 			let (buffer, fb) = &mut buffers[back];
 			let pitch = buffer.pitch() as usize;
 			renderer.render(

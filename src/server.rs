@@ -137,6 +137,7 @@ use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 impl smithay::wayland::output::OutputHandler for App {}
 smithay::delegate_output!(App);
 pub struct App {
+	intercepted_vts: u16,
 	scroll: crate::scroll::Scroll,
 	pub relay: Option<crate::relay::Relay>,
 	pub dmabuf: smithay::wayland::dmabuf::DmabufState,
@@ -183,6 +184,7 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 			seat,
 			dirty: false,
 			scroll: Default::default(),
+			intercepted_vts: 0,
 			mapped: None,
 			relay: None,
 			dmabuf: smithay::wayland::dmabuf::DmabufState::new(),
@@ -364,6 +366,28 @@ impl App {
 	}
 	pub fn done(&self, time: u32) {
 		self.take_callbacks().complete(time)
+	}
+	/// Consume both edges of a stand-alone VT shortcut, even if modifiers
+	/// are released before the function key.
+	pub fn vt_shortcut(&mut self, code: u32, pressed: bool) -> Option<i32> {
+		let vt = match code {
+			59..=68 => code - 58,
+			87..=88 => code - 76,
+			_ => return None,
+		};
+		let bit = 1u16 << vt;
+		if pressed {
+			let mods = self.seat.get_keyboard()?.modifier_state();
+			if !mods.ctrl || !mods.alt {
+				return None;
+			}
+			self.intercepted_vts |= bit;
+		} else if self.intercepted_vts & bit != 0 {
+			self.intercepted_vts &= !bit;
+		} else {
+			return None;
+		}
+		Some(vt as i32)
 	}
 	pub fn key(&mut self, code: u32, pressed: bool, time: u32) {
 		use smithay::backend::input::KeyState;

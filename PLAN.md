@@ -162,14 +162,14 @@ Wayland client and checks QEMU screen captures before and after client exit.
 The guest must report two completed page flips. Diagnostics and captures
 are under `target/kms.*`.
 
-Only use `rcomp --drm DEVICE [--input EVENT_DEVICE]...` in a disposable VM during this phase. It takes
-DRM master directly. The backend picks a connected output and preferred mode,
+Only use `rcomp --drm DEVICE [--input EVENT_DEVICE]...` in a disposable VM during this phase. The session manager grants access to
+DRM and input devices through libseat. The backend picks a connected output and preferred mode,
 uses two XRGB framebuffers, and completes the callbacks for each submitted
 frame on its flip event. The Vulkan staging path reads back pixels and copies
 rows into the display buffer. It prioritizes compatibility during bring-up.
 
-With no explicit input paths, libinput watches the udev seat selected by
-`XDG_SEAT` (default `seat0`). Supplying one or more `--input` paths selects
+With no explicit input paths, libinput watches the udev seat reported by
+libseat. Supplying one or more `--input` paths selects
 only those devices and disables automatic discovery. Touchpad settings
 apply on each device addition.
 
@@ -178,5 +178,11 @@ motion, clicks and wheel events through a USB keyboard and a virtio mouse.
 It removes the keyboard, waits for the removal event, plugs in a replacement,
 and checks that the same Wayland client receives its key press and release.
 
-Physical seat management, VT pause and resume, display hotplug, simultaneous
-outputs, fractional scaling, direct GPU buffer import and HDR remain open.
+The VM uses seatd on VT1. Ctrl+Alt+F1 through F12 request a session change
+from the standalone backend. The test switches to VT2, sends a key while
+inactive and returns via the guest console. It verifies that the client
+missed the inactive key, received the next key, and retained identical pixels
+after resume. The nested backend leaves VT control to the host.
+
+Physical seat access, logind, display hotplug, simultaneous outputs,
+fractional scaling, direct GPU buffer import and HDR remain open.

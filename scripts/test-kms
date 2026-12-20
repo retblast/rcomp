@@ -5,7 +5,7 @@ work=$(mktemp -d "$PWD/target/kms.XXXXXX")
 root=$work/root
 mkdir -p "$root"/{bin,dev,sys,proc,run,tmp,lib,modules}
 nix-build '<nixpkgs>' --no-out-link -A linux -A linux.modules -A pkgsStatic.busybox \
-	-A vulkan-loader -A xkeyboard_config -A weston > "$work/deps"
+	-A vulkan-loader -A xkeyboard_config -A weston -A seatd.bin > "$work/deps"
 mapfile -t deps < "$work/deps"
 kernel=${deps[0]}
 modules=${deps[1]}
@@ -14,6 +14,7 @@ ln -s busybox "$root/bin/sh"
 cp -L "${deps[3]}/lib/libvulkan.so.1" "$root/lib/"
 cp -rL "${deps[4]}/share/X11/xkb" "$root/xkb"
 cp "${deps[5]}/bin/weston-flower" "$root/bin/"
+cp "${deps[6]}/bin/seatd" "$root/bin/"
 cp target/debug/rcomp "$root/bin/"
 cp -L "$(command -v udevadm)" "$root/bin/udevadm"
 ln -s udevadm "$root/bin/systemd-udevd"
@@ -27,7 +28,7 @@ icd=${RCOMP_SOFTWARE_ICD:-/run/opengl-driver/share/vulkan/icd.d/lvp_icd.x86_64.j
 driver=$(sed -n 's/.*"library_path": "\([^"]*\)".*/\1/p' "$icd")
 cp -L "$driver" "$root/lib/libvulkan_lvp.so"
 sed "s|$driver|/lib/libvulkan_lvp.so|" "$icd" > "$root/lvp.json"
-for exe in "$root"/bin/{rcomp,weston-flower,udevadm} "$driver" "${deps[3]}/lib/libvulkan.so.1"; do
+for exe in "$root"/bin/{rcomp,weston-flower,udevadm,seatd} "$driver" "${deps[3]}/lib/libvulkan.so.1"; do
 	ldd "$exe" | awk '/=> \//{print $3} /^\s*\/nix/{print $1} $1 ~ /^\/nix/{print $1}'
 done | sort -u | while read -r lib; do install -D -m 755 "$lib" "$root$lib"; done
 for module in virtio_pci virtio_gpu virtio_input evdev xhci_pci usbhid hid_generic; do
@@ -54,6 +55,9 @@ chmod 700 /run
 systemd-udevd --daemon
 udevadm trigger --action=add --subsystem-match=input
 udevadm settle --timeout=5
+export LIBSEAT_BACKEND=seatd
+seatd -l info &
+for i in $(seq 1 50); do test -S /run/seatd.sock && break; sleep .1; done
 rcomp --drm /dev/dri/card0 >/run/log 2>&1 &
 server=$!
 for i in $(seq 1 100); do
@@ -91,6 +95,24 @@ for i in $(seq 1 100); do grep -Eq 'wl_keyboard.*\.key\(.*, 48, 0\)' /run/wire &
 grep -Eq 'wl_keyboard.*\.key\(.*, 48, 1\)' /run/wire
 grep -Eq 'wl_keyboard.*\.key\(.*, 48, 0\)' /run/wire
 echo HOTPLUG_OK
+test "$(cat /sys/class/tty/tty0/active)" = tty1
+echo VT_REQUEST
+for i in $(seq 1 50); do grep -q "session paused" /run/log && break; sleep .1; done
+grep -q "session paused" /run/log || { cat /run/log; exit 1; }
+test "$(cat /sys/class/tty/tty0/active)" = tty2
+echo VT_INACTIVE
+sleep 1
+chvt 1 </dev/tty0
+for i in $(seq 1 50); do grep -q "session resumed" /run/log && break; sleep .1; done
+grep -q "session resumed" /run/log || { cat /run/log; exit 1; }
+test "$(cat /sys/class/tty/tty0/active)" = tty1
+echo VISIBLE_AGAIN
+sleep 2
+if grep -Eq 'wl_keyboard.*\.key\(.*, 46, [01]\)' /run/wire; then exit 1; fi
+grep -Eq 'wl_keyboard.*\.key\(.*, 32, 1\)' /run/wire
+grep -Eq 'wl_keyboard.*\.key\(.*, 32, 0\)' /run/wire
+if grep -Eq 'wl_keyboard.*\.key\(.*, 60, [01]\)' /run/wire; then exit 1; fi
+echo VT_OK
 kill "$client"
 sleep 1
 cat /run/log
@@ -109,7 +131,7 @@ echo "Guest diagnostics in $work"
 		-display none -serial file:console -no-reboot \
 		-kernel "$kernel/bzImage" -initrd initrd -append 'console=ttyS0 quiet panic=-1' \
 		-monitor stdio < <(
-			for state in CLIENT_VISIBLE REMOVE_KEYBOARD REPLACE_KEYBOARD KEYBOARD_READY CLIENT_CLOSED; do
+			for state in CLIENT_VISIBLE REMOVE_KEYBOARD REPLACE_KEYBOARD KEYBOARD_READY VT_REQUEST VT_INACTIVE VISIBLE_AGAIN CLIENT_CLOSED; do
 				for _ in {1..300}; do
 					if grep -qs "Power down" console; then exit 1; fi
 					if grep -qs "$state" console; then
@@ -122,6 +144,9 @@ echo "Guest diagnostics in $work"
 							echo "sendkey b"
 							break
 						fi
+						if [[ $state == VT_REQUEST ]]; then echo "sendkey ctrl-alt-f2"; break; fi
+						if [[ $state == VT_INACTIVE ]]; then echo "sendkey c"; break; fi
+						if [[ $state == VISIBLE_AGAIN ]]; then echo "sendkey d"; sleep .3; fi
 						echo "screendump $state.ppm"
 						if [[ $state == CLIENT_VISIBLE ]]; then
 							echo "sendkey a"
@@ -147,6 +172,8 @@ grep -q 'KMS flip complete' "$work/console"
 grep -q "CLIENT_CLOSED" "$work/console"
 grep -q "INPUT_OK" "$work/console"
 grep -q "HOTPLUG_OK" "$work/console"
+grep -q "VT_OK" "$work/console"
+cmp "$work/CLIENT_VISIBLE.ppm" "$work/VISIBLE_AGAIN.ppm"
 perl -e '
 for my $file (@ARGV) {
 	open my $fh, "<", $file or die "$file: $!";

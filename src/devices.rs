@@ -1,7 +1,7 @@
 //! Discover input devices on a seat or use an explicit list for tests.
 use crate::{Result, server::App};
 use input::{
-	Event, Libinput, LibinputInterface,
+	Event, Libinput,
 	event::{
 		DeviceEvent, EventTrait,
 		keyboard::{KeyState, KeyboardEvent, KeyboardEventTrait},
@@ -10,33 +10,26 @@ use input::{
 		},
 	},
 };
-use rustix::fs::{Mode, OFlags, open as open_file};
+use smithay::backend::{
+	libinput::LibinputSessionInterface,
+	session::{Session, libseat::LibSeatSession},
+};
 use smithay::{
 	backend::input::{Axis, AxisSource},
 	input::pointer::AxisFrame,
 };
-use std::{ffi::OsString, os::fd::OwnedFd, path::Path};
-
-struct Direct;
-impl LibinputInterface for Direct {
-	fn open_restricted(&mut self, path: &Path, flags: i32) -> std::result::Result<OwnedFd, i32> {
-		let flags = OFlags::from_bits_retain(flags as u32) | OFlags::CLOEXEC;
-		open_file(path, flags, Mode::empty()).map_err(|e| e.raw_os_error())
-	}
-	fn close_restricted(&mut self, fd: OwnedFd) {
-		drop(fd);
-	}
-}
-pub fn open(paths: &[OsString]) -> Result<Libinput> {
+use std::ffi::OsString;
+pub fn open(paths: &[OsString], session: LibSeatSession) -> Result<Libinput> {
+	let seat = session.seat();
+	let interface = LibinputSessionInterface::from(session);
 	if paths.is_empty() {
-		let mut input = Libinput::new_with_udev(Direct);
-		let seat = std::env::var("XDG_SEAT").unwrap_or_else(|_| "seat0".into());
+		let mut input = Libinput::new_with_udev(interface);
 		input
 			.udev_assign_seat(&seat)
 			.map_err(|_| format!("cannot monitor input on {seat}"))?;
 		return Ok(input);
 	}
-	let mut input = Libinput::new_from_path(Direct);
+	let mut input = Libinput::new_from_path(interface);
 	for path in paths {
 		let path = path.to_str().ok_or("invalid input device path")?;
 		input
@@ -99,7 +92,12 @@ fn seat_transition(pressed: bool, count: u32) -> bool {
 	count == u32::from(pressed)
 }
 
-pub fn dispatch(input: &mut Libinput, app: &mut App, size: (u32, u32)) -> Result<()> {
+pub fn dispatch(
+	input: &mut Libinput,
+	app: &mut App,
+	size: (u32, u32),
+	session: &mut LibSeatSession,
+) -> Result<()> {
 	input.dispatch()?;
 	for event in input {
 		match event {
@@ -119,7 +117,16 @@ pub fn dispatch(input: &mut Libinput, app: &mut App, size: (u32, u32)) -> Result
 			Event::Keyboard(KeyboardEvent::Key(e)) => {
 				let pressed = e.key_state() == KeyState::Pressed;
 				if seat_transition(pressed, e.seat_key_count()) {
-					app.key(e.key(), pressed, e.time());
+					if let Some(vt) = app.vt_shortcut(e.key(), pressed) {
+						if pressed
+							&& session.is_active()
+							&& let Err(error) = session.change_vt(vt)
+						{
+							eprintln!("Cannot switch to VT {vt}: {error}");
+						}
+					} else {
+						app.key(e.key(), pressed, e.time());
+					}
 				}
 			}
 			Event::Pointer(PointerEvent::Motion(e)) => {
