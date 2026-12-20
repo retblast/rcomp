@@ -1,0 +1,132 @@
+mod damage;
+mod relay;
+mod renderer;
+mod server;
+use rustix::event::{PollFd, PollFlags, poll};
+use std::{
+	sync::Arc,
+	time::{Duration, Instant},
+};
+use winit::{
+	application::ApplicationHandler,
+	event::WindowEvent,
+	event_loop::{ActiveEventLoop, EventLoop},
+	platform::pump_events::{EventLoopExtPumpEvents, PumpStatus},
+	window::{Window, WindowId},
+};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+struct Desktop {
+	app: server::App,
+	gpu: Option<renderer::Gpu>,
+	start: Instant,
+	error: Option<Box<dyn std::error::Error>>,
+}
+impl ApplicationHandler for Desktop {
+	fn resumed(&mut self, el: &ActiveEventLoop) {
+		if self.gpu.is_some() {
+			return;
+		}
+		let init = || -> Result<_> {
+			let win = Arc::new(
+				el.create_window(
+					Window::default_attributes()
+						.with_title("rcomp")
+						.with_inner_size(winit::dpi::PhysicalSize::new(800, 600)),
+				)?,
+			);
+			renderer::Gpu::new(win)
+		};
+		match init() {
+			Ok(g) => {
+				self.app.resize(g.config.width, g.config.height);
+				match relay::Relay::new(g.window.clone()) {
+					Ok(r) => {
+						self.app.dmabuf.create_global::<server::App>(
+							&self.app.dh,
+							r.formats().iter().copied(),
+						);
+						self.app.relay = Some(r);
+					}
+					Err(e) => eprintln!("DMA-BUF relay unavailable: {e}"),
+				}
+				self.gpu = Some(g)
+			}
+			Err(e) => {
+				self.error = Some(e);
+				el.exit()
+			}
+		}
+	}
+	fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+		let Some(g) = &mut self.gpu else { return };
+		let time = self.start.elapsed().as_millis() as u32;
+		match event {
+			WindowEvent::CloseRequested => el.exit(),
+			WindowEvent::Resized(s) if s.width > 0 && s.height > 0 => {
+				g.resize(s.width, s.height);
+				self.app.resize(s.width, s.height);
+				g.window.request_redraw();
+			}
+			WindowEvent::RedrawRequested => match g.draw(self.app.frame.as_ref()) {
+				Ok(true) => self.app.done(time),
+				Ok(false) => g.window.request_redraw(),
+				Err(e) => {
+					self.error = Some(e);
+					el.exit()
+				}
+			},
+			_ => self.app.input(&event, time),
+		}
+	}
+}
+fn main() -> Result<()> {
+	let mut events = EventLoop::new()?;
+	let (mut display, app, listener) = server::init()?;
+	let mut desktop = Desktop {
+		app,
+		gpu: None,
+		start: Instant::now(),
+		error: None,
+	};
+	println!(
+		"WAYLAND_DISPLAY={}",
+		listener
+			.socket_name()
+			.ok_or("missing socket")?
+			.to_string_lossy()
+	);
+	loop {
+		if let PumpStatus::Exit(_) = events.pump_app_events(Some(Duration::ZERO), &mut desktop) {
+			return desktop.error.map_or(Ok(()), Err);
+		}
+		while let Some(stream) = listener.accept()? {
+			display
+				.handle()
+				.insert_client(stream, Arc::new(server::ClientState::default()))?;
+		}
+		display.dispatch_clients(&mut desktop.app)?;
+		if let Some(r) = &mut desktop.app.relay
+			&& r.pump()?
+		{
+			desktop.app.done(desktop.start.elapsed().as_millis() as u32)
+		}
+		display.flush_clients()?;
+		if desktop.app.dirty
+			&& let Some(g) = &desktop.gpu
+		{
+			desktop.app.dirty = false;
+			g.window.request_redraw();
+			continue;
+		}
+		let mut fds = [
+			PollFd::new(&events, PollFlags::IN),
+			PollFd::new(&listener, PollFlags::IN),
+			PollFd::new(&display, PollFlags::IN),
+		];
+		if let Err(e) = poll(&mut fds, None)
+			&& e != rustix::io::Errno::INTR
+		{
+			return Err(e.into());
+		}
+	}
+}

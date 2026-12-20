@@ -1,0 +1,437 @@
+// Protocol delegates adapted from Smithay minimal.rs. See LICENSE.smithay.
+use smithay::reexports::{wayland_protocols, wayland_server};
+use smithay::utils::SERIAL_COUNTER;
+use smithay::wayland::compositor::{BufferAssignment, with_states};
+use smithay::{
+	delegate_compositor, delegate_data_device, delegate_seat, delegate_shm, delegate_xdg_shell,
+	input::{Seat, SeatHandler, SeatState, keyboard::FilterResult},
+	reexports::wayland_server::{Display, protocol::wl_seat},
+	utils::Serial,
+	wayland::{
+		buffer::BufferHandler,
+		compositor::{
+			CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
+			TraversalAction, with_surface_tree_downward,
+		},
+		selection::{
+			SelectionHandler,
+			data_device::{
+				ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+			},
+		},
+		shell::xdg::{
+			PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+		},
+		shm::{ShmHandler, ShmState},
+	},
+};
+use std::os::unix::io::OwnedFd;
+use wayland_protocols::xdg::shell::server::xdg_toplevel;
+use wayland_server::{
+	Client, ListeningSocket,
+	backend::{ClientData, ClientId, DisconnectReason},
+	protocol::{
+		wl_buffer,
+		wl_surface::{self, WlSurface},
+	},
+};
+
+impl BufferHandler for App {
+	fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer) {
+		if let Some(r) = &mut self.relay {
+			r.forget(buffer)
+		}
+	}
+}
+
+impl XdgShellHandler for App {
+	fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+		&mut self.xdg_shell_state
+	}
+
+	fn new_toplevel(&mut self, surface: ToplevelSurface) {
+		surface.with_pending_state(|state| {
+			state.size = Some(self.size.into());
+			state.states.set(xdg_toplevel::State::Activated);
+		});
+		surface.send_configure();
+	}
+
+	fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+		self.unmap(surface.wl_surface());
+	}
+	fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {}
+
+	fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
+
+	fn reposition_request(
+		&mut self,
+		_surface: PopupSurface,
+		_positioner: PositionerState,
+		_token: u32,
+	) {
+	}
+}
+
+impl SelectionHandler for App {
+	type SelectionUserData = ();
+}
+
+impl DataDeviceHandler for App {
+	fn data_device_state(&self) -> &DataDeviceState {
+		&self.data_device_state
+	}
+}
+
+impl ClientDndGrabHandler for App {}
+impl ServerDndGrabHandler for App {
+	fn send(&mut self, _mime_type: String, _fd: OwnedFd, _seat: Seat<Self>) {}
+}
+
+impl CompositorHandler for App {
+	fn compositor_state(&mut self) -> &mut CompositorState {
+		&mut self.compositor_state
+	}
+
+	fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+		&client
+			.get_data::<ClientState>()
+			.expect("all accepted connections use ClientState")
+			.compositor_state
+	}
+
+	fn commit(&mut self, surface: &WlSurface) {
+		self.attach(surface);
+	}
+}
+
+impl ShmHandler for App {
+	fn shm_state(&self) -> &ShmState {
+		&self.shm_state
+	}
+}
+
+impl SeatHandler for App {
+	type KeyboardFocus = WlSurface;
+	type PointerFocus = WlSurface;
+	type TouchFocus = WlSurface;
+
+	fn seat_state(&mut self) -> &mut SeatState<Self> {
+		&mut self.seat_state
+	}
+
+	fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
+	fn cursor_image(
+		&mut self,
+		_seat: &Seat<Self>,
+		_image: smithay::input::pointer::CursorImageStatus,
+	) {
+	}
+}
+
+use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+impl smithay::wayland::output::OutputHandler for App {}
+smithay::delegate_output!(App);
+pub struct App {
+	pub relay: Option<crate::relay::Relay>,
+	pub dmabuf: smithay::wayland::dmabuf::DmabufState,
+	pub dh: wayland_server::DisplayHandle,
+	output: Output,
+	compositor_state: CompositorState,
+	xdg_shell_state: XdgShellState,
+	shm_state: ShmState,
+	seat_state: SeatState<Self>,
+	data_device_state: DataDeviceState,
+
+	seat: Seat<Self>,
+	size: (i32, i32),
+	pub dirty: bool,
+	mapped: Option<WlSurface>,
+	pub frame: Option<(u32, u32, Vec<u8>)>,
+}
+pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
+	let display: Display<App> = Display::new()?;
+	let dh = display.handle();
+	let output = Output::new(
+		"nested-0".into(),
+		PhysicalProperties {
+			size: (0, 0).into(),
+			subpixel: Subpixel::Unknown,
+			make: "rcomp".into(),
+			model: "nested".into(),
+		},
+	);
+	output.create_global::<App>(&dh);
+
+	let compositor_state = CompositorState::new::<App>(&dh);
+	let shm_state = ShmState::new::<App>(&dh, vec![]);
+	let mut seat_state = SeatState::new();
+	let seat = seat_state.new_wl_seat(&dh, "winit");
+
+	let mut state = {
+		App {
+			compositor_state,
+			xdg_shell_state: XdgShellState::new::<App>(&dh),
+			shm_state,
+			seat_state,
+			data_device_state: DataDeviceState::new::<App>(&dh),
+			seat,
+			dirty: false,
+			mapped: None,
+			relay: None,
+			dmabuf: smithay::wayland::dmabuf::DmabufState::new(),
+			dh: dh.clone(),
+			size: (800, 600),
+			output,
+			frame: None,
+		}
+	};
+	state.seat.add_keyboard(Default::default(), 400, 25)?;
+	state.seat.add_pointer();
+	Ok((display, state, ListeningSocket::bind_auto("rcomp", 0..32)?))
+}
+pub fn send_frames_surface_tree(surface: &wl_surface::WlSurface, time: u32) {
+	with_surface_tree_downward(
+		surface,
+		(),
+		|_, _, &()| TraversalAction::DoChildren(()),
+		|_surf, states, &()| {
+			// the surface may not have any user_data if it is a subsurface and has not
+			// yet been commited
+			for callback in states
+				.cached_state
+				.get::<SurfaceAttributes>()
+				.current()
+				.frame_callbacks
+				.drain(..)
+			{
+				callback.done(time);
+			}
+		},
+		|_, _, &()| true,
+	);
+}
+
+#[derive(Default)]
+pub struct ClientState {
+	compositor_state: CompositorClientState,
+}
+impl ClientData for ClientState {
+	fn initialized(&self, _client_id: ClientId) {}
+
+	fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+// Macros used to delegate protocol handling to types in the app state.
+delegate_xdg_shell!(App);
+delegate_compositor!(App);
+delegate_shm!(App);
+delegate_seat!(App);
+delegate_data_device!(App);
+
+impl App {
+	fn unmap(&mut self, surface: &WlSurface) {
+		if self.mapped.as_ref() != Some(surface) {
+			return;
+		}
+		self.mapped = None;
+		self.frame = None;
+		self.dirty = true;
+		if let Some(r) = &mut self.relay {
+			r.hide()
+		}
+		if let Some(k) = self.seat.get_keyboard() {
+			k.set_focus(self, None, SERIAL_COUNTER.next_serial());
+		}
+	}
+	fn attach(&mut self, surface: &WlSurface) {
+		let (buffer, damage, plain) = with_states(surface, |s| {
+			let mut cached = s.cached_state.get::<SurfaceAttributes>();
+			let current = cached.current();
+			(
+				current.buffer.take(),
+				std::mem::take(&mut current.damage),
+				current.buffer_scale == 1
+					&& current.buffer_transform
+						== wayland_server::protocol::wl_output::Transform::Normal,
+			)
+		});
+		let Some(BufferAssignment::NewBuffer(buffer)) = buffer else {
+			if matches!(buffer, Some(BufferAssignment::Removed)) {
+				self.unmap(surface);
+			} else if self.mapped.as_ref() == Some(surface) {
+				self.dirty = true;
+			}
+			return;
+		};
+		let top = self
+			.xdg_shell_state
+			.toplevel_surfaces()
+			.iter()
+			.any(|t| t.wl_surface() == surface);
+		if top {
+			self.output.enter(surface);
+			self.dirty = true;
+			if self.mapped.as_ref() != Some(surface) {
+				self.mapped = Some(surface.clone());
+				if let Some(k) = self.seat.get_keyboard() {
+					k.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
+				}
+			}
+			if let Some(r) = &mut self.relay {
+				if r.show(&buffer, &damage, plain) {
+					self.dirty = false;
+					self.frame = None;
+					return;
+				}
+				r.hide();
+			}
+			self.frame = smithay::wayland::shm::with_buffer_contents(&buffer, |ptr, len, d| {
+				let (w, h, stride, start) = (
+					usize::try_from(d.width).ok()?,
+					usize::try_from(d.height).ok()?,
+					usize::try_from(d.stride).ok()?,
+					usize::try_from(d.offset).ok()?,
+				);
+				let row = w.checked_mul(4)?;
+				if !valid(w, h, stride, start, len) {
+					return None;
+				}
+				let mut data = self
+					.frame
+					.take()
+					.map(|(_, _, data)| data)
+					.unwrap_or_default();
+				data.resize(row * h, 0);
+				for (i, dst) in data.chunks_exact_mut(row).enumerate() {
+					// SAFETY: valid bounds every row inside the pool. Copy within Smithay's
+					// guarded mapping callback without creating a slice into client memory.
+					unsafe {
+						std::ptr::copy_nonoverlapping(
+							ptr.add(start + i * stride),
+							dst.as_mut_ptr(),
+							row,
+						)
+					}
+				}
+				Some((w as u32, h as u32, data))
+			})
+			.ok()
+			.flatten();
+		}
+		buffer.release();
+	}
+	pub fn resize(&mut self, w: u32, h: u32) {
+		self.size = (w as i32, h as i32);
+		let mode = Mode {
+			size: self.size.into(),
+			refresh: 60000,
+		};
+		let old = self.output.current_mode();
+		self.output
+			.change_current_state(Some(mode), None, None, None);
+		self.output.set_preferred(mode);
+		if let Some(old) = old
+			&& old != mode
+		{
+			self.output.delete_mode(old);
+		}
+		for t in self.xdg_shell_state.toplevel_surfaces() {
+			t.with_pending_state(|s| s.size = Some(self.size.into()));
+			t.send_pending_configure();
+		}
+	}
+	pub fn done(&self, time: u32) {
+		for t in self.xdg_shell_state.toplevel_surfaces() {
+			send_frames_surface_tree(t.wl_surface(), time)
+		}
+	}
+	pub fn input(&mut self, event: &winit::event::WindowEvent, time: u32) {
+		use smithay::{
+			backend::input::{ButtonState, KeyState},
+			input::pointer::{ButtonEvent, MotionEvent},
+		};
+		use winit::{
+			event::{ElementState, MouseButton, WindowEvent as E},
+			platform::scancode::PhysicalKeyExtScancode,
+		};
+		let serial = SERIAL_COUNTER.next_serial();
+		let Some(p) = self.seat.get_pointer() else {
+			return;
+		};
+		match event {
+			E::KeyboardInput { event, .. } if !event.repeat => {
+				if let (Some(k), Some(code)) =
+					(self.seat.get_keyboard(), event.physical_key.to_scancode())
+				{
+					k.input::<(), _>(
+						self,
+						(code + 8).into(),
+						if event.state == ElementState::Pressed {
+							KeyState::Pressed
+						} else {
+							KeyState::Released
+						},
+						serial,
+						time,
+						|_, _, _| FilterResult::Forward,
+					);
+				}
+			}
+			E::CursorMoved { position, .. } => {
+				let focus = self.mapped.clone().map(|t| (t, (0., 0.).into()));
+				p.motion(
+					self,
+					focus,
+					&MotionEvent {
+						location: (position.x, position.y).into(),
+						serial,
+						time,
+					},
+				);
+				p.frame(self);
+			}
+			E::MouseInput { button, state, .. } => {
+				let button = match button {
+					MouseButton::Left => 272,
+					MouseButton::Right => 273,
+					MouseButton::Middle => 274,
+					_ => return,
+				};
+				p.button(
+					self,
+					&ButtonEvent {
+						serial,
+						time,
+						button,
+						state: if *state == ElementState::Pressed {
+							ButtonState::Pressed
+						} else {
+							ButtonState::Released
+						},
+					},
+				);
+				p.frame(self);
+			}
+			_ => {}
+		}
+	}
+}
+fn valid(w: usize, h: usize, stride: usize, start: usize, len: usize) -> bool {
+	(1..=8192).contains(&w)
+		&& (1..=8192).contains(&h)
+		&& stride >= w * 4
+		&& stride
+			.checked_mul(h - 1)
+			.and_then(|v| v.checked_add(start))
+			.and_then(|v| v.checked_add(w * 4))
+			.is_some_and(|end| end <= len)
+}
+#[test]
+fn validates_padded_buffers() {
+	assert!(valid(2, 2, 12, 4, 24));
+	assert!(!valid(2, 2, 12, 4, 23));
+	assert!(!valid(2, 2, 7, 0, 24));
+	assert!(!valid(2, 2, 12, usize::MAX, 24));
+	assert!(!valid(2, 0, 12, 0, 24));
+}

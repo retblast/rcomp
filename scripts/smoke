@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+runtime=$(mktemp -d)
+export XDG_RUNTIME_DIR="$runtime" HOME="$runtime" XDG_CONFIG_HOME="$runtime" XDG_CACHE_HOME="$runtime"
+unset DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+pids=()
+cleanup(){
+	for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+	wait || true
+	rm -rf "$runtime"
+}
+trap cleanup EXIT
+wait_socket(){
+	for _ in {1..100}; do
+		if [[ -S $runtime/$1 ]]; then return; fi
+		sleep .05
+	done
+	cat "$runtime"/*.log >&2
+	exit 1
+}
+weston -B headless --renderer=vulkan --socket=outer --idle-time=0 --no-config >"$runtime/host.log" 2>&1 &
+pids+=("$!")
+wait_socket outer
+WAYLAND_DISPLAY=outer RCOMP_FRAME_STATS=1 target/debug/rcomp >"$runtime/server.log" 2>&1 &
+pids+=("$!")
+wait_socket rcomp-0
+sleep 1
+before=$(grep -c '^present' "$runtime/server.log" || true)
+sleep 1
+after=$(grep -c '^present' "$runtime/server.log" || true)
+[[ $before == "$after" && $before -gt 0 ]] || { cat "$runtime"/*.log; exit 1; }
+WAYLAND_DISPLAY=rcomp-0 "${@:-weston-flower}" >"$runtime/client.log" 2>&1 &
+pids+=("$!")
+sleep 5
+head -12 "$runtime/server.log"
+tail -12 "$runtime/client.log"
+kill -0 "${pids[1]}"
+grep -Eq 'upload_bytes=[1-9]|^relay upload_bytes=0' "$runtime/server.log"
+if [[ ${RCOMP_REQUIRE_RELAY:-0} == 1 ]]; then
+	[[ $(grep -c "^relay upload_bytes=0" "$runtime/server.log") -ge 2 ]]
+	! grep -q "upload_bytes=[1-9]" "$runtime/server.log" || exit 1
+fi
+kill -0 "${pids[2]}"
+kill "${pids[2]}"
+wait "${pids[2]}" || true
+unset 'pids[2]'
+sleep .5
+kill -0 "${pids[1]}"
+tail -1 "$runtime/server.log" | grep '^present upload_bytes=0 '

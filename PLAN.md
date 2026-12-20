@@ -1,6 +1,6 @@
 # rcomp Architecture and Roadmap
 
-Status: initial planning document. No compositor code exists yet.
+Status: nested single-window prototype. Phases 0 and 1 are in progress. The v0.5 target is a full workday on the standalone desktop.
 
 ## 1. Goal
 
@@ -85,7 +85,7 @@ Observed from the host NixOS configuration (snapshot at planning time):
 - **Custom Hyprland behaviors and patches to replace natively:**
   - `0001-strip-repair-render-selection-layout-preparation-and.patch`: a transactional Strip manager owning gesture render offset, alpha, forced rendering, and prepared layouts (with separate tiled/floating work area origins), mutation gating by transaction generation so cancelled gestures cannot strand state, switch animations starting from the dragged offset, and fullscreen isolation on foreign outputs.
   - `0002-lua-publish-workspace-id-changes.patch`: emits `workspace.id_changed` (`old_id`, `new_id`) on compaction so per-workspace records (float-mode marker, dock map, fullscreen origin) stay in sync. In `rcomp`, key those records by a stable workspace handle and emit renumber events explicitly.
-  - `hyprland.lua` policies: per-monitor scales (`4/3x` laptop, `5/3x` external, `1x` `desc:CRT HDMI`), `special:gaming` workspace that prefers `desc:CRT HDMI` (falling back on unplug and moving back on hotplug), per-workspace tiled (`dwindle`) / floating toggle, and `es,us` keyboard layout switching.
+  - `hyprland.lua` policies: per-monitor scales (`4/3x` laptop, `5/3x` on `desc:CRT HDMI` with 10-bit HDR and SDR luminance 203, `1x` fallback), `special:gaming` workspace that prefers `desc:CRT HDMI` (falling back on unplug and moving back on hotplug), per-workspace tiled (`dwindle`) / floating toggle, and `es,us` keyboard layout switching.
 - **Session plumbing:** `withUWSM = false` (Home Manager owns the systemd user target), `xdg-desktop-portal-gtk`, `gnome-keyring`, `gvfs`, `upower`, `power-profiles-daemon`, `colord`, `dconf`, PAM service for screen lock, and fontconfig subpixel `rgba = "none"` / `lcdfilter = "none"`.
 - **Shell integration:** launches `rshell`, binds `SUPER + Space` to `rshell launcher`, emits `rshell:workspace-drag:begin` and `rshell:workspace-drag:end`.
 - **Companion services/tools:** `polkit` agent, idle locking (lock at 300s, DPMS off at 600s, no auto-suspend), fingerprint auth at lock screen (patched `libfprint` for `elanspi 04f3:3212`), `gammastep` (`6500:4000`), `grim`, `slurp`, `wl-clipboard`, `playerctl`, `pamixer`, `brightnessctl`, `libnotify`, `blueman`.
@@ -107,3 +107,40 @@ Observed from the host NixOS configuration (snapshot at planning time):
 - Do not write GPU blur shaders before Phase 5. Prove nested rendering, DRM/KMS, and IPC with flat surfaces first.
 - Profile damage tracking early so animated `rshell` menus never trigger full-screen repaints.
 - Keep Phases 1–4 in nested mode or on a spare TTY/VM. Never debug input grabs on an active desktop session.
+
+## 8. Nested prototype
+
+Run these checks from the repository root with a Vulkan-capable Wayland driver.
+The second smoke test uses a local build of the sibling terminal.
+
+```sh
+nix-shell --run 'cargo build --locked && scripts/smoke'
+nix-shell --run 'RCOMP_REQUIRE_RELAY=1 scripts/smoke ../rterm/target/debug/rterm'
+```
+
+The harness creates a private runtime directory and a headless Weston Vulkan
+display. It checks for idle presentations, a client frame and a clear after
+disconnect. The terminal check requires repeated DMA-BUF submissions and
+rejects any CPU pixel upload reported by the renderer. These checks do not
+measure display latency, verify pixels or prove direct scanout.
+
+- The nested backend polls the display, listener and host event loop together.
+  It has no periodic render timer. Set `RCOMP_FRAME_STATS=1` to log CPU
+  submission time and upload bytes. Submission time includes acquisition.
+- The relay sends compatible DMA-BUFs to a host subsurface. It forwards the
+  release event after the host releases the buffer. It clips damage on
+  untransformed unit-scale frames. Shared memory still uses a full upload.
+- Test only trusted clients. There is one visible top-level. Popups, transformed
+  surfaces, shell layers, fractional output policy and multi-window composition
+  still need implementation. Verify keyboard, pointer and resize end to end.
+- Next, test native Vulkan image import with explicit synchronization and
+  a fallback for unsupported modifiers. Compare CPU time, stalled frames and
+  upload bytes across identical workloads. Evaluate io_uring only for measured
+  I/O bottlenecks. Keep the idle loop free of periodic wakeups.
+- Match rshell's action IDs, session generations and workspace events when
+  defining IPC. Keep workspace identity stable across renumbering. Read shared
+  effect policy from Meniscus before adding render passes.
+
+[Aizome's benchmark](https://github.com/bitemyapp/sekka/blob/3d14ce6a7d9c53c6e39be3e98ca6c958c0e8770b/desktop/aizome/crates/aizome-comp/examples/frame_bench.rs)
+and [nested backend](https://github.com/bitemyapp/sekka/blob/3d14ce6a7d9c53c6e39be3e98ca6c958c0e8770b/desktop/aizome/crates/aizome-comp-core/src/backend/winit.rs)
+are references for isolated load tests and damage tracking.
