@@ -1,5 +1,23 @@
 //! Three-finger strip navigation in libinput units, independent of output scale.
-use std::collections::VecDeque;
+use std::{
+	collections::VecDeque,
+	time::{Duration, Instant},
+};
+
+const SLIDE: Duration = Duration::from_millis(180);
+// Meniscus drag.slide and ease_out (0.33, 1, 0.68, 1).
+fn remaining(elapsed: Duration) -> f64 {
+	if elapsed >= SLIDE {
+		return 0.;
+	}
+	let x = elapsed.as_secs_f64() / SLIDE.as_secs_f64();
+	let mut t = x;
+	for _ in 0..3 {
+		let error = t * (0.99 + t * (0.06 - 0.05 * t)) - x;
+		t -= error / (0.99 + t * (0.12 - 0.15 * t));
+	}
+	(1. - t).powi(3)
+}
 
 const WIDTH: f64 = 400.;
 const HISTORY_MS: u32 = 150;
@@ -7,6 +25,7 @@ const HISTORY_MS: u32 = 150;
 #[derive(Default)]
 pub struct Swipe {
 	device: Option<String>,
+	settling: Option<(Instant, f64)>,
 	x: f64,
 	y: f64,
 	samples: VecDeque<(u32, f64)>,
@@ -14,6 +33,9 @@ pub struct Swipe {
 
 impl Swipe {
 	pub fn progress(&self) -> f64 {
+		if self.settling.is_some() {
+			return self.x / WIDTH;
+		}
 		if self.x.abs() > self.y.abs() {
 			self.x / WIDTH
 		} else {
@@ -21,10 +43,29 @@ impl Swipe {
 		}
 	}
 	pub fn cancel(&mut self) {
+		self.settling = None;
 		self.device = None;
 		self.samples.clear();
 		self.x = 0.;
 		self.y = 0.;
+	}
+	fn settle(&mut self, offset: f64, now: Instant, reduced: bool) {
+		if !reduced && offset != 0. {
+			self.settling = Some((now, offset));
+			self.x = offset * WIDTH;
+		}
+	}
+	pub fn advance(&mut self, now: Instant) -> bool {
+		let Some((start, offset)) = self.settling else {
+			return false;
+		};
+		let left = remaining(now.saturating_duration_since(start));
+		if left == 0. {
+			self.cancel();
+		} else {
+			self.x = offset * WIDTH * left;
+		}
+		true
 	}
 	pub fn begin(&mut self, device: &str, fingers: i32) {
 		self.cancel();
@@ -119,4 +160,61 @@ fn test_swipe_flick_reversal_and_device_ownership() {
 	swipe.update("pad", 10, -230., 0.);
 	swipe.update("pad", 30, 60., 0.);
 	assert_eq!(swipe.finish("pad", 35, false), None);
+}
+
+impl crate::server::App {
+	pub fn release_swipe(&mut self, device: &str, time: u32, cancelled: bool) {
+		if self.swipe.device.as_deref() != Some(device) {
+			return;
+		}
+		let before = self.slide_progress();
+		let step = self
+			.swipe
+			.finish(device, time, cancelled)
+			.unwrap_or_default();
+		if before == 0. {
+			return;
+		}
+		if step != 0 {
+			self.navigate(crate::workspace::Navigation::Step(step));
+		}
+		// The new base is one workspace closer to the fingers after a commit.
+		// Rebase the preview to keep its physical position continuous.
+		let offset = before + f64::from(step);
+		self.swipe.settle(
+			offset,
+			Instant::now(),
+			std::env::var_os("RCOMP_REDUCED_MOTION").is_some_and(|s| s == "1"),
+		);
+	}
+}
+
+#[test]
+fn test_swipe_settle_curve_and_interruptions() {
+	let now = Instant::now();
+	let mut swipe = Swipe::default();
+	for offset in [-0.65, 0.25] {
+		swipe.settle(offset, now, false);
+		assert!(swipe.advance(now));
+		assert_eq!(swipe.progress(), offset);
+		let mut previous = offset.abs();
+		for ms in 1..=180 {
+			assert!(swipe.advance(now + Duration::from_millis(ms)));
+			let value = swipe.progress();
+			assert!(value.abs() < previous);
+			assert!(value * offset >= 0.);
+			if ms == 90 {
+				assert!((value / offset - 0.1287).abs() < 0.001);
+			}
+			previous = value.abs();
+		}
+		assert_eq!(swipe.progress(), 0.);
+		assert!(!swipe.advance(now + SLIDE));
+	}
+	swipe.settle(0.5, now, true);
+	assert!(!swipe.advance(now));
+	swipe.settle(-0.6, now, false);
+	swipe.begin("pad", 3);
+	assert!(!swipe.advance(now + SLIDE));
+	assert_eq!(swipe.progress(), 0.);
 }

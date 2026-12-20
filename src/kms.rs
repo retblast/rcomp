@@ -385,8 +385,13 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 		display.flush_clients()?;
 		if active {
 			let pointer = crate::pointer_image::Pointer::new(&app.cursor, app.pointer_position());
+			// Each submitted frame wakes the loop on page flip. No idle timer.
+			let settling = app.swipe.advance(Instant::now());
 			let slide = app.slide_progress();
-			if slide != previous_slide {
+			if settling && stats {
+				eprintln!("KMS settle offset={slide:.8}");
+			}
+			if slide != previous_slide || settling {
 				for scene in &mut app.scenes {
 					scene.invalidate();
 				}

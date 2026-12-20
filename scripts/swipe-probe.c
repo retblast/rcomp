@@ -31,7 +31,8 @@ static void emit(int type, int code, int value) {
 int main(int argc, char **argv) {
 	if (argc != 2 || access("/run/rcomp-0", F_OK))
 		return 1;
-	int direction = argv[1][0] == 'l' ? -1 : 1;
+	int rollback = argv[1][0] == 's';
+	int direction = argv[1][0] == 'r' ? 1 : -1;
 	pad = open("/dev/uinput", O_WRONLY);
 	check(pad);
 	check(ioctl(pad, UI_SET_EVBIT, EV_KEY));
@@ -51,7 +52,7 @@ int main(int argc, char **argv) {
 	check(ioctl(pad, UI_DEV_SETUP, &setup));
 	check(ioctl(pad, UI_DEV_CREATE));
 	usleep(700000);
-	for (int frame = 0; frame <= 40; frame++) {
+	for (int frame = 0; frame <= (rollback ? 6 : 12); frame++) {
 		int x = 600 + direction * (frame * 16 - 320);
 		emit(EV_KEY, BTN_TOUCH, 1);
 		emit(EV_KEY, BTN_TOOL_TRIPLETAP, 1);
@@ -67,7 +68,7 @@ int main(int argc, char **argv) {
 		emit(EV_SYN, SYN_REPORT, 0);
 		if (frame == (direction < 0 ? 6 : 12)) {
 			usleep(350000);
-			puts(direction < 0 ? "HOLD_LEFT" : "HOLD_RIGHT");
+			puts(rollback ? "HOLD_SHORT" : direction < 0 ? "HOLD_LEFT" : "HOLD_RIGHT");
 			fflush(stdout);
 			usleep(direction < 0 ? 600000 : 1400000);
 		}
@@ -80,7 +81,8 @@ int main(int argc, char **argv) {
 		emit(EV_ABS, ABS_MT_TRACKING_ID, -1);
 	}
 	emit(EV_SYN, SYN_REPORT, 0);
-	usleep(200000);
+	fprintf(stderr, "RELEASE_%s\n", rollback ? "SHORT" : direction < 0 ? "LEFT" : "RIGHT");
+	usleep(400000);
 	check(ioctl(pad, UI_DEV_DESTROY));
 	return 0;
 }

@@ -345,8 +345,14 @@ data in total. A new buffer attachment invalidates that surface on every
 output, even if the client reuses its buffer. A cache hit skips the upload
 and the CPU read of a direct buffer. The preview still updates the position
 and viewport. Returning to a stationary layout clears the cache.
-The final layout snaps into place on release. An eased finish and shell
-events remain open.
+On release, RComp updates focus and ownership for a committed step. It
+adjusts the preview offset by one workspace so the content stays in place.
+The remaining distance eases to zero over 180 ms using the Meniscus
+ease-out curve (0.33, 1, 0.68, 1). Short swipes return to the original
+position. Page flips drive the animation without an idle timer.
+Set `RCOMP_REDUCED_MOTION=1` to skip the release animation while keeping
+direct finger tracking. Shared preference updates and shell events remain
+open.
 
 Three-finger swipes use 400 libinput units per workspace. Release commits at
 40% travel. A flick at or above 0.6 units per millisecond projects the
@@ -364,6 +370,10 @@ and compares the resulting frames with keyboard navigation. The upload
 counter measures input texture bytes. The reuse counter totals the bytes
 that the same draws would upload without the cache. Neither counter
 measures output readback or frame latency.
+
+The VM also checks a short swipe, both commit directions and the final
+stationary frames. Add `RCOMP_REDUCED_MOTION=1` to the same test to check
+immediate placement with no intermediate release frames.
 
 ### Standalone tiling
 

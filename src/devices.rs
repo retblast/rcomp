@@ -146,9 +146,7 @@ pub fn dispatch(
 					GestureSwipeEvent::Begin(e) => app.swipe.begin(id, e.finger_count()),
 					GestureSwipeEvent::Update(e) => app.swipe.update(id, e.time(), e.dx(), e.dy()),
 					GestureSwipeEvent::End(e) => {
-						if let Some(step) = app.swipe.finish(id, e.time(), e.cancelled()) {
-							app.navigate(crate::workspace::Navigation::Step(step));
-						}
+						app.release_swipe(id, e.time(), e.cancelled());
 					}
 					_ => {}
 				}
