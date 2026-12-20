@@ -2,6 +2,10 @@
 use smithay::reexports::{wayland_protocols, wayland_server};
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::compositor::{BufferAssignment, with_states};
+use smithay::wayland::selection::{
+	data_device::set_data_device_focus,
+	primary_selection::{PrimarySelectionHandler, PrimarySelectionState, set_primary_focus},
+};
 use smithay::{
 	delegate_compositor, delegate_data_device, delegate_seat, delegate_shm, delegate_xdg_shell,
 	input::{Seat, SeatHandler, SeatState, keyboard::FilterResult},
@@ -27,6 +31,7 @@ use smithay::{
 };
 use std::os::unix::io::OwnedFd;
 use wayland_protocols::xdg::shell::server::xdg_toplevel;
+use wayland_server::Resource;
 use wayland_server::{
 	Client, ListeningSocket,
 	backend::{ClientData, ClientId, DisconnectReason},
@@ -78,6 +83,12 @@ impl SelectionHandler for App {
 	type SelectionUserData = ();
 }
 
+impl PrimarySelectionHandler for App {
+	fn primary_selection_state(&self) -> &PrimarySelectionState {
+		&self.primary_selection
+	}
+}
+smithay::delegate_primary_selection!(App);
 impl DataDeviceHandler for App {
 	fn data_device_state(&self) -> &DataDeviceState {
 		&self.data_device_state
@@ -125,7 +136,11 @@ impl SeatHandler for App {
 		&mut self.seat_state
 	}
 
-	fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
+	fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+		let client = focused.and_then(Resource::client);
+		set_data_device_focus(&self.dh, seat, client.clone());
+		set_primary_focus(&self.dh, seat, client);
+	}
 	fn cursor_image(
 		&mut self,
 		_seat: &Seat<Self>,
@@ -138,6 +153,7 @@ use smithay::output::Mode;
 impl smithay::wayland::output::OutputHandler for App {}
 smithay::delegate_output!(App);
 pub struct App {
+	pub clipboard: crate::clipboard::Clipboard,
 	pub parked: Vec<crate::outputs::Parked>,
 	pub scenes: Vec<crate::outputs::Scene>,
 	pub standalone: bool,
@@ -152,6 +168,7 @@ pub struct App {
 	shm_state: ShmState,
 	seat_state: SeatState<Self>,
 	data_device_state: DataDeviceState,
+	primary_selection: PrimarySelectionState,
 
 	pub(crate) seat: Seat<Self>,
 }
@@ -166,6 +183,7 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 	let mut seat_state = SeatState::new();
 	let seat = seat_state.new_wl_seat(&dh, "winit");
 
+	let primary_selection = PrimarySelectionState::new::<App>(&dh);
 	let mut state = {
 		App {
 			parked: Vec::new(),
@@ -175,6 +193,8 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 			shm_state,
 			seat_state,
 			data_device_state: DataDeviceState::new::<App>(&dh),
+			clipboard: crate::clipboard::Clipboard::new(&dh, &primary_selection),
+			primary_selection,
 			seat,
 			scroll: Default::default(),
 			intercepted_vts: 0,
@@ -225,7 +245,20 @@ impl FrameCallbacks {
 
 #[derive(Default)]
 pub struct ClientState {
+	pub clipboard_control: bool,
 	compositor_state: CompositorClientState,
+}
+impl App {
+	pub fn connect_client(&self, stream: std::os::unix::net::UnixStream) -> crate::Result<()> {
+		let state = ClientState {
+			clipboard_control: self.clipboard.permits(&stream),
+			..Default::default()
+		};
+		self.dh
+			.clone()
+			.insert_client(stream, std::sync::Arc::new(state))?;
+		Ok(())
+	}
 }
 impl ClientData for ClientState {
 	fn initialized(&self, _client_id: ClientId) {}
@@ -252,7 +285,7 @@ impl App {
 		self.scenes[i].direct = None;
 		self.scenes[i].frame = None;
 		self.scenes[i].dirty = true;
-		if self.standalone && !self.parked.is_empty() {
+		if !self.parked.is_empty() {
 			self.restore_windows();
 			self.configure_windows();
 		}
@@ -306,9 +339,7 @@ impl App {
 			self.scenes[i].output.enter(surface);
 			self.scenes[i].dirty = true;
 			if self.scenes[i].mapped.as_ref() != Some(surface) {
-				if self.standalone
-					&& let Some(old) = self.scenes[i].park()
-				{
+				if let Some(old) = self.scenes[i].park() {
 					self.parked.push(old);
 				}
 				self.scenes[i].mapped = Some(surface.clone());

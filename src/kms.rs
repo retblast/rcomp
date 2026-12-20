@@ -16,7 +16,6 @@ use smithay::{
 use std::{
 	os::fd::{AsFd, BorrowedFd, OwnedFd},
 	path::Path,
-	sync::Arc,
 	time::Instant,
 };
 
@@ -353,9 +352,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 			}
 		}
 		while let Some(stream) = listener.accept()? {
-			display
-				.handle()
-				.insert_client(stream, Arc::new(server::ClientState::default()))?;
+			app.connect_client(stream)?;
 		}
 		let input_ready = ready[3].contains(PollFlags::IN);
 		display.dispatch_clients(&mut app)?;

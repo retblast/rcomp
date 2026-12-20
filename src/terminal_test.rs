@@ -1,10 +1,9 @@
 //! Exercise the real client and PTY on a private Wayland socket.
-use super::{ClientState, init};
+use super::init;
 use std::{
 	fs,
 	path::PathBuf,
 	process::{Child, Command},
-	sync::Arc,
 	thread,
 	time::{Duration, Instant},
 };
@@ -32,6 +31,8 @@ echo "$line" > "$HOME/input"
 IFS= read -r line
 stty size > "$HOME/after"
 IFS= read -r line
+echo "$line" > "$HOME/pasted"
+IFS= read -r line
 "#;
 	let client = std::env::var_os("RCOMP_TEST_CLIENT").ok_or("missing terminal")?;
 	let mut child = Terminal(
@@ -54,11 +55,11 @@ IFS= read -r line
 	);
 	let start = Instant::now();
 	let mut step = 0;
+	let mut clipboard = None;
+	let mut original = None;
 	while start.elapsed() < Duration::from_secs(20) {
 		while let Some(socket) = listener.accept()? {
-			display
-				.handle()
-				.insert_client(socket, Arc::new(ClientState::default()))?;
+			app.connect_client(socket)?;
 		}
 		display.dispatch_clients(&mut app)?;
 		let time = start.elapsed().as_millis() as u32;
@@ -116,18 +117,62 @@ IFS= read -r line
 					"{before:?} -> {after:?}"
 				);
 				check_pointer(&mut app, time)?;
+				original = app.scenes[0].mapped.clone();
+				clipboard = Some(Terminal(
+					Command::new("wl-copy")
+						.env(
+							"WAYLAND_DISPLAY",
+							listener.socket_name().ok_or("missing socket")?,
+						)
+						.env_remove("WAYLAND_SOCKET")
+						.env_remove("DISPLAY")
+						.env("WAYLAND_DEBUG", "client")
+						.stderr(fs::File::create(root.join("copy-wire"))?)
+						.args(["--foreground", "--type", "text/plain", "paste-ñ"])
+						.spawn()?,
+				));
+				step = 4;
+			}
+			4 if fs::read_to_string(root.join("copy-wire"))?.contains(".set_selection(")
+				&& app.scenes[0].mapped == original
+				&& app.parked.is_empty()
+				&& fs::read_to_string(root.join("wire"))?.contains(".offer(\"text/plain") =>
+			{
+				assert_eq!(
+					app.seat
+						.get_keyboard()
+						.ok_or("missing keyboard")?
+						.current_focus(),
+					original
+				);
+				for code in [29, 42, 47] {
+					app.key(code, true, time);
+				}
+				for code in [47, 42, 29] {
+					app.key(code, false, time);
+				}
+				step = 5;
+			}
+			5 if fs::read_to_string(root.join("copy-wire"))?.contains(".send(") => {
+				app.key(28, true, time);
+				app.key(28, false, time);
+				step = 6;
+			}
+			6 if root.join("pasted").metadata().is_ok_and(|m| m.len() > 0) => {
+				assert_eq!(fs::read_to_string(root.join("pasted"))?, "paste-ñ\n");
+				drop(clipboard.take());
 				app.xdg_shell_state
 					.toplevel_surfaces()
 					.first()
 					.ok_or("missing terminal")?
 					.send_close();
-				step = 4;
+				step = 7;
 			}
 			_ => {}
 		}
 		display.flush_clients()?;
 		if let Some(status) = child.0.try_wait()? {
-			assert_eq!(step, 4, "unexpected exit {status}");
+			assert_eq!(step, 7, "unexpected exit {status}");
 			assert!(status.success(), "{status}");
 			let trace = fs::read_to_string(root.join("wire"))?;
 			for event in [".enter(", ".button(", ".axis(", ".axis_stop(", ".leave("] {

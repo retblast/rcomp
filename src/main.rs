@@ -1,3 +1,4 @@
+mod clipboard;
 mod damage;
 mod devices;
 mod direct;
@@ -124,9 +125,7 @@ fn main() -> Result<()> {
 			return desktop.error.map_or(Ok(()), Err);
 		}
 		while let Some(stream) = listener.accept()? {
-			display
-				.handle()
-				.insert_client(stream, Arc::new(server::ClientState::default()))?;
+			desktop.app.connect_client(stream)?;
 		}
 		display.dispatch_clients(&mut desktop.app)?;
 		if let Some(r) = &mut desktop.app.relay

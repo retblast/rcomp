@@ -117,13 +117,31 @@ The second smoke test uses a local build of the sibling terminal.
 nix-shell --run 'cargo build --locked && scripts/smoke'
 nix-shell --run 'scripts/test-relay'
 nix-shell --run scripts/test-terminal
+nix-shell --run scripts/test-clipboard
 ```
 
 The terminal input test uses a separate private Smithay socket and software Vulkan.
 It sends key events through the seat, checks the text and terminal dimensions
 inside the PTY, and verifies pointer entry, buttons, scrolling, touchpad stops
 and departure in the client protocol trace before a clean close. It bypasses
-host key translation.
+host key translation. It also starts a separate `wl-copy` process, checks
+that keyboard focus returns to the terminal, sends Ctrl+Shift+V and verifies
+the pasted UTF-8 text in the PTY.
+
+The clipboard and primary selection follow keyboard focus. RComp passes
+transfer descriptors between clients and keeps no history. Background
+selection access through `ext-data-control-v1` (used by RShell) and
+`wlr-data-control` is off by default. Set `RCOMP_CLIPBOARD_CLIENTS` before
+launch to a colon-separated list of absolute executable paths that should
+get both protocols. Only include programs trusted to read and replace both
+selections without focus. RComp resolves the paths at startup and checks
+the socket peer's executable at connection time. This filter cannot isolate
+hostile processes running as the same user.
+
+The clipboard test uses a private nested session. It grants background access
+only to `wl-paste`, uses ordinary focused selection requests from `wl-copy`,
+and checks Unicode, binary data, replacement, owner exit and primary selection
+independence. The host clipboard is outside the test session.
 
 The harness creates a private runtime directory and a headless Weston Vulkan
 display. It checks for idle presentations, a client frame and a clear after

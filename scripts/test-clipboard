@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Never connect clipboard clients to the host session.
+set -euo pipefail
+runtime=$(mktemp -d)
+export XDG_RUNTIME_DIR="$runtime" HOME="$runtime" XDG_CONFIG_HOME="$runtime" XDG_CACHE_HOME="$runtime"
+unset DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY
+pids=()
+cleanup(){
+	for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+	wait || true
+	if [[ $1 != 0 ]]; then tail -16 "$runtime"/*.log >&2; fi
+	rm -rf "$runtime"
+}
+trap 'cleanup $?' EXIT
+wait_socket(){
+	for _ in {1..100}; do
+		if [[ -S $runtime/$1 ]]; then return; fi
+		sleep .05
+	done
+	return 1
+}
+weston -B headless --renderer=vulkan --socket=outer --idle-time=0 --no-config >"$runtime/host.log" 2>&1 &
+pids+=("$!")
+wait_socket outer
+WAYLAND_DISPLAY=outer RCOMP_CLIPBOARD_CLIENTS="$(command -v wl-paste)" target/debug/rcomp >"$runtime/server.log" 2>&1 &
+pids+=("$!")
+wait_socket rcomp-0
+export WAYLAND_DISPLAY=rcomp-0 WAYLAND_DEBUG=client
+copy(){
+	local name=$1 type=$2
+	shift 2
+	wl-copy --foreground --type "$type" "$@" <"$runtime/$name" 2>"$runtime/$name.log" &
+	owner=$!
+	pids+=("$owner")
+	for _ in {1..150}; do
+		if grep -q 'set_selection(' "$runtime/$name.log" && grep -q 'xdg_toplevel.*destroy(' "$runtime/$name.log"; then return; fi
+		kill -0 "$owner"
+		sleep .04
+	done
+	return 1
+}
+paste(){
+	local name=$1 type=$2
+	shift 2
+	timeout 5 wl-paste --no-newline --type "$type" "$@" >"$runtime/out" 2>"$runtime/read.log"
+	cmp "$runtime/$name" "$runtime/out"
+	grep -Eq 'ext_data_control_offer_v1.*receive' "$runtime/read.log"
+	! grep -q 'xdg_toplevel.*configure(' "$runtime/read.log" || exit 1
+}
+printf 'Español\n日本語\n' >"$runtime/text"
+printf 'primary selection' >"$runtime/primary"
+printf 'binary\0data\377' >"$runtime/binary"
+copy text text/plain
+text_owner=$owner
+paste text text/plain
+copy primary text/plain --primary
+paste primary text/plain --primary
+paste text text/plain
+copy binary application/octet-stream
+paste binary application/octet-stream
+paste primary text/plain --primary
+grep -q 'wl_data_source.*cancelled' "$runtime/text.log"
+wait "$text_owner"
+kill "$owner"
+wait "$owner" || true
+if timeout 5 wl-paste --list-types >"$runtime/types" 2>"$runtime/empty.log"; then exit 1; else test "$?" -eq 1; fi
+test ! -s "$runtime/types"
+paste primary text/plain --primary
+grep -q 'ext_data_control_manager_v1' "$runtime/read.log"
+if grep -q 'data_control_manager_v1' "$runtime/text.log"; then exit 1; fi
+echo 'Clipboard and primary selection transfers passed'

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset RCOMP_CLIPBOARD_CLIENTS
 export RCOMP_TEST_CLIENT="${1:-../rterm/target/debug/rterm}"
 test -x "$RCOMP_TEST_CLIENT"
 runtime=$(mktemp -d)
