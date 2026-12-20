@@ -97,7 +97,7 @@ done
 cat /run/log
 if test -f /tiles; then
  trap 'if [ "$?" != 0 ]; then tail -20 /run/log /run/a /run/b; fi; poweroff -f' EXIT
- WAYLAND_DEBUG=client scanout_probe ff123456 2>/run/a &
+ WAYLAND_DEBUG=client scanout_probe ff123456 --resize 2>/run/a &
  first=$!
  sleep .7
  WAYLAND_DEBUG=client scanout_probe ff654321 2>/run/b &
@@ -108,6 +108,14 @@ if test -f /tiles; then
  grep -q 'wl_keyboard.*key(.*, 34, 1)' /run/a
  grep -q 'wl_pointer.*enter(' /run/a
  echo TILES_FOCUS
+ for bytes in 40000 160000; do
+  for i in $(seq 1 60); do grep -q "KMS tiles uploaded=1 app_upload_bytes=$bytes$" /run/log && break; sleep .1; done
+  grep -q "KMS tiles uploaded=1 app_upload_bytes=$bytes$" /run/log
+  sleep .4
+  if [ "$bytes" = 40000 ]; then echo TILES_SMALL; else echo TILES_GROWN; fi
+ done
+ grep -E 'KMS (tiles uploaded|readback_bytes)' /run/log
+ grep -q 'KMS readback_bytes=1919520' /run/log
  for i in $(seq 1 60); do grep -q 'wl_keyboard.*key(.*, 37, 1)' /run/a && break; sleep .1; done
  grep -q 'wl_keyboard.*key(.*, 37, 1)' /run/a
  sleep .4
@@ -350,14 +358,16 @@ echo "Guest diagnostics in $work"
 		-kernel "$kernel/bzImage" -initrd initrd -append 'console=ttyS0 quiet panic=-1' \
 		-monitor stdio < <(
 			if [[ -f root/tiles ]]; then
- for state in TILES_SPLIT TILES_FOCUS TILES_LEFT_FULL TILES_LEFT_BACK TILES_FULL TILES_RESTORED TILES_SINGLE; do
+ for state in TILES_SPLIT TILES_FOCUS TILES_SMALL TILES_GROWN TILES_LEFT_FULL TILES_LEFT_BACK TILES_FULL TILES_RESTORED TILES_SINGLE; do
   for _ in {1..300}; do
    grep -qs "Power down" console && exit 1
    if grep -qs "$state" console; then
     echo "screendump $state.ppm"
     case "$state" in
      TILES_SPLIT) echo "mouse_move 50 50"; sleep .2; echo "sendkey g" ;;
-     TILES_FOCUS) echo "sendkey meta_l-f"; sleep .2; echo "sendkey k" ;;
+     TILES_FOCUS) echo "sendkey u" ;;
+     TILES_SMALL) echo "sendkey y" ;;
+     TILES_GROWN) echo "sendkey meta_l-f"; sleep .2; echo "sendkey k" ;;
      TILES_LEFT_FULL) echo "sendkey meta_l-f"; sleep .2; echo "sendkey l" ;;
      TILES_LEFT_BACK) echo "sendkey alt-tab"; sleep .2; echo "sendkey meta_l-f"; sleep .2; echo "sendkey h" ;;
      TILES_FULL) echo "sendkey meta_l-f"; sleep .2; echo "sendkey j" ;;
@@ -464,6 +474,7 @@ fi
 cat "$work/console"
 if [[ -f "$root/tiles" ]]; then
  cmp "$work/TILES_SPLIT.ppm" "$work/TILES_FOCUS.ppm"
+ cmp "$work/TILES_SPLIT.ppm" "$work/TILES_GROWN.ppm"
  cmp "$work/TILES_SPLIT.ppm" "$work/TILES_LEFT_BACK.ppm"
  cmp "$work/TILES_SINGLE.ppm" "$work/TILES_LEFT_FULL.ppm"
  cmp "$work/TILES_SPLIT.ppm" "$work/TILES_RESTORED.ppm"
@@ -474,14 +485,21 @@ if [[ -f "$root/tiles" ]]; then
   local $/;
   my $rgb=<$fh>;
   my $expected="\0" x (1280*800*3);
-  my $split=$file =~ /SPLIT/;
+  my $split=$file =~ /SPLIT|SMALL/;
   for my $y (0..332) {
    my $offset=$split ? (($y+13)*1280+13)*3 : $y*1280*3;
    substr($expected,$offset,999)=($file =~ /FULL/ ? "\x65\x43\x21" : "\x12\x34\x56") x 333;
    substr($expected,$offset+634*3,999)="\x65\x43\x21" x 333 if $split;
   }
+  if ($file =~ /SMALL/) {
+   for my $y (0..332) {
+    my $offset=(($y+13)*1280+13)*3;
+    substr($expected,$offset,999)="\0" x 999;
+    substr($expected,$offset,501)="\x34\xcd\xef" x 167 if $y<167;
+   }
+  }
   die "tile pixels $file" unless $rgb eq $expected;
- }' "$work"/TILES_{SPLIT,FULL,SINGLE}.ppm
+ }' "$work"/TILES_{SPLIT,SMALL,FULL,SINGLE}.ppm
  exit 0
 fi
 if [[ -f "$root/software" ]]; then

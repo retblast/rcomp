@@ -157,7 +157,7 @@ impl DisplayHead {
 			back: 1,
 		};
 		head.restore(card)?;
-		app.dirty = true;
+		app.invalidate();
 		eprintln!("KMS active {w}x{h} at {} Hz", head.output.mode.vrefresh());
 		Ok(head)
 	}
@@ -296,7 +296,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 						resumed = true;
 						active = true;
 						for scene in &mut app.scenes {
-							scene.dirty = true;
+							scene.invalidate();
 						}
 						eprintln!("session resumed");
 					}
@@ -390,6 +390,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 					head.submit(&card, scene, &mut app.parked, stats)?;
 					head.pending = Some(scene.callbacks());
 					scene.dirty = false;
+					scene.changed_tiles.clear();
 					head.cursor.dirty = false;
 				}
 			}

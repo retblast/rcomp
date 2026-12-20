@@ -19,6 +19,7 @@ pub struct Scene {
 	pub direct: Option<std::rc::Rc<crate::direct::Frame>>,
 	pub frame: Option<(u32, u32, Vec<u8>)>,
 	pub dirty: bool,
+	pub changed_tiles: Vec<WlSurface>,
 }
 impl Scene {
 	pub fn new(dh: &DisplayHandle, name: &str) -> Self {
@@ -42,6 +43,7 @@ impl Scene {
 			direct: None,
 			frame: None,
 			dirty: false,
+			changed_tiles: Vec::new(),
 		}
 	}
 	pub fn configure(&mut self, mode: Mode, scale: Scale, x: i32) {
@@ -65,6 +67,23 @@ impl Scene {
 		}
 		if let Some(surface) = &self.mapped {
 			scale.notify(surface);
+		}
+		self.invalidate();
+	}
+	pub fn invalidate(&mut self) {
+		self.changed_tiles.clear();
+		self.dirty = true;
+	}
+	pub fn damage_surface(&mut self, surface: &WlSurface) {
+		// An empty list on a dirty scene requests a full repaint. Never narrow
+		// that request when more commits arrive before a pending page flip.
+		if self.tiles.is_empty() || !self.contains(surface) {
+			self.invalidate();
+			return;
+		}
+		if (!self.dirty || !self.changed_tiles.is_empty()) && !self.changed_tiles.contains(surface)
+		{
+			self.changed_tiles.push(surface.clone());
 		}
 		self.dirty = true;
 	}
@@ -227,6 +246,6 @@ impl Scene {
 		self.mapped = Some(window.surface);
 		self.frame = window.frame;
 		self.direct = window.direct;
-		self.dirty = true;
+		self.invalidate();
 	}
 }

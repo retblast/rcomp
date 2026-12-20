@@ -155,3 +155,59 @@ impl Scaler {
 		queue.submit([encoder.finish()]);
 	}
 }
+
+pub(super) struct Clear(RenderPipeline);
+impl Clear {
+	pub fn new(device: &Device) -> Self {
+		let shader = device.create_shader_module(include_wgsl!("blit.wgsl"));
+		Self(device.create_render_pipeline(&RenderPipelineDescriptor {
+			label: Some("Clear damaged tile"),
+			layout: None,
+			vertex: VertexState {
+				module: &shader,
+				entry_point: Some("vertex"),
+				compilation_options: Default::default(),
+				buffers: &[],
+			},
+			fragment: Some(FragmentState {
+				module: &shader,
+				entry_point: Some("clear_tile"),
+				compilation_options: Default::default(),
+				targets: &[Some(TextureFormat::Bgra8Unorm.into())],
+			}),
+			primitive: Default::default(),
+			multisample: Default::default(),
+			depth_stencil: None,
+			multiview_mask: None,
+			cache: None,
+		}))
+	}
+	pub fn draw(
+		&self,
+		device: &Device,
+		queue: &Queue,
+		target: &Texture,
+		rect: super::region::Region,
+	) {
+		let mut encoder = device.create_command_encoder(&Default::default());
+		let view = target.create_view(&Default::default());
+		{
+			let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+				color_attachments: &[Some(RenderPassColorAttachment {
+					view: &view,
+					depth_slice: None,
+					resolve_target: None,
+					ops: Operations {
+						load: LoadOp::Load,
+						store: StoreOp::Store,
+					},
+				})],
+				..Default::default()
+			});
+			pass.set_pipeline(&self.0);
+			pass.set_scissor_rect(rect.x, rect.y, rect.size().width, rect.size().height);
+			pass.draw(0..3, 0..1);
+		}
+		queue.submit([encoder.finish()]);
+	}
+}

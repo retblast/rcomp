@@ -130,7 +130,7 @@ impl App {
 				scene.scale.notify(s);
 			}
 			scene.tiles = next;
-			scene.dirty = true;
+			scene.invalidate();
 		}
 	}
 	pub fn cycle_tile(&mut self, index: usize) -> bool {

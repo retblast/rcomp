@@ -348,6 +348,16 @@ fullscreen orders and closing a tile. The fixed-size clients keep their
 200 × 200 logical buffers. The test checks placement without stretching.
 The standard strip and stationary-click suite selects the stacked layout.
 
-Tiled frames still take the Vulkan staging path and redraw all tiles on
-updates. Per-tile damage, minimum-size negotiation, borders, floating mode
+The Vulkan staging path retains the last tiled output. When one client
+updates, RComp clears that tile and uploads only its new image. The next
+back buffer receives the bounding rectangle of the last two updates. A
+layout change, a software cursor or a session resume forces full readback.
+
+The VM shrinks the left client to 100 × 100 and restores it. It compares the
+whole output after each change. With frame statistics enabled, the two
+updates upload 40,000 and 160,000 application bytes. The second readback
+covers 620 × 774 pixels instead of the full 1280 × 800 output. These counts
+describe the requested transfers. They do not measure latency or bandwidth.
+
+Damage within a tile, minimum-size negotiation, borders, floating mode
 and interactive split resizing remain open.

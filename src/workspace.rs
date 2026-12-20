@@ -86,7 +86,7 @@ impl App {
 			}
 			if let Some(window) = scene.park(self.strip.at(index)) {
 				self.parked.push(window);
-				scene.dirty = true;
+				scene.invalidate();
 			}
 		}
 	}
@@ -136,7 +136,7 @@ impl App {
 				base = self.strip.base;
 			}
 			destination = next - base;
-			self.scenes[output].dirty = true;
+			self.scenes[output].invalidate();
 			if let Some(i) = self
 				.parked
 				.iter()

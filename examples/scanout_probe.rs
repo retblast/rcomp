@@ -37,6 +37,7 @@ impl Device for Card {}
 
 #[derive(Default)]
 struct State {
+	resize: Option<bool>,
 	cursor: Option<wl_surface::WlSurface>,
 	closed: bool,
 	scale: u32,
@@ -197,13 +198,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		}
 		let pixel = u32::from_str_radix(&color, 16)?.to_ne_bytes();
 		file.write_all(&pixel.repeat(200 * 200))?;
-		let pool = shm.create_pool(file.as_fd(), 160000, q, ());
+		let resize = std::env::args().nth(2).as_deref() == Some("--resize");
+		if resize {
+			file.write_all(&0xff34cdefu32.to_ne_bytes().repeat(100 * 100))?;
+		}
+		let pool = shm.create_pool(file.as_fd(), if resize { 200000 } else { 160000 }, q, ());
+		let small = resize
+			.then(|| pool.create_buffer(160000, 100, 100, 400, wl_shm::Format::Xrgb8888, q, 2));
 		let buffer = pool.create_buffer(0, 200, 200, 800, wl_shm::Format::Xrgb8888, q, 0);
 		surface.attach(Some(&buffer), 0, 0);
 		surface.damage_buffer(0, 0, 200, 200);
 		surface.commit();
 		while !state.closed {
 			queue.blocking_dispatch(&mut state)?;
+			if let (Some(small), Some(shrink)) = (&small, state.resize.take()) {
+				surface.attach(Some(if shrink { small } else { &buffer }), 0, 0);
+				surface.damage_buffer(0, 0, 200, 200);
+				surface.commit();
+			}
 		}
 		return Ok(());
 	}
@@ -310,7 +322,25 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
 
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_shm_pool};
 delegate_noop!(State: ignore wl_seat::WlSeat);
-delegate_noop!(State: ignore wl_keyboard::WlKeyboard);
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
+	fn event(
+		s: &mut Self,
+		_: &wl_keyboard::WlKeyboard,
+		event: wl_keyboard::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		if let wl_keyboard::Event::Key {
+			key: key @ (21 | 22),
+			state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),
+			..
+		} = event
+		{
+			s.resize = Some(key == 22);
+		}
+	}
+}
 delegate_noop!(State: ignore wl_output::WlOutput);
 delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_shm_pool::WlShmPool);

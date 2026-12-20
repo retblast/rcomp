@@ -13,3 +13,8 @@ fn fragment(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
 	let uv = (source.xy + pixel.xy * source.zw) / vec2f(textureDimensions(image));
 	return textureSample(image, linear_filter, uv);
 }
+
+@fragment
+fn clear_tile() -> @location(0) vec4f {
+	return vec4f(0, 0, 0, 1);
+}

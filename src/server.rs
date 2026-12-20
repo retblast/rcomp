@@ -337,7 +337,7 @@ impl App {
 		self.scenes[i].mapped = None;
 		self.scenes[i].direct = None;
 		self.scenes[i].frame = None;
-		self.scenes[i].dirty = true;
+		self.scenes[i].invalidate();
 		if !self.parked.is_empty() {
 			self.restore_windows();
 			self.configure_windows();
@@ -373,7 +373,7 @@ impl App {
 				}
 				self.unmap(surface);
 			} else if self.scenes[i].contains(surface) {
-				self.scenes[i].dirty = true;
+				self.scenes[i].damage_surface(surface);
 			}
 			return;
 		};
@@ -385,7 +385,7 @@ impl App {
 		if top {
 			if let Some(hidden) = self.parked.iter_mut().find(|p| p.surface == *surface) {
 				if self.scenes[i].contains(surface) {
-					self.scenes[i].dirty = true;
+					self.scenes[i].damage_surface(surface);
 				}
 				hidden.direct = crate::direct::Frame::attach(&buffer, plain, &hidden.direct);
 				if hidden.direct.is_none() {
@@ -397,7 +397,7 @@ impl App {
 				return;
 			}
 			self.scenes[i].output.enter(surface);
-			self.scenes[i].dirty = true;
+			self.scenes[i].damage_surface(surface);
 			if self.scenes[i].mapped.as_ref() != Some(surface) {
 				if let Some(old) = self.scenes[i].park(self.strip.at(i)) {
 					self.parked.push(old);

@@ -1,5 +1,6 @@
 //! Vulkan staging path for KMS devices without shared render buffers.
 mod blit;
+mod region;
 use crate::Result;
 use wgpu::{self as gpu, TextureUsages as Usage};
 
@@ -9,6 +10,9 @@ pub struct Overlay {
 }
 
 pub struct Scanout {
+	history: region::History,
+	clear: Option<blit::Clear>,
+	stats: bool,
 	overlay: Option<blit::Scaler>,
 	underlay: Option<gpu::Texture>,
 	scaler: Option<blit::Scaler>,
@@ -50,6 +54,9 @@ impl Scanout {
 		});
 		Ok(Self {
 			scaler: None,
+			history: Default::default(),
+			clear: None,
+			stats: std::env::var_os("RCOMP_FRAME_STATS").is_some(),
 			overlay: None,
 			underlay: None,
 			device,
@@ -137,8 +144,18 @@ impl Scanout {
 				.draw(&self.device, &self.queue, &self.image, &layer.frame, blit);
 		}
 
+		let rect = self.history.advance(size, overlay.is_some());
+		let mut source = self.image.as_image_copy();
+		source.origin = rect.origin();
+		let extent = rect.size();
+		if self.stats {
+			eprintln!(
+				"KMS readback_bytes={}",
+				u64::from(extent.width) * u64::from(extent.height) * 4
+			);
+		}
 		encoder.copy_texture_to_buffer(
-			self.image.as_image_copy(),
+			source,
 			gpu::TexelCopyBufferInfo {
 				buffer: &self.staging,
 				layout: gpu::TexelCopyBufferLayout {
@@ -147,7 +164,7 @@ impl Scanout {
 					rows_per_image: None,
 				},
 			},
-			size,
+			extent,
 		);
 		if let Some((region, backup, rect)) = covered {
 			encoder.copy_texture_to_texture(backup, region, rect);
@@ -161,12 +178,15 @@ impl Scanout {
 		self.device.poll(gpu::PollType::wait_indefinitely())?;
 		rx.recv()??;
 		let pixels = slice.get_mapped_range()?;
-		let row = size.width as usize * 4;
+		let row = extent.width as usize * 4;
+		let start = rect.x as usize * 4;
 		for (dst, src) in target
 			.chunks_exact_mut(pitch)
+			.skip(rect.y as usize)
+			.take(extent.height as usize)
 			.zip(pixels.chunks_exact(self.stride as usize))
 		{
-			dst[..row].copy_from_slice(&src[..row]);
+			dst[start..start + row].copy_from_slice(&src[..row]);
 		}
 		drop(pixels);
 		self.staging.unmap();
@@ -225,9 +245,34 @@ impl Scanout {
 		scene: &crate::outputs::Scene,
 		parked: &mut [crate::outputs::Parked],
 	) {
-		self.upload(None, None);
+		let partial =
+			!scene.changed_tiles.is_empty() && scene.changed_tiles.len() < scene.tiles.len();
+		if !partial {
+			self.upload(None, None);
+		}
+		let mut uploads = 0;
+		let mut bytes = 0usize;
 		let physical = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
 		for (surface, rect) in &scene.tiles {
+			if partial && !scene.changed_tiles.contains(surface) {
+				continue;
+			}
+			let (x, y) = (physical(rect.x), physical(rect.y));
+			let bounds = region::Region {
+				x: x as u32,
+				y: y as u32,
+				right: (physical(rect.x + rect.w) as u32).min(self.image.width()),
+				bottom: (physical(rect.y + rect.h) as u32).min(self.image.height()),
+			};
+			if bounds.right <= bounds.x || bounds.bottom <= bounds.y {
+				continue;
+			}
+			if partial {
+				self.history.add(bounds);
+				self.clear
+					.get_or_insert_with(|| blit::Clear::new(&self.device))
+					.draw(&self.device, &self.queue, &self.image, bounds);
+			}
 			let frame = if scene.mapped.as_ref() == Some(surface) {
 				scene.frame.as_ref()
 			} else if let Some(window) = parked.iter_mut().find(|w| w.surface == *surface) {
@@ -256,15 +301,16 @@ impl Scanout {
 					origin: [0, 0],
 					clip: [*w, *h],
 				});
-			let (x, y) = (physical(rect.x), physical(rect.y));
 			blit.origin = [x, y];
-			blit.clip = [
-				(physical(rect.x + rect.w) - x) as u32,
-				(physical(rect.y + rect.h) - y) as u32,
-			];
+			blit.clip = [bounds.size().width, bounds.size().height];
+			uploads += 1;
+			bytes += frame.2.len();
 			self.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true))
 				.draw(&self.device, &self.queue, &self.image, frame, blit);
+		}
+		if self.stats {
+			eprintln!("KMS tiles uploaded={uploads} app_upload_bytes={bytes}");
 		}
 	}
 }
