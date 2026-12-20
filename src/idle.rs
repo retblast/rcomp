@@ -135,6 +135,12 @@ impl Idle {
 		}
 		!self.inhibitors.is_empty()
 	}
+	pub fn power_wait(&mut self, now: Instant, delay: Duration) -> Option<Duration> {
+		if delay.is_zero() || self.retain_inhibitors(|_| true) {
+			return None;
+		}
+		Some((self.tracker.last_activity + delay).saturating_duration_since(now))
+	}
 	pub fn timeout(&mut self, now: Instant) -> Option<Duration> {
 		self.tracker.retain(Resource::is_alive);
 		let inhibited = self.retain_inhibitors(|_| true);

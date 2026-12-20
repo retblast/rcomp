@@ -1,5 +1,6 @@
 //! Multi-output DRM backend. The caller supplies a dedicated seat device.
 mod cursor;
+mod power;
 mod prime;
 mod routes;
 use crate::{Result, scanout::Scanout, server};
@@ -124,6 +125,8 @@ struct PendingFlip {
 }
 
 struct DisplayHead {
+	asleep: bool,
+	power_failed: bool,
 	cursor: cursor::Cursor,
 	pending: Option<PendingFlip>,
 	front: Option<prime::ScanoutBuffer>,
@@ -160,6 +163,8 @@ impl DisplayHead {
 			true,
 		)?;
 		let head = Self {
+			asleep: false,
+			power_failed: false,
 			cursor: cursor::Cursor::new(),
 			pending: None,
 			front: None,
@@ -244,6 +249,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 	}
 	let card = Card(session.open(path, rustix::fs::OFlags::RDWR)?);
 	let mut active = true;
+	let dpms = power::delay()?;
 	let monitor = udev::MonitorBuilder::new()?
 		.match_subsystem("drm")?
 		.listen()?;
@@ -290,10 +296,25 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			PollFd::new(&sessions, PollFlags::IN),
 			PollFd::new(&monitor, PollFlags::IN),
 		];
-		let animation_wait = if active { animation.timeout() } else { None };
+		let awake = active && heads.iter().any(|h| !h.asleep);
+		let animation_wait = if awake { animation.timeout() } else { None };
+		let now = Instant::now();
+		let power_wait = if active
+			&& matches!(app.lock.phase, crate::lock::Phase::Locked)
+			&& heads
+				.iter()
+				.any(|h| !h.asleep && !h.power_failed && h.pending.is_none())
+		{
+			app.idle.power_wait(now, dpms)
+		} else {
+			None
+		};
 		let idle_wait = app
 			.idle
-			.timeout(Instant::now())
+			.timeout(now)
+			.into_iter()
+			.chain(power_wait)
+			.min()
 			.map(|wait| rustix::event::Timespec {
 				tv_sec: wait.as_secs() as i64,
 				tv_nsec: wait.subsec_nanos().into(),
@@ -358,6 +379,8 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				for head in &mut heads {
 					if !replace {
 						head.restore(&card)?;
+						head.asleep = false;
+						head.power_failed = false;
 						head.cursor.invalidate();
 						head.retire(&card)?;
 					}
@@ -414,8 +437,31 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		if active && input_ready {
 			crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
 		}
-		app.idle.tick(Instant::now());
-		if active && !heads.is_empty() {
+		let now = Instant::now();
+		app.idle.tick(now);
+		if active {
+			let sleep = matches!(app.lock.phase, crate::lock::Phase::Locked)
+				&& app.idle.power_wait(now, dpms) == Some(std::time::Duration::ZERO);
+			for (head, scene) in heads.iter_mut().zip(&mut app.scenes) {
+				if head.asleep == sleep || head.pending.is_some() || head.power_failed {
+					continue;
+				}
+				if let Err(error) = head.set_sleep(&card, sleep) {
+					eprintln!("KMS DPMS request failed: {error}");
+					if sleep {
+						head.power_failed = true;
+					} else {
+						head.restore(&card)?;
+						head.asleep = false;
+					}
+				}
+				if !sleep {
+					head.cursor.invalidate();
+					scene.invalidate();
+				}
+			}
+		}
+		if active && heads.iter().any(|head| !head.asleep) {
 			let (x, _) = app.pointer_position();
 			let refresh = app
 				.at_x(x)
@@ -477,6 +523,9 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			}
 			let locked = app.is_locked();
 			for (i, head) in heads.iter_mut().enumerate() {
+				if head.asleep {
+					continue;
+				}
 				let scene = &mut app.scenes[i];
 				head.cursor
 					.update(&card, &head.output, scene, &pointer, stats);

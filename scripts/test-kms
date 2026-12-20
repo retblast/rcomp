@@ -78,6 +78,7 @@ set -e
 export XDG_RUNTIME_DIR=/run HOME=/tmp XKB_CONFIG_ROOT=/xkb LD_LIBRARY_PATH=/lib
 export VK_DRIVER_FILES=/lvp.json RCOMP_FRAME_STATS=1 WAYLAND_DISPLAY=rcomp-0
 export RCOMP_SCALE_120=$(cat /test-scale)
+if test -f /dpms; then export RCOMP_DPMS_MS=1500; fi
 if test -f /reduced; then export RCOMP_REDUCED_MOTION=1; fi
 if test -f /software; then export RCOMP_SOFTWARE_CURSOR=1; fi
 chmod 700 /run
@@ -441,6 +442,38 @@ if test -f /toplevel_popup; then
  test "$(grep -c 'TOPLEVEL_POPUP_CONFIGURE 342 282 198 150' /run/tp)" = 2
  echo TP_CLOSED
  sleep .5
+ exit 0
+fi
+if test -f /dpms; then
+ trap 'if [ "$?" != 0 ]; then tail -30 /run/log /run/lock; fi; poweroff -f' EXIT
+ power=${connector%/status}/dpms
+ sleep 2
+ test "$(cat "$power")" = On
+ scanout_probe --lock ff00aa00 2>/run/lock &
+ locker=$!
+ for i in $(seq 1 80); do test "$(cat "$power")" = Off && break; sleep .1; done
+ test "$(cat "$power")" = Off
+ grep -q LOCK_LOCKED /run/lock
+ flips=$(grep -c 'KMS flip complete' /run/log)
+ sleep .5
+ test "$(cat "$power")" = Off
+ test "$flips" = "$(grep -c 'KMS flip complete' /run/log)"
+ echo DPMS_OFF
+ for i in $(seq 1 80); do grep -qs 'LOCK_KEY 30 Pressed' /run/lock && break; sleep .1; done
+ grep -q 'LOCK_KEY 30 Pressed' /run/lock
+ test "$(cat "$power")" = On
+ # With no further input the poll deadline must put the display back to sleep.
+ sleep .5
+ test "$(cat "$power")" = On
+ for i in $(seq 1 60); do test "$(cat "$power")" = Off && break; sleep .1; done
+ test "$(cat "$power")" = Off
+ grep -q LOCK_FRAME_DONE /run/lock
+ touch /run/unlock
+ wait "$locker"
+ sleep 2
+ test "$(cat "$power")" = On
+ kill -0 "$server"
+ echo DPMS_OK
  exit 0
 fi
 if test -f /management; then
@@ -877,6 +910,9 @@ echo BOTH_RESTORED
 sleep 1
 GUEST
 echo "$RCOMP_SCALE_120,160" > "$root/test-scale"
+if [[ ${RCOMP_TEST_DPMS:-0} == 1 ]]; then
+ touch "$root/dpms"
+fi
 if [[ ${RCOMP_TEST_LOCK:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
  touch "$root/lock"
@@ -959,6 +995,18 @@ if [[ -x root/bin/rshell-probe ]]; then
   sleep .1
  done
  exit 0
+fi
+if [[ -f root/dpms ]]; then
+ for _ in {1..200}; do
+  grep -qs "Power down" console && exit 1
+  if grep -qs DPMS_OFF console; then echo 'sendkey a'; break; fi
+  sleep .1
+ done
+ for _ in {1..150}; do
+  grep -qs "Power down" console && exit 0
+  sleep .1
+ done
+ exit 1
 fi
 if [[ -f root/management ]]; then
  for _ in {1..300}; do
@@ -1359,6 +1407,10 @@ if [[ -f "$root/layer" ]]; then
   open my $popup,"<",shift or die $!;
   die "popup pixels" unless <$popup> eq $expected;
  ' "$work/BAR_VISIBLE.ppm" "$work/POPUP_VISIBLE.ppm"
+ exit 0
+fi
+if [[ -f "$root/dpms" ]]; then
+ grep -q DPMS_OK "$work/console"
  exit 0
 fi
 if [[ -f "$root/management" ]]; then

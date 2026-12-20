@@ -713,3 +713,22 @@ The same VM creates two inhibitors and checks that only the input-only
 notification fires. It drops one inhibitor and waits past the ordinary
 deadline. After the final release it requires a full 300 ms before the
 ordinary notification fires. Success prints `INHIBIT_OK`.
+
+### Locked display power
+
+After 600 seconds of inactivity, standalone RComp turns off the DRM
+connectors once the session lock is confirmed. The delay starts at the
+last input or the end of inhibition. Set `RCOMP_DPMS_MS` to a millisecond
+delay or `0` to disable display sleep. The shell still owns automatic lock
+requests. RComp does not suspend the machine.
+
+The seat poll uses a single deadline. Each output waits for its pending
+flip before sleep. Sleeping outputs skip rendering. Input or unlock wakes
+them and invalidates their scene and cursor. A failed off request disables
+sleep on that head until resume or replacement.
+
+`RCOMP_TEST_DPMS=1 scripts/test-kms` reads the virtual DRM connector state.
+It checks that an unlocked session stays on, that flips stop during sleep,
+and that keyboard input wakes the lock screen. It waits for a second sleep,
+unlocks, and checks that the output stays on. Physical panel power and
+hardware wake latency still need hardware tests.
