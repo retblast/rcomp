@@ -30,12 +30,34 @@ impl Device for Card {}
 
 #[derive(PartialEq)]
 struct Output {
+	scale: crate::scale::Scale,
 	connector: connector::Handle,
 	crtc: crtc::Handle,
 	mode: Mode,
 }
 
 impl Card {
+	fn scale(&self, info: &connector::Info) -> Result<crate::scale::Scale> {
+		use crate::scale::Scale;
+		if let Ok(value) = std::env::var("RCOMP_SCALE_120") {
+			let units = value.parse::<u32>()?;
+			if !(120..=480).contains(&units) {
+				return Err("RCOMP_SCALE_120 must be between 120 and 480".into());
+			}
+			return Ok(Scale(units));
+		}
+		let panel = info.interface() == connector::Interface::EmbeddedDisplayPort
+			&& info.interface_id() == 1;
+		for (&key, &value) in self.get_properties(info.handle())?.iter() {
+			if self.get_property(key)?.name().to_bytes() == b"EDID" && value != 0 {
+				return Ok(Scale::profile(
+					panel,
+					&self.get_property_blob(value).unwrap_or_default(),
+				));
+			}
+		}
+		Ok(Scale::profile(panel, &[]))
+	}
 	fn output(&self) -> Result<Option<Output>> {
 		let resources = self.resource_handles()?;
 		for &handle in resources.connectors() {
@@ -55,6 +77,7 @@ impl Card {
 				let mask = self.get_encoder(encoder)?.possible_crtcs();
 				if let Some(&crtc) = resources.filter_crtcs(mask).first() {
 					return Ok(Some(Output {
+						scale: self.scale(&info)?,
 						connector: handle,
 						crtc,
 						mode,
@@ -85,11 +108,13 @@ impl DisplayHead {
 	fn enable(card: &Card, output: Output, app: &mut server::App) -> Result<Self> {
 		let (w, h) = output.mode.size();
 		let size = (u32::from(w), u32::from(h));
-		let renderer = Scanout::new(size.0, size.1)?;
+		app.scale = output.scale;
+		let mut renderer = Scanout::new(size.0, size.1)?;
 		let mut buffers = [card.buffer(size)?, card.buffer(size)?];
 		let pitch = buffers[0].0.pitch() as usize;
 		renderer.render(
 			app.frame.as_ref(),
+			app.frame.as_ref().and_then(|(w, h, _)| app.blit(*w, *h)),
 			card.map_dumb_buffer(&mut buffers[0].0)?.as_mut(),
 			pitch,
 		)?;
@@ -161,6 +186,8 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 	let mut input = crate::devices::open(devices, session.clone())?;
 	let (mut display, mut app, listener) = server::init()?;
 	app.standalone = true;
+	smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<server::App>(&app.dh);
+	smithay::wayland::viewporter::ViewporterState::new::<server::App>(&app.dh);
 	app.dmabuf
 		.create_global::<server::App>(&app.dh, [crate::direct::FORMAT]);
 	let mut head = card

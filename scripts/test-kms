@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run from the repository root on x86_64 NixOS. No host DRM device is passed.
 set -euo pipefail
+export RCOMP_SCALE_120=${RCOMP_SCALE_120:-200}
+case "$RCOMP_SCALE_120" in 120|160|200) ;; *) exit 2;; esac
 work=$(mktemp -d "$PWD/target/kms.XXXXXX")
 root=$work/root
 mkdir -p "$root"/{bin,dev,sys,proc,run,tmp,lib,modules}
@@ -53,6 +55,7 @@ set -e
 . /load
 export XDG_RUNTIME_DIR=/run HOME=/tmp XKB_CONFIG_ROOT=/xkb LD_LIBRARY_PATH=/lib
 export VK_DRIVER_FILES=/lvp.json RCOMP_FRAME_STATS=1 WAYLAND_DISPLAY=rcomp-0
+export RCOMP_SCALE_120=$(cat /test-scale)
 chmod 700 /run
 systemd-udevd --daemon
 udevadm trigger --action=add --subsystem-match=input
@@ -148,6 +151,7 @@ scanout_probe || { cat /run/log; exit 1; }
 cat /run/log
 echo PROBE_DONE
 GUEST
+echo "$RCOMP_SCALE_120" > "$root/test-scale"
 chmod +x "$root/init"
 (cd "$root" && find . -print0 | cpio --null -o -H newc --quiet) > "$work/initrd"
 echo "Guest diagnostics in $work"
@@ -223,6 +227,7 @@ grep -q 'PROBE_DONE' "$work/console"
 test "$(grep -c 'KMS direct upload_bytes=0' "$work/console")" -eq 2
 grep -q 'KMS DMA-BUF staging' "$work/console"
 perl -e '
+my ($width,$height) = map { $_ * $ENV{RCOMP_SCALE_120} / 120 } (180,90);
 for my $index (0,1,2) {
 	open my $fh, "<", $ARGV[$index] or die "$!";
 	die "unexpected probe header" unless <$fh> eq "P6\n" && <$fh> eq "1280 800\n" && <$fh> eq "255\n";
@@ -231,6 +236,6 @@ for my $index (0,1,2) {
 	my $expected = $index == 0
 		? "\x12\x34\x56" x (1280*800)
 		: $index == 1 ? "\xef\xcd\xab" x (1280*800)
-		: ("\x65\x43\x21" x 200 . "\0" x (1080*3)) x 100 . "\0" x (1280*700*3);
+		: ("\x65\x43\x21" x $width . "\0" x ((1280-$width)*3)) x $height . "\0" x (1280*(800-$height)*3);
 	die "pixel mismatch on frame $index" unless $rgb eq $expected;
 }' "$work"/PROBE_FRAME_{0,1,2}.ppm

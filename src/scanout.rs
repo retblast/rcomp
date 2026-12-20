@@ -1,8 +1,10 @@
 //! Vulkan staging path for KMS devices without shared render buffers.
+mod blit;
 use crate::Result;
 use wgpu::{self as gpu, TextureUsages as Usage};
 
 pub struct Scanout {
+	scaler: Option<blit::Scaler>,
 	device: gpu::Device,
 	queue: gpu::Queue,
 	image: gpu::Texture,
@@ -40,6 +42,7 @@ impl Scanout {
 			mapped_at_creation: false,
 		});
 		Ok(Self {
+			scaler: None,
 			device,
 			queue,
 			image,
@@ -49,44 +52,51 @@ impl Scanout {
 	}
 
 	pub fn render(
-		&self,
+		&mut self,
 		frame: Option<&(u32, u32, Vec<u8>)>,
+		blit: Option<crate::scale::Blit>,
 		target: &mut [u8],
 		pitch: usize,
 	) -> Result<()> {
 		let size = self.image.size();
-		if frame.is_none_or(|(w, h, _)| *w < size.width || *h < size.height) {
-			let mut clear = self.device.create_command_encoder(&Default::default());
-			let view = self.image.create_view(&Default::default());
-			clear.begin_render_pass(&gpu::RenderPassDescriptor {
-				color_attachments: &[Some(gpu::RenderPassColorAttachment {
-					view: &view,
-					resolve_target: None,
-					depth_slice: None,
-					ops: gpu::Operations {
-						load: gpu::LoadOp::Clear(gpu::Color::BLACK),
-						store: gpu::StoreOp::Store,
+		if let (Some(frame), Some(blit)) = (frame, blit) {
+			self.scaler
+				.get_or_insert_with(|| blit::Scaler::new(&self.device))
+				.draw(&self.device, &self.queue, &self.image, frame, blit);
+		} else {
+			if frame.is_none_or(|(w, h, _)| *w < size.width || *h < size.height) {
+				let mut clear = self.device.create_command_encoder(&Default::default());
+				let view = self.image.create_view(&Default::default());
+				clear.begin_render_pass(&gpu::RenderPassDescriptor {
+					color_attachments: &[Some(gpu::RenderPassColorAttachment {
+						view: &view,
+						resolve_target: None,
+						depth_slice: None,
+						ops: gpu::Operations {
+							load: gpu::LoadOp::Clear(gpu::Color::BLACK),
+							store: gpu::StoreOp::Store,
+						},
+					})],
+					..Default::default()
+				});
+				self.queue.submit([clear.finish()]);
+			}
+			if let Some((w, h, pixels)) = frame {
+				self.queue.write_texture(
+					self.image.as_image_copy(),
+					pixels,
+					gpu::TexelCopyBufferLayout {
+						offset: 0,
+						bytes_per_row: Some(w * 4),
+						rows_per_image: None,
 					},
-				})],
-				..Default::default()
-			});
-			self.queue.submit([clear.finish()]);
-		}
-		if let Some((w, h, pixels)) = frame {
-			self.queue.write_texture(
-				self.image.as_image_copy(),
-				pixels,
-				gpu::TexelCopyBufferLayout {
-					offset: 0,
-					bytes_per_row: Some(w * 4),
-					rows_per_image: None,
-				},
-				gpu::Extent3d {
-					width: size.width.min(*w),
-					height: size.height.min(*h),
-					depth_or_array_layers: 1,
-				},
-			);
+					gpu::Extent3d {
+						width: size.width.min(*w),
+						height: size.height.min(*h),
+						depth_or_array_layers: 1,
+					},
+				);
+			}
 		}
 		let mut encoder = self.device.create_command_encoder(&Default::default());
 		encoder.copy_texture_to_buffer(

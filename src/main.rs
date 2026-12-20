@@ -5,6 +5,7 @@ mod keyboard;
 mod kms;
 mod relay;
 mod renderer;
+mod scale;
 mod scanout;
 mod scroll;
 mod server;

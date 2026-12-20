@@ -181,6 +181,20 @@ direct flips, the transition to staging and every pixel in all three captures.
 This test uses virtio GPU buffers. It does not measure physical GPU latency
 or establish support for tiled modifiers or explicit fences.
 
+Standalone outputs use 160/120 on eDP-1, 200/120 on a display whose EDID
+identifies it as CRT HDMI and 120/120 otherwise. The physical mode stays
+unchanged. XDG toplevel sizes and pointer positions use logical coordinates.
+RComp publishes the preferred scale through `wp_fractional_scale_v1` and
+uses `wp_viewporter` to map a source rectangle to its destination. A native
+buffer can still scan out directly when the mapping preserves each pixel.
+The Vulkan staging path filters cropped or resized content.
+
+Run `RCOMP_SCALE_120=160 scripts/test-kms` for the laptop fraction. Repeat
+with 200 (the test default) and 120. The test overrides connector detection
+in the guest. It checks the preferred scale, logical configure size, native
+scanout and the bounds of a cropped image with a contrasting border.
+The compositor accepts an override from 120 to 480 in units of 1/120.
+
 With no explicit input paths, libinput watches the udev seat reported by
 libseat. Supplying one or more `--input` paths selects
 only those devices and disables automatic discovery. Touchpad settings
@@ -215,4 +229,4 @@ with a client mapped. It sends synthetic DRM change events and compares the
 restored screen capture with the original.
 
 Physical seat access, logind, physical cable hotplug, simultaneous outputs,
-fractional scaling, Vulkan DMA-BUF image import and HDR remain open.
+mixed-scale desktop layout, Vulkan DMA-BUF image import and HDR remain open.

@@ -17,6 +17,12 @@ use wayland_protocols::{
 	wp::linux_dmabuf::zv1::client::{
 		zwp_linux_buffer_params_v1 as params, zwp_linux_dmabuf_v1 as linux,
 	},
+	wp::{
+		fractional_scale::v1::client::{
+			wp_fractional_scale_manager_v1 as manager, wp_fractional_scale_v1 as fractional,
+		},
+		viewporter::client::{wp_viewport, wp_viewporter},
+	},
 	xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
 
@@ -31,13 +37,14 @@ impl Device for Card {}
 
 #[derive(Default)]
 struct State {
+	scale: u32,
+	logical: (i32, i32),
 	configured: bool,
 	presented: bool,
 	released: [bool; 3],
 }
 delegate_noop!(State: ignore wl_surface::WlSurface);
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
-delegate_noop!(State: ignore xdg_toplevel::XdgToplevel);
 delegate_noop!(State: ignore linux::ZwpLinuxDmabufV1);
 delegate_noop!(State: ignore params::ZwpLinuxBufferParamsV1);
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
@@ -120,12 +127,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let shell: xdg_wm_base::XdgWmBase = globals.bind(q, 1..=1, ())?;
 	let dma: linux::ZwpLinuxDmabufV1 = globals.bind(q, 3..=3, ())?;
 	let surface = compositor.create_surface(q, ());
+	let manager: manager::WpFractionalScaleManagerV1 = globals.bind(q, 1..=1, ())?;
+	let _fractional = manager.get_fractional_scale(&surface, q, ());
+	let viewporter: wp_viewporter::WpViewporter = globals.bind(q, 1..=1, ())?;
+	let viewport = viewporter.get_viewport(&surface, q, ());
 	let xdg = shell.get_xdg_surface(&surface, q, ());
 	let _top = xdg.get_toplevel(q, ());
 	surface.commit();
 	while !state.configured {
 		queue.blocking_dispatch(&mut state)?;
 	}
+	let units = std::env::var("RCOMP_SCALE_120")?.parse::<u32>()?;
+	assert_eq!(state.scale, units);
+	assert_eq!(
+		state.logical,
+		((1280 * 120 / units) as i32, (800 * 120 / units) as i32)
+	);
+	println!("PREFERRED_SCALE {units} {:?}", state.logical);
+	viewport.set_destination(state.logical.0, state.logical.1);
 	for (index, (w, h, color)) in [
 		(1280, 800, [0x56, 0x34, 0x12, 0xff]),
 		(1280, 800, [0xab, 0xcd, 0xef, 0xff]),
@@ -138,8 +157,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		let pitch = dumb.pitch();
 		{
 			let mut map = card.map_dumb_buffer(&mut dumb)?;
-			for pixel in map.as_mut().as_chunks_mut::<4>().0 {
-				pixel.copy_from_slice(&color);
+			for (y, row) in map.as_mut().chunks_exact_mut(pitch as usize).enumerate() {
+				for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+					// The viewport must crop away this high-contrast border.
+					*pixel = if index == 2 && (!(5..195).contains(&x) || !(5..95).contains(&y)) {
+						[255; 4]
+					} else {
+						color
+					};
+				}
 			}
 		}
 		let fd = card.buffer_to_prime_fd(dumb.handle(), 0)?;
@@ -154,6 +180,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			index,
 		);
 		p.destroy();
+		if index == 2 {
+			viewport.set_source(10., 10., 180., 80.);
+			viewport.set_destination(180, 90);
+		}
 		state.presented = false;
 		surface.attach(Some(&buffer), 0, 0);
 		surface.damage_buffer(0, 0, w as i32, h as i32);
@@ -168,4 +198,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		std::thread::sleep(Duration::from_secs(1));
 	}
 	Ok(())
+}
+delegate_noop!(State: ignore manager::WpFractionalScaleManagerV1);
+delegate_noop!(State: ignore wp_viewporter::WpViewporter);
+delegate_noop!(State: ignore wp_viewport::WpViewport);
+impl Dispatch<fractional::WpFractionalScaleV1, ()> for State {
+	fn event(
+		s: &mut Self,
+		_: &fractional::WpFractionalScaleV1,
+		event: fractional::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		if let fractional::Event::PreferredScale { scale } = event {
+			s.scale = scale;
+		}
+	}
+}
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
+	fn event(
+		s: &mut Self,
+		_: &xdg_toplevel::XdgToplevel,
+		event: xdg_toplevel::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		if let xdg_toplevel::Event::Configure { width, height, .. } = event {
+			s.logical = (width, height);
+		}
+	}
 }

@@ -136,7 +136,14 @@ pub fn dispatch(
 			}
 			Event::Pointer(PointerEvent::Motion(e)) => {
 				let (x, y) = app.pointer_position();
-				app.pointer_motion(Some(clamp(x + e.dx(), y + e.dy(), size)), e.time());
+				app.pointer_motion(
+					Some(clamp(
+						x + e.dx() / app.scale.factor(),
+						y + e.dy() / app.scale.factor(),
+						size,
+					)),
+					e.time(),
+				);
 			}
 			Event::Pointer(PointerEvent::MotionAbsolute(e)) => app.pointer_motion(
 				Some(clamp(

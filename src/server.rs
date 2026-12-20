@@ -137,6 +137,7 @@ use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 impl smithay::wayland::output::OutputHandler for App {}
 smithay::delegate_output!(App);
 pub struct App {
+	pub scale: crate::scale::Scale,
 	pub direct: Option<std::rc::Rc<crate::direct::Frame>>,
 	pub standalone: bool,
 	layouts: crate::keyboard::Layouts,
@@ -155,7 +156,7 @@ pub struct App {
 	seat: Seat<Self>,
 	size: (i32, i32),
 	pub dirty: bool,
-	mapped: Option<WlSurface>,
+	pub(crate) mapped: Option<WlSurface>,
 	pub frame: Option<(u32, u32, Vec<u8>)>,
 }
 pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
@@ -191,6 +192,7 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 			layouts: Default::default(),
 			direct: None,
 			standalone: false,
+			scale: crate::scale::Scale::ONE,
 			mapped: None,
 			relay: None,
 			dmabuf: smithay::wayland::dmabuf::DmabufState::new(),
@@ -362,14 +364,18 @@ impl App {
 		self.set_mode(w, h, 60000)
 	}
 	pub fn set_mode(&mut self, w: u32, h: u32, refresh: i32) {
-		self.size = (w as i32, h as i32);
+		self.size = (self.scale.logical(w), self.scale.logical(h));
 		let mode = Mode {
-			size: self.size.into(),
+			size: (w as i32, h as i32).into(),
 			refresh,
 		};
 		let old = self.output.current_mode();
-		self.output
-			.change_current_state(Some(mode), None, None, None);
+		self.output.change_current_state(
+			Some(mode),
+			None,
+			Some(smithay::output::Scale::Fractional(self.scale.factor())),
+			None,
+		);
 		self.output.set_preferred(mode);
 		if let Some(old) = old
 			&& old != mode
@@ -377,6 +383,9 @@ impl App {
 			self.output.delete_mode(old);
 		}
 		for t in self.xdg_shell_state.toplevel_surfaces() {
+			if self.standalone {
+				self.scale.notify(t.wl_surface());
+			}
 			t.with_pending_state(|s| s.size = Some(self.size.into()));
 			t.send_pending_configure();
 		}

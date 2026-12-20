@@ -53,6 +53,7 @@ impl DisplayHead {
 		if let Some(frame) = &app.direct {
 			let (w, h) = self.output.mode.size();
 			if frame.plain
+				&& app.blit(frame.dma.width(), frame.dma.height()).is_none()
 				&& frame.dma.width() == u32::from(w)
 				&& frame.dma.height() == u32::from(h)
 			{
@@ -80,6 +81,7 @@ impl DisplayHead {
 		let pitch = buffer.pitch() as usize;
 		self.renderer.render(
 			app.frame.as_ref(),
+			app.frame.as_ref().and_then(|(w, h, _)| app.blit(*w, *h)),
 			card.map_dumb_buffer(buffer)?.as_mut(),
 			pitch,
 		)?;
