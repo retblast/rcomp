@@ -404,9 +404,13 @@ entry name. Enter starts a Wayland application. The test checks the
 application pixels before and after terminating the shell in the guest.
 The application regains the 36 logical pixels reserved for the bar.
 
-RShell 0.24.0 responds to ping in the VM but the full session check stops
-before the bar opens. The shell waits for an output snapshot from its
-Hyprland backend. Native RComp output and workspace support remains open.
+The installed RShell 0.24.0 answered ping in the VM without opening a
+Wayland connection. Its GPUI build lacked the Wayland feature. The full
+session test requires a Wayland build with the native RComp adapter.
+Set `RCOMP_RSHELL_BINARY` to an unwrapped RShell executable to test a
+local build without replacing the installed package. For example, run
+`RCOMP_RSHELL_BINARY=../rshell/target/debug/rshell RCOMP_TEST_SESSION=1 scripts/test-kms`.
+The local adapter has not shipped in the default desktop profile.
 
 ### Standalone pointer
 
@@ -632,8 +636,9 @@ and dimensions, scale in units of 1/120, visible workspace ID and output-local
 work area. A headless session reports an empty output list.
 
 The compositor polls up to 32 subscribers with the seat and display. It does
-not start a periodic timer. RShell still needs a backend to consume snapshots
-and send its workspace actions.
+not start a periodic timer. The session test counts connected endpoints
+for the watcher and shell. It checks that only the watcher remains after
+the shell exits.
 
 Use `rcomp --focus-workspace GENERATION ID ACTION` with the generation and
 stable workspace ID from a snapshot. Choose an unsigned 64-bit action ID
@@ -658,9 +663,12 @@ without the pointer has no keyboard target and returns `unavailable`.
 
 Run `RCOMP_TEST_SESSION=1 scripts/test-kms` with `RCOMP_SCALE_120=160` and
 again with `RCOMP_SCALE_120=200`. The test checks the stream from headless
-startup through hotplug, panel reservation, application launch, a workspace
-round trip and shell exit. It also checks a one-shot snapshot against the
-same session generation.
+startup through hotplug, panel reservation, application launch and shell
+exit. It switches to workspace 2 with the keyboard, clicks workspace 1 on
+the bar and checks that the application becomes visible and focused before
+any CLI request. It repeats the switch with the CLI and compares a one-shot
+snapshot with the session generation. Both scales passed with a local
+RShell 0.25.0 development build and automatic DRM device selection.
 
 ### Window discovery
 

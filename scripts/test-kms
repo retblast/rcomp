@@ -44,7 +44,11 @@ if [[ ${RCOMP_TEST_SESSION:-0} == 1 || -f "$root/shell-start" ]]; then
  extra_libs+=("$root/bin/dbus-daemon" "$root/bin/dbus-send")
 fi
 if [[ ${RCOMP_TEST_RSHELL:-0} == 1 || -f "$root/session" ]]; then
-shell=$(dirname "$(readlink -f "$(command -v rshell)")")/.rshell-wrapped
+shell=${RCOMP_RSHELL_BINARY:-}
+if [[ -z $shell ]]; then
+ shell=$(dirname "$(readlink -f "$(command -v rshell)")")/.rshell-wrapped
+fi
+test -f "$shell" && test -x "$shell" || { echo "Invalid RShell executable: $shell" >&2; exit 2; }
 cp "$shell" "$root/bin/rshell-probe"
 mkdir -p "$root/fonts" "$root/etc/fonts"
 cp "$(fc-match -f '%{file}' 'DejaVu Sans')" "$root/fonts/"
@@ -219,6 +223,19 @@ if test -f /session; then
  full="$width, $height"
  grep -q 'KMS panel upload_bytes=' /run/log
  grep -q '"rshell-bar"' /run/shell-client
+ # Count connected server endpoints only. The listener has a different state.
+ wait_subscribers() {
+  for i in $(seq 1 50); do
+   count=$(awk '$6 == "03" && $8 == "/run/rcomp-0-ipc" {n++} END {print n+0}' /proc/net/unix)
+   if test "$count" = "$1"; then return 0; fi
+   sleep .1
+  done
+  echo "Expected $1 session connections, found $count"
+  return 1
+ }
+ # A fallback bar alone does not prove that the shell uses native IPC.
+ wait_subscribers 2
+ echo SHELL_IPC_CONNECTED
  echo SHELL_BAR
  for i in $(seq 1 80); do grep -qs opened /run/shell-reply && break; sleep .1; done
  grep -q opened /run/shell-reply
@@ -246,7 +263,13 @@ if test -f /session; then
  tail -1 /run/snapshots | grep -q '"number":2'
  sleep .3
  echo IPC_AWAY
- sleep .6
+ # Only the shell can issue the return request during this interval.
+ for i in $(seq 1 80); do tail -1 /run/snapshots | grep -q '"number":2' || break; sleep .1; done
+ tail -1 /run/snapshots | grep -q '"number":2' && exit 1
+ tail -1 /run/snapshots | grep -q '"focused":true,"visible":true'
+ echo SHELL_WORKSPACE_OK
+ for i in $(seq 1 80); do tail -1 /run/snapshots | grep -q '"number":2' && break; sleep .1; done
+ tail -1 /run/snapshots | grep -q '"number":2'
  rcomp --focus-workspace "$generation" "$first" 43 >/run/reply
  grep -q '"action":43,"result":"applied"' /run/reply
  for i in $(seq 1 80); do tail -1 /run/snapshots | grep -q '"number":2' || break; sleep .1; done
@@ -269,6 +292,8 @@ if test -f /session; then
  kill -0 "$server"
  sleep .5
  kill -0 "$watcher"
+ wait_subscribers 1
+ echo SHELL_IPC_DISCONNECTED
  sed 's/^/STATE /' /run/snapshots
  sed 's/^/SINGLE /' /run/single
  echo SHELL_GONE
@@ -995,14 +1020,19 @@ echo "Guest diagnostics in $work"
 		-kernel "$kernel/bzImage" -initrd initrd -append 'console=ttyS0 quiet panic=-1' \
 		-monitor stdio < <(
 			if [[ -f root/session ]]; then
- for state in SHELL_BAR SHELL_LAUNCHER SHELL_LAUNCHED IPC_AWAY IPC_RETURN WINDOW_RETURN SHELL_GONE WINDOW_OTHER WINDOW_SELECTED WINDOW_REMAINING; do
+ for state in SHELL_BAR SHELL_LAUNCHER SHELL_LAUNCHED IPC_AWAY SHELL_WORKSPACE_OK IPC_RETURN WINDOW_RETURN SHELL_GONE WINDOW_OTHER WINDOW_SELECTED WINDOW_REMAINING; do
   for _ in {1..200}; do
    grep -qs 'Power down' console && exit 1
    if grep -qs "$state" console; then
     echo "screendump $state.ppm"
     case "$state" in
      SHELL_GONE) sleep .3; echo 'sendkey r' ;;
-     IPC_RETURN) sleep .3; echo 'sendkey ctrl-alt-right' ;;
+     IPC_AWAY)
+      for _ in {1..15}; do echo 'mouse_move -100 -100'; sleep .02; done
+      sleep .3
+      echo 'mouse_move 24 16'; sleep .3
+      echo 'mouse_button 1'; sleep .1; echo 'mouse_button 0' ;;
+     SHELL_WORKSPACE_OK|IPC_RETURN) sleep .3; echo 'sendkey ctrl-alt-right' ;;
      WINDOW_REMAINING) sleep .3; echo 'sendkey meta_l-q' ;;
      SHELL_BAR) echo 'sendkey meta_l-spc' ;;
      SHELL_LAUNCHED) sleep .3; echo 'sendkey ctrl-alt-right'; ;;
@@ -1332,6 +1362,9 @@ cat "$work/console"
 if [[ -f "$root/session" ]]; then
  grep -q SHELL_START_OK "$work/console"
  if [[ -f "$root/shell-start" ]]; then exit 0; fi
+ grep -q SHELL_IPC_CONNECTED "$work/console"
+ grep -q SHELL_IPC_DISCONNECTED "$work/console"
+ grep -q SHELL_WORKSPACE_OK "$work/console"
  grep -q WINDOWS_OK "$work/console"
  grep -q LAYOUT_OK "$work/console"
  perl -MJSON::PP -e '
