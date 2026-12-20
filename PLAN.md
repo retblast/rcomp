@@ -591,3 +591,21 @@ Watch the feed for removal. An expired ID returns `unknown_window`.
 The session test returns to a hidden window by ID, opens another client,
 selects the original window, closes it and checks the remaining client.
 It also checks stale session rejection and reuse of an expired ID.
+
+### Keyboard layout
+
+The seat keymap holds two groups, `es` and `us`. Each snapshot reports
+`keyboard_layouts`, the ordered list of codes, and `keyboard_layout`, the code
+of the effective group. `keyboard_layout` is `null` when the seat has no
+keyboard.
+
+Use `rcomp --keyboard-layout GENERATION es|us|next ACTION`. The `next` target
+toggles the current layout. On the wire, send one string field named
+`keyboard_layout` with the value `es`, `us` or `next`. The CLI rejects any other
+value before it connects. A request for the current layout succeeds without a
+snapshot change. The two keyboard groups stay opposite, so the device that
+typed last keeps the chosen layout. Results are the same as for workspace
+requests. A seat without a keyboard returns `unavailable`.
+
+The session test selects each target, checks the snapshot after each reply and
+rejects a stale generation and an unknown layout name.

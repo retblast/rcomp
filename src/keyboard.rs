@@ -1,4 +1,26 @@
 //! The seat exposes one es,us keymap. Each device selects its initial group.
+use serde::{Deserialize, Serialize};
+
+pub const CODES: [&str; 2] = ["es", "us"];
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Selection {
+	Es,
+	Us,
+	Next,
+}
+
+impl Selection {
+	pub fn target(self, current: u32) -> u32 {
+		match self {
+			Self::Es => 0,
+			Self::Us => 1,
+			Self::Next => current ^ 1,
+		}
+	}
+}
+
 #[derive(Default)]
 pub struct Layouts {
 	swapped: bool,
@@ -13,6 +35,9 @@ pub fn starts_in_us(name: &str) -> bool {
 }
 
 impl Layouts {
+	pub fn swap(&mut self) {
+		self.swapped = !self.swapped;
+	}
 	pub fn group(&self, us_first: bool) -> u32 {
 		u32::from(self.swapped ^ us_first)
 	}
@@ -26,7 +51,7 @@ impl Layouts {
 			return std::mem::take(&mut self.consumed_k);
 		}
 		if shortcut && !self.consumed_k {
-			self.swapped = !self.swapped;
+			self.swap();
 			self.consumed_k = true;
 		}
 		self.consumed_k
@@ -47,4 +72,20 @@ fn test_keyboard_opposite_layouts_and_shortcut_release() {
 	assert_eq!((layouts.group(laptop), layouts.group(external)), (1, 0));
 	assert!(!layouts.intercept(37, true, false));
 	assert!(!layouts.intercept(37, false, true));
+}
+
+#[test]
+fn test_keyboard_shell_selection_keeps_device_groups_opposite() {
+	let mut layouts = Layouts::default();
+	for external in [true, false] {
+		for selection in [Selection::Us, Selection::Us, Selection::Es, Selection::Next] {
+			let current = layouts.group(external);
+			let target = selection.target(current);
+			if current != target {
+				layouts.swap();
+			}
+			assert_eq!(layouts.group(external), target);
+			assert_ne!(layouts.group(!external), target);
+		}
+	}
 }

@@ -87,12 +87,24 @@ IFS= read -r line
 					app.device_key(39, true, time, us_first);
 					app.device_key(39, false, time, us_first);
 				}
+				use crate::keyboard::Selection;
+				// The last key came from the US-first keyboard, now using Spanish.
+				for (choice, external) in [
+					(Selection::Us, true),
+					(Selection::Us, true),
+					(Selection::Next, true),
+					(Selection::Es, false),
+				] {
+					assert!(app.select_layout(choice));
+					app.device_key(39, true, time, external);
+					app.device_key(39, false, time, external);
+				}
 				app.key(28, true, time);
 				app.key(28, false, time);
 				step = 1;
 			}
 			1 if root.join("input").metadata().is_ok_and(|m| m.len() > 0) => {
-				assert_eq!(fs::read_to_string(root.join("input"))?, "abcñ;ñ;ñ\n");
+				assert_eq!(fs::read_to_string(root.join("input"))?, "abcñ;ñ;ñ;;ñ;\n");
 				app.resize(1024, 768);
 				step = 2;
 			}

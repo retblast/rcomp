@@ -40,6 +40,8 @@ struct Window {
 }
 #[derive(Serialize, PartialEq)]
 struct State {
+	keyboard_layout: Option<&'static str>,
+	keyboard_layouts: [&'static str; 2],
 	windows: Vec<Window>,
 	outputs: Vec<Output>,
 	workspaces: Vec<Workspace>,
@@ -68,7 +70,13 @@ impl State {
 			})
 			.collect();
 		let mut counts = std::collections::HashMap::new();
-		let focused = app.seat.get_keyboard().and_then(|k| k.current_focus());
+		let keyboard = app.seat.get_keyboard();
+		let keyboard_layout = keyboard.as_ref().and_then(|k| {
+			crate::keyboard::CODES
+				.get(k.modifier_state().serialized.layout_effective as usize)
+				.copied()
+		});
+		let focused = keyboard.and_then(|k| k.current_focus());
 		let mut owners = std::collections::HashMap::new();
 		for w in &app.parked {
 			owners.insert(&w.surface, (w.workspace, false));
@@ -112,6 +120,8 @@ impl State {
 			})
 			.collect();
 		Self {
+			keyboard_layout,
+			keyboard_layouts: crate::keyboard::CODES,
 			windows,
 			outputs,
 			workspaces,

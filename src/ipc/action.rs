@@ -23,6 +23,7 @@ struct Request {
 #[derive(Deserialize, Serialize, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Command {
+	KeyboardLayout(crate::keyboard::Selection),
 	FocusWorkspace(Id),
 	FocusWindow(String),
 	CloseWindow(String),
@@ -59,6 +60,13 @@ impl Request {
 			return Status::Inactive;
 		}
 		match &self.command {
+			Command::KeyboardLayout(layout) => {
+				if app.select_layout(*layout) {
+					Status::Applied
+				} else {
+					Status::Unavailable
+				}
+			}
 			Command::FocusWorkspace(id) => match app.focus_workspace(*id) {
 				Err(FocusError::Unknown) => Status::UnknownWorkspace,
 				Err(FocusError::Unavailable) => Status::Unavailable,
@@ -136,6 +144,21 @@ impl Input {
 	}
 }
 
+pub fn parse(option: &str, target: String) -> Result<Command> {
+	use crate::keyboard::Selection;
+	Ok(match option {
+		"--focus-window" => Command::FocusWindow(target),
+		"--close-window" => Command::CloseWindow(target),
+		"--focus-workspace" => Command::FocusWorkspace(Id::from_raw(target.parse()?)),
+		"--keyboard-layout" => Command::KeyboardLayout(match target.as_str() {
+			"es" => Selection::Es,
+			"us" => Selection::Us,
+			"next" => Selection::Next,
+			_ => return Err("expected es, us or next".into()),
+		}),
+		_ => return Err("unknown shell request".into()),
+	})
+}
 pub fn send(generation: String, command: Command, action: u64) -> Result<()> {
 	let mut socket = super::connect()?;
 	let request = Request {

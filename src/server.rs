@@ -552,6 +552,24 @@ impl App {
 	pub fn key(&mut self, code: u32, pressed: bool, time: u32) {
 		self.device_key(code, pressed, time, false);
 	}
+	pub fn select_layout(&mut self, selection: crate::keyboard::Selection) -> bool {
+		let Some(keyboard) = self.seat.get_keyboard() else {
+			return false;
+		};
+		let current = keyboard.modifier_state().serialized.layout_effective;
+		let target = selection.target(current);
+		if target != current {
+			keyboard.with_xkb_state(self, |mut state| {
+				state.set_layout(smithay::input::keyboard::Layout(target))
+			});
+			if keyboard.modifier_state().serialized.layout_effective != target {
+				return false;
+			}
+			// Swap both preferences so the active device retains this layout on its next key.
+			self.layouts.swap();
+		}
+		true
+	}
 	pub fn device_key(&mut self, code: u32, pressed: bool, time: u32, us_first: bool) {
 		use smithay::backend::input::KeyState;
 		if let Some(k) = self.seat.get_keyboard() {

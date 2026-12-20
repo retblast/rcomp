@@ -104,23 +104,17 @@ fn main() -> Result<()> {
 		if args.len() == 3
 			&& matches!(
 				option.to_str(),
-				Some("--focus-workspace" | "--focus-window" | "--close-window")
+				Some(
+					"--focus-workspace" | "--focus-window" | "--close-window" | "--keyboard-layout"
+				)
 			) {
-			use ipc::action::Command;
 			let mut next = || {
 				args.next()
 					.and_then(|s| s.into_string().ok())
 					.ok_or("invalid shell request")
 			};
 			let generation = next()?;
-			let target = next()?;
-			let command = if option == "--focus-window" {
-				Command::FocusWindow(target)
-			} else if option == "--close-window" {
-				Command::CloseWindow(target)
-			} else {
-				Command::FocusWorkspace(workspace::Id::from_raw(target.parse()?))
-			};
+			let command = ipc::action::parse(option.to_str().ok_or("invalid option")?, next()?)?;
 			return ipc::action::send(generation, command, next()?.parse()?);
 		}
 		if (option == "--snapshot" || option == "--watch") && args.len() == 0 {
@@ -144,7 +138,7 @@ fn main() -> Result<()> {
 			return kms::run(std::path::Path::new(&path), &inputs, rshell);
 		}
 		return Err(
-			"usage: rcomp [--snapshot | --watch | (--focus-workspace | --focus-window | --close-window) GENERATION ID ACTION | --drm DEVICE [--rshell] [--input DEVICE]...]"
+			"usage: rcomp [--snapshot | --watch | --keyboard-layout GENERATION es|us|next ACTION | (--focus-workspace | --focus-window | --close-window) GENERATION ID ACTION | --drm DEVICE [--rshell] [--input DEVICE]...]"
 				.into(),
 		);
 	}

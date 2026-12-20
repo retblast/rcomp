@@ -253,6 +253,31 @@ if test -f /session; then
  grep -q 'xdg_toplevel.*close(' /run/launched
  if rcomp --focus-window "$generation" "$window" 49 >/run/reply; then exit 1; fi
  grep -q '"action":49,"result":"unknown_window"' /run/reply
+ rcomp --snapshot >/run/layout
+ grep -q '"keyboard_layouts":\["es","us"\]' /run/layout
+ grep -q '"keyboard_layout":"\(es\|us\)"' /run/layout
+ layout_now() { rcomp --snapshot | sed -n 's/.*"keyboard_layout":"\([a-z]*\)".*/\1/p'; }
+ layout_set() {
+  rcomp --keyboard-layout "$generation" "$1" "$2" >/run/reply
+  grep -q '"action":'"$2"',"result":"applied"' /run/reply
+ }
+ layout_set us 50
+ test "$(layout_now)" = us
+ layout_set us 51
+ test "$(layout_now)" = us
+ layout_set es 52
+ test "$(layout_now)" = es
+ layout_set next 53
+ test "$(layout_now)" = us
+ layout_set next 54
+ test "$(layout_now)" = es
+ if rcomp --keyboard-layout stale us 55 >/run/reply; then exit 1; fi
+ grep -q '"action":55,"result":"stale_session"' /run/reply
+ test "$(layout_now)" = es
+ if rcomp --keyboard-layout "$generation" fr 56 >/run/reply 2>/run/error; then exit 1; fi
+ test ! -s /run/reply
+ test "$(layout_now)" = es
+ echo LAYOUT_OK
  kill -0 "$second_app"
  sleep .4
  echo WINDOW_REMAINING
@@ -961,6 +986,7 @@ fi
 cat "$work/console"
 if [[ -f "$root/session" ]]; then
  grep -q WINDOWS_OK "$work/console"
+ grep -q LAYOUT_OK "$work/console"
  perl -MJSON::PP -e '
   my (@states,$single,$renamed,$closed,$id);
   while (<>) {
