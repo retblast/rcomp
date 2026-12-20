@@ -168,9 +168,15 @@ uses two XRGB framebuffers, and completes the callbacks for each submitted
 frame on its flip event. The Vulkan staging path reads back pixels and copies
 rows into the display buffer. It prioritizes compatibility during bring-up.
 
-The VM sends keystrokes, motion, clicks and wheel input through virtio devices
-and checks the client protocol trace. Each named input device is opened by
-libinput. The fixture supplies device classification in place of a udev daemon.
-It also verifies single-output modesetting and presentation. Physical seat
-management, VT pause and resume, device discovery, hotplug, simultaneous outputs,
-fractional scaling, direct GPU buffer import and HDR remain open.
+With no explicit input paths, libinput watches the udev seat selected by
+`XDG_SEAT` (default `seat0`). Supplying one or more `--input` paths selects
+only those devices and disables automatic discovery. Touchpad settings
+apply on each device addition.
+
+The guest runs udev with the input classification rule. It sends keystrokes,
+motion, clicks and wheel events through a USB keyboard and a virtio mouse.
+It removes the keyboard, waits for the removal event, plugs in a replacement,
+and checks that the same Wayland client receives its key press and release.
+
+Physical seat management, VT pause and resume, display hotplug, simultaneous
+outputs, fractional scaling, direct GPU buffer import and HDR remain open.

@@ -1,8 +1,9 @@
-//! Input from explicitly selected event devices on a dedicated seat.
+//! Discover input devices on a seat or use an explicit list for tests.
 use crate::{Result, server::App};
 use input::{
 	Event, Libinput, LibinputInterface,
 	event::{
+		DeviceEvent, EventTrait,
 		keyboard::{KeyState, KeyboardEvent, KeyboardEventTrait},
 		pointer::{
 			Axis as SourceAxis, ButtonState, PointerEvent, PointerEventTrait, PointerScrollEvent,
@@ -27,24 +28,35 @@ impl LibinputInterface for Direct {
 	}
 }
 pub fn open(paths: &[OsString]) -> Result<Libinput> {
+	if paths.is_empty() {
+		let mut input = Libinput::new_with_udev(Direct);
+		let seat = std::env::var("XDG_SEAT").unwrap_or_else(|_| "seat0".into());
+		input
+			.udev_assign_seat(&seat)
+			.map_err(|_| format!("cannot monitor input on {seat}"))?;
+		return Ok(input);
+	}
 	let mut input = Libinput::new_from_path(Direct);
 	for path in paths {
 		let path = path.to_str().ok_or("invalid input device path")?;
-		let mut device = input
+		input
 			.path_add_device(path)
 			.ok_or_else(|| format!("libinput could not open {path}"))?;
-		if device.config_tap_finger_count() > 0 {
-			device
-				.config_tap_set_enabled(true)
-				.map_err(|_| "cannot enable tap to click")?;
-			if device.config_scroll_has_natural_scroll() {
-				device
-					.config_scroll_set_natural_scroll_enabled(true)
-					.map_err(|_| "cannot enable natural scroll")?;
-			}
-		}
 	}
 	Ok(input)
+}
+fn configure(mut device: input::Device) -> Result<()> {
+	if device.config_tap_finger_count() > 0 {
+		device
+			.config_tap_set_enabled(true)
+			.map_err(|_| "cannot enable tap to click")?;
+		if device.config_scroll_has_natural_scroll() {
+			device
+				.config_scroll_set_natural_scroll_enabled(true)
+				.map_err(|_| "cannot enable natural scroll")?;
+		}
+	}
+	Ok(())
 }
 
 fn scroll(
@@ -81,12 +93,34 @@ fn clamp(x: f64, y: f64, size: (u32, u32)) -> (f64, f64) {
 		y.clamp(0., f64::from(size.1.saturating_sub(1))),
 	)
 }
+// Multiple keyboards or mice can hold the same logical key or button.
+// Only the first press and final release change the seat state.
+fn seat_transition(pressed: bool, count: u32) -> bool {
+	count == u32::from(pressed)
+}
+
 pub fn dispatch(input: &mut Libinput, app: &mut App, size: (u32, u32)) -> Result<()> {
 	input.dispatch()?;
 	for event in input {
 		match event {
+			Event::Device(DeviceEvent::Added(e)) => {
+				if let Err(error) = configure(e.device()) {
+					eprintln!("Input configuration failed: {error}")
+				}
+				if std::env::var_os("RCOMP_FRAME_STATS").is_some() {
+					eprintln!("input added");
+				}
+			}
+			Event::Device(DeviceEvent::Removed(_)) => {
+				if std::env::var_os("RCOMP_FRAME_STATS").is_some() {
+					eprintln!("input removed");
+				}
+			}
 			Event::Keyboard(KeyboardEvent::Key(e)) => {
-				app.key(e.key(), e.key_state() == KeyState::Pressed, e.time())
+				let pressed = e.key_state() == KeyState::Pressed;
+				if seat_transition(pressed, e.seat_key_count()) {
+					app.key(e.key(), pressed, e.time());
+				}
 			}
 			Event::Pointer(PointerEvent::Motion(e)) => {
 				let (x, y) = app.pointer_position();
@@ -100,11 +134,12 @@ pub fn dispatch(input: &mut Libinput, app: &mut App, size: (u32, u32)) -> Result
 				)),
 				e.time(),
 			),
-			Event::Pointer(PointerEvent::Button(e)) => app.pointer_button(
-				e.button(),
-				e.button_state() == ButtonState::Pressed,
-				e.time(),
-			),
+			Event::Pointer(PointerEvent::Button(e)) => {
+				let pressed = e.button_state() == ButtonState::Pressed;
+				if seat_transition(pressed, e.seat_button_count()) {
+					app.pointer_button(e.button(), pressed, e.time());
+				}
+			}
 			Event::Pointer(PointerEvent::ScrollWheel(e)) => {
 				app.pointer_axis(scroll(&e, AxisSource::Wheel, e.time(), |a| {
 					Some(e.scroll_value_v120(a).round() as i32)
@@ -120,6 +155,14 @@ pub fn dispatch(input: &mut Libinput, app: &mut App, size: (u32, u32)) -> Result
 		}
 	}
 	Ok(())
+}
+
+#[test]
+fn test_devices_seat_transition_two_keyboards() {
+	assert!(seat_transition(true, 1));
+	assert!(!seat_transition(true, 2));
+	assert!(!seat_transition(false, 1));
+	assert!(seat_transition(false, 0));
 }
 
 #[test]

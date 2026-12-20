@@ -105,6 +105,8 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 			.ok_or("missing socket")?
 			.to_string_lossy()
 	);
+	// Initial device notifications can already be queued before the first poll.
+	crate::devices::dispatch(&mut input, &mut app, size)?;
 	let mut back = 1;
 	let mut pending: Option<server::FrameCallbacks> = None;
 	let start = Instant::now();
