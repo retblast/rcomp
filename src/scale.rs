@@ -51,7 +51,9 @@ impl Scale {
 }
 impl FractionalScaleHandler for App {
 	fn new_fractional_scale(&mut self, surface: WlSurface) {
-		self.scale.notify(&surface);
+		self.scenes[self.scene_index(&surface)]
+			.scale
+			.notify(&surface);
 	}
 }
 smithay::delegate_fractional_scale!(App);
@@ -62,7 +64,7 @@ pub struct Blit {
 	pub src: [f32; 4],
 	pub dst: [u32; 2],
 }
-impl App {
+impl crate::outputs::Scene {
 	pub fn blit(&self, w: u32, h: u32) -> Option<Blit> {
 		let surface = self.mapped.as_ref()?;
 		with_states(surface, |s| {

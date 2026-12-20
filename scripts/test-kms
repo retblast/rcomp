@@ -65,6 +65,8 @@ seatd -l info &
 for i in $(seq 1 50); do test -S /run/seatd.sock && break; sleep .1; done
 set -- /sys/class/drm/card0-*/status
 connector=$1
+second=$2
+echo off > "$second"
 echo off > "$connector"
 rcomp --drm /dev/dri/card0 >/run/log 2>&1 &
 server=$!
@@ -150,19 +152,58 @@ sleep 1
 scanout_probe || { cat /run/log; exit 1; }
 cat /run/log
 echo PROBE_DONE
+echo on > "$second"
+echo change > /sys/class/drm/card0/uevent
+sleep 2
+grep "KMS active" /run/log
+test "$(cat "$second")" = connected
+WAYLAND_DEBUG=client weston-flower 2>/run/left &
+left=$!
+sleep 1
+WAYLAND_DEBUG=client weston-flower 2>/run/right &
+right=$!
+sleep 2
+grep -E "wl_output.*(name|geometry|mode)|xdg_toplevel.*configure" /run/right
+kill -0 "$left"
+kill -0 "$right"
+echo BOTH_VISIBLE
+for i in $(seq 1 60); do grep -Eq 'wl_keyboard.*\.key\(.*, 18, 1\)' /run/right && break; sleep .1; done
+grep -Eq 'wl_pointer.*\.enter\(' /run/right
+grep -Eq 'wl_keyboard.*\.key\(.*, 18, 1\)' /run/right
+echo RETURN_LEFT
+for i in $(seq 1 60); do grep -Eq 'wl_keyboard.*\.key\(.*, 33, 1\)' /run/left && break; sleep .1; done
+grep -Eq 'wl_pointer.*\.enter\(' /run/left
+grep -Eq 'wl_keyboard.*\.key\(.*, 33, 1\)' /run/left
+if grep -Eq 'wl_keyboard.*\.key\(.*, 18, 1\)' /run/left || grep -Eq 'wl_keyboard.*\.key\(.*, 33, 1\)' /run/right; then exit 1; fi
+echo CROSSING_OK
+echo off > "$second"
+echo change > /sys/class/drm/card0/uevent
+for i in $(seq 1 60); do grep -q 'global_remove' /run/right && break; sleep .1; done
+grep -q 'global_remove' /run/right
+sleep 1
+echo LEFT_ONLY
+sleep 1
+echo on > "$second"
+echo change > /sys/class/drm/card0/uevent
+for i in $(seq 1 60); do [ "$(grep -c 'KMS active' /run/log)" -ge 7 ] && break; sleep .1; done
+kill -0 "$left"
+kill -0 "$right"
+sleep 1
+echo BOTH_RESTORED
+sleep 1
 GUEST
-echo "$RCOMP_SCALE_120" > "$root/test-scale"
+echo "$RCOMP_SCALE_120,160" > "$root/test-scale"
 chmod +x "$root/init"
 (cd "$root" && find . -print0 | cpio --null -o -H newc --quiet) > "$work/initrd"
 echo "Guest diagnostics in $work"
 (
 	cd "$work"
 	timeout 45 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 2048 -smp 2 -nodefaults \
-		-device virtio-gpu-pci -device qemu-xhci -device usb-kbd,id=kbd -device virtio-mouse-pci \
+		-device virtio-gpu-pci,id=gpu,max_outputs=2 -device qemu-xhci -device usb-kbd,id=kbd -device virtio-mouse-pci \
 		-display none -serial file:console -no-reboot \
 		-kernel "$kernel/bzImage" -initrd initrd -append 'console=ttyS0 quiet panic=-1' \
 		-monitor stdio < <(
-			for state in CLIENT_VISIBLE REMOVE_KEYBOARD REPLACE_KEYBOARD KEYBOARD_READY VT_REQUEST VT_INACTIVE VISIBLE_AGAIN DISPLAY_RESTORED CLIENT_CLOSED PROBE_FRAME_0 PROBE_FRAME_1 PROBE_FRAME_2; do
+			for state in CLIENT_VISIBLE REMOVE_KEYBOARD REPLACE_KEYBOARD KEYBOARD_READY VT_REQUEST VT_INACTIVE VISIBLE_AGAIN DISPLAY_RESTORED CLIENT_CLOSED PROBE_FRAME_0 PROBE_FRAME_1 PROBE_FRAME_2 BOTH_VISIBLE RETURN_LEFT LEFT_ONLY BOTH_RESTORED; do
 				for _ in {1..300}; do
 					if grep -qs "Power down" console; then exit 1; fi
 					if grep -qs "$state" console; then
@@ -178,6 +219,19 @@ echo "Guest diagnostics in $work"
 						if [[ $state == VT_REQUEST ]]; then echo "sendkey ctrl-alt-f2"; break; fi
 						if [[ $state == VT_INACTIVE ]]; then echo "sendkey c"; break; fi
 						if [[ $state == VISIBLE_AGAIN ]]; then echo "sendkey d"; sleep .3; fi
+						if [[ $state == BOTH_VISIBLE ]]; then
+							echo "screendump LEFT.ppm gpu 0"
+							echo "screendump RIGHT.ppm gpu 1"
+							for _ in {1..24}; do echo "mouse_move 100 0"; sleep .02; done
+							echo "sendkey e"
+							break
+						fi
+						if [[ $state == RETURN_LEFT ]]; then
+							for _ in {1..24}; do echo "mouse_move -100 0"; sleep .02; done
+							echo "sendkey f"
+							break
+						fi
+						if [[ $state == BOTH_RESTORED ]]; then echo "screendump LEFT_AGAIN.ppm gpu 0"; echo "screendump RIGHT_AGAIN.ppm gpu 1"; break; fi
 						echo "screendump $state.ppm"
 						if [[ $state == CLIENT_VISIBLE ]]; then
 							echo "sendkey a"
@@ -224,6 +278,20 @@ for my $file (@ARGV) {
 	die "unexpected image" unless $file =~ /VISIBLE/ ? $lit>1000 : $lit==0;
 }' "$work"/CLIENT_{VISIBLE,CLOSED}.ppm
 grep -q 'PROBE_DONE' "$work/console"
+grep -q 'CROSSING_OK' "$work/console"
+grep -q "geometry($((1280*120/RCOMP_SCALE_120)), 0, .*Virtual-2" "$work/console"
+grep -q 'xdg_toplevel.*configure(768, 576,' "$work/console"
+cmp "$work/LEFT.ppm" "$work/LEFT_ONLY.ppm"
+cmp "$work/LEFT.ppm" "$work/LEFT_AGAIN.ppm"
+cmp "$work/RIGHT.ppm" "$work/RIGHT_AGAIN.ppm"
+perl -e 'for (@ARGV) {
+	open my $fh, "<", $_ or die "$!";
+	my $size = /RIGHT/ ? "1024 768" : "1280 800";
+	die "head size" unless <$fh> eq "P6\n" && <$fh> eq "$size\n" && <$fh> eq "255\n";
+	local $/;
+	my $rgb=<$fh>;
+	die "blank output" unless ($rgb =~ tr/\x01-\xff//) > 1000;
+}' "$work"/{LEFT,RIGHT}.ppm
 test "$(grep -c 'KMS direct upload_bytes=0' "$work/console")" -eq 2
 grep -q 'KMS DMA-BUF staging' "$work/console"
 perl -e '

@@ -137,7 +137,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	while !state.configured {
 		queue.blocking_dispatch(&mut state)?;
 	}
-	let units = std::env::var("RCOMP_SCALE_120")?.parse::<u32>()?;
+	let units = std::env::var("RCOMP_SCALE_120")?
+		.split(',')
+		.next()
+		.ok_or("missing scale")?
+		.parse::<u32>()?;
 	assert_eq!(state.scale, units);
 	assert_eq!(
 		state.logical,

@@ -1,5 +1,6 @@
-//! Single-output DRM backend. The caller supplies a dedicated seat device.
+//! Multi-output DRM backend. The caller supplies a dedicated seat device.
 mod prime;
+mod routes;
 use crate::{Result, scanout::Scanout, server};
 use drm::{
 	buffer::{Buffer, DrmFourcc},
@@ -30,6 +31,7 @@ impl Device for Card {}
 
 #[derive(PartialEq)]
 struct Output {
+	name: String,
 	scale: crate::scale::Scale,
 	connector: connector::Handle,
 	crtc: crtc::Handle,
@@ -40,6 +42,10 @@ impl Card {
 	fn scale(&self, info: &connector::Info) -> Result<crate::scale::Scale> {
 		use crate::scale::Scale;
 		if let Ok(value) = std::env::var("RCOMP_SCALE_120") {
+			let value = value
+				.split(',')
+				.nth(info.interface_id().saturating_sub(1) as usize)
+				.unwrap_or_else(|| value.split(',').next().unwrap_or_default());
 			let units = value.parse::<u32>()?;
 			if !(120..=480).contains(&units) {
 				return Err("RCOMP_SCALE_120 must be between 120 and 480".into());
@@ -58,7 +64,8 @@ impl Card {
 		}
 		Ok(Scale::profile(panel, &[]))
 	}
-	fn output(&self) -> Result<Option<Output>> {
+	fn outputs(&self) -> Result<Vec<Output>> {
+		let mut candidates = Vec::new();
 		let resources = self.resource_handles()?;
 		for &handle in resources.connectors() {
 			let info = self.get_connector(handle, true)?;
@@ -73,21 +80,37 @@ impl Card {
 			else {
 				continue;
 			};
+			let mut choices = Vec::new();
 			for &encoder in info.encoders() {
 				let mask = self.get_encoder(encoder)?.possible_crtcs();
-				if let Some(&crtc) = resources.filter_crtcs(mask).first() {
-					return Ok(Some(Output {
-						scale: self.scale(&info)?,
-						connector: handle,
-						crtc,
-						mode,
-					}));
+				for crtc in resources.filter_crtcs(mask) {
+					if !choices.contains(&crtc) {
+						choices.push(crtc);
+					}
 				}
 			}
+			let scale = self.scale(&info)?;
+			candidates.push((info.to_string(), scale, handle, mode, choices));
 		}
-		Ok(None)
+		candidates.sort_by_key(|(name, scale, ..)| (scale.0 != 200, name.starts_with("eDP-")));
+		let choices = candidates
+			.iter_mut()
+			.map(|c| std::mem::take(&mut c.4))
+			.collect::<Vec<_>>();
+		Ok(candidates
+			.into_iter()
+			.zip(routes::assign(&choices))
+			.filter_map(|((name, scale, connector, mode, _), crtc)| {
+				Some(Output {
+					name,
+					scale,
+					connector,
+					mode,
+					crtc: crtc?,
+				})
+			})
+			.collect())
 	}
-
 	fn buffer(&self, size: (u32, u32)) -> Result<(DumbBuffer, framebuffer::Handle)> {
 		let buffer = self.create_dumb_buffer(size, DrmFourcc::Xrgb8888, 32)?;
 		let fb = self.add_framebuffer(&buffer, 24, 32)?;
@@ -96,6 +119,7 @@ impl Card {
 }
 
 struct DisplayHead {
+	pending: Option<server::FrameCallbacks>,
 	front: Option<prime::ScanoutBuffer>,
 	retired: Option<prime::ScanoutBuffer>,
 	output: Output,
@@ -105,7 +129,7 @@ struct DisplayHead {
 }
 
 impl DisplayHead {
-	fn enable(card: &Card, output: Output, app: &mut server::App) -> Result<Self> {
+	fn enable(card: &Card, output: Output, app: &mut crate::outputs::Scene) -> Result<Self> {
 		let (w, h) = output.mode.size();
 		let size = (u32::from(w), u32::from(h));
 		app.scale = output.scale;
@@ -119,6 +143,7 @@ impl DisplayHead {
 			pitch,
 		)?;
 		let head = Self {
+			pending: None,
 			front: None,
 			retired: None,
 			output,
@@ -127,11 +152,6 @@ impl DisplayHead {
 			back: 1,
 		};
 		head.restore(card)?;
-		app.set_mode(
-			size.0,
-			size.1,
-			i32::try_from(head.output.mode.vrefresh())? * 1000,
-		);
 		app.dirty = true;
 		eprintln!("KMS active {w}x{h} at {} Hz", head.output.mode.vrefresh());
 		Ok(head)
@@ -166,6 +186,30 @@ impl DisplayHead {
 	}
 }
 
+fn enable(card: &Card, outputs: Vec<Output>, app: &mut server::App) -> Result<Vec<DisplayHead>> {
+	let mut modes = Vec::new();
+	for output in &outputs {
+		let (w, h) = output.mode.size();
+		modes.push((
+			output.name.clone(),
+			smithay::output::Mode {
+				size: (i32::from(w), i32::from(h)).into(),
+				refresh: i32::try_from(output.mode.vrefresh())? * 1000,
+			},
+			output.scale,
+		));
+	}
+	app.arrange(modes);
+	if outputs.is_empty() {
+		eprintln!("KMS waiting for display");
+	}
+	outputs
+		.into_iter()
+		.zip(&mut app.scenes)
+		.map(|(output, scene)| DisplayHead::enable(card, output, scene))
+		.collect()
+}
+
 pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 	let (mut session, notifier) = LibSeatSession::new()?;
 	let mut sessions = EventLoop::<Vec<SessionEvent>>::try_new()?;
@@ -190,14 +234,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 	smithay::wayland::viewporter::ViewporterState::new::<server::App>(&app.dh);
 	app.dmabuf
 		.create_global::<server::App>(&app.dh, [crate::direct::FORMAT]);
-	let mut head = card
-		.output()?
-		.map(|output| DisplayHead::enable(&card, output, &mut app))
-		.transpose()?;
-	if head.is_none() {
-		app.resize(800, 600);
-		eprintln!("KMS waiting for display");
-	}
+	let mut heads = enable(&card, card.outputs()?, &mut app)?;
 	let mut size = app.output_size();
 	println!(
 		"WAYLAND_DISPLAY={}",
@@ -208,7 +245,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 	);
 	// Initial device notifications can already be queued before the first poll.
 	crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
-	let mut pending: Option<server::FrameCallbacks> = None;
+
 	let start = Instant::now();
 	let stats = std::env::var_os("RCOMP_FRAME_STATS").is_some();
 	loop {
@@ -250,7 +287,9 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 						crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
 						resumed = true;
 						active = true;
-						app.dirty = true;
+						for scene in &mut app.scenes {
+							scene.dirty = true;
+						}
 						eprintln!("session resumed");
 					}
 					_ => {}
@@ -268,32 +307,32 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 			}
 		}
 		if active && (changed || resumed) {
-			let next = card.output()?;
-			let replace = head.as_ref().map(|h| &h.output) != next.as_ref();
-			if replace {
-				if let Some(old) = head.take() {
-					old.disable(&card)?;
+			let next = card.outputs()?;
+			let replace = heads.iter().map(|h| &h.output).ne(next.iter());
+			if replace || resumed {
+				let mut drain = false;
+				for head in &mut heads {
+					if !replace {
+						head.restore(&card)?;
+						head.retire(&card)?;
+					}
+					if let Some(callbacks) = head.pending.take() {
+						callbacks.complete(start.elapsed().as_millis() as u32);
+						drain = true;
+					}
 				}
-				if let Some(output) = next {
-					head = Some(DisplayHead::enable(&card, output, &mut app)?);
+				if replace {
+					for head in heads.drain(..) {
+						head.disable(&card)?;
+					}
+					heads = enable(&card, next, &mut app)?;
 					size = app.output_size();
-				} else {
-					eprintln!("KMS waiting for display");
 				}
-			} else if resumed && let Some(current) = &head {
-				current.restore(&card)?;
-			}
-			if (replace || resumed)
-				&& let Some(callbacks) = pending.take()
-			{
-				if let Some(current) = &mut head {
-					current.retire(&card)?;
+				if drain {
+					let mut card_fd = [PollFd::new(&card, PollFlags::IN)];
+					poll(&mut card_fd, Some(&rustix::event::Timespec::default()))?;
+					ready[0] = card_fd[0].revents();
 				}
-				callbacks.complete(start.elapsed().as_millis() as u32);
-				// Drain the previous mode's flip before submitting another frame.
-				let mut card_fd = [PollFd::new(&card, PollFlags::IN)];
-				poll(&mut card_fd, Some(&rustix::event::Timespec::default()))?;
-				ready[0] = card_fd[0].revents();
 			}
 		}
 		if ready[0].intersects(PollFlags::ERR | PollFlags::HUP) {
@@ -302,12 +341,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 		if active && ready[0].contains(PollFlags::IN) {
 			for event in card.receive_events()? {
 				if let Event::PageFlip(flip) = event
-					&& head.as_ref().is_some_and(|h| flip.crtc == h.output.crtc)
-					&& let Some(callbacks) = pending.take()
+					&& let Some(head) = heads.iter_mut().find(|h| h.output.crtc == flip.crtc)
+					&& let Some(callbacks) = head.pending.take()
 				{
-					if let Some(current) = &mut head {
-						current.retire(&card)?;
-					}
+					head.retire(&card)?;
 					callbacks.complete(start.elapsed().as_millis() as u32);
 					if stats {
 						eprintln!("KMS flip complete sequence={}", flip.frame);
@@ -326,14 +363,14 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 			crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
 		}
 		display.flush_clients()?;
-		if active
-			&& app.dirty
-			&& pending.is_none()
-			&& let Some(head) = &mut head
-		{
-			head.submit(&card, &mut app, stats)?;
-			pending = Some(app.take_callbacks());
-			app.dirty = false;
+		if active {
+			for (head, scene) in heads.iter_mut().zip(&mut app.scenes) {
+				if scene.dirty && head.pending.is_none() {
+					head.submit(&card, scene, stats)?;
+					head.pending = Some(scene.callbacks());
+					scene.dirty = false;
+				}
+			}
 		}
 	}
 }

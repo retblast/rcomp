@@ -138,8 +138,8 @@ pub fn dispatch(
 				let (x, y) = app.pointer_position();
 				app.pointer_motion(
 					Some(clamp(
-						x + e.dx() / app.scale.factor(),
-						y + e.dy() / app.scale.factor(),
+						x + e.dx() / app.at_x(x).scale.factor(),
+						y + e.dy() / app.at_x(x).scale.factor(),
 						size,
 					)),
 					e.time(),

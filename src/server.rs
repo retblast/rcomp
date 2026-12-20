@@ -50,8 +50,9 @@ impl XdgShellHandler for App {
 	}
 
 	fn new_toplevel(&mut self, surface: ToplevelSurface) {
+		let size = self.scenes[self.scene_index(surface.wl_surface())].size;
 		surface.with_pending_state(|state| {
-			state.size = Some(self.size.into());
+			state.size = Some(size.into());
 			state.states.set(xdg_toplevel::State::Activated);
 		});
 		surface.send_configure();
@@ -133,12 +134,12 @@ impl SeatHandler for App {
 	}
 }
 
-use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+use smithay::output::Mode;
 impl smithay::wayland::output::OutputHandler for App {}
 smithay::delegate_output!(App);
 pub struct App {
-	pub scale: crate::scale::Scale,
-	pub direct: Option<std::rc::Rc<crate::direct::Frame>>,
+	pub parked: Vec<crate::outputs::Parked>,
+	pub scenes: Vec<crate::outputs::Scene>,
 	pub standalone: bool,
 	layouts: crate::keyboard::Layouts,
 	intercepted_vts: u16,
@@ -146,32 +147,19 @@ pub struct App {
 	pub relay: Option<crate::relay::Relay>,
 	pub dmabuf: smithay::wayland::dmabuf::DmabufState,
 	pub dh: wayland_server::DisplayHandle,
-	output: Output,
 	compositor_state: CompositorState,
 	xdg_shell_state: XdgShellState,
 	shm_state: ShmState,
 	seat_state: SeatState<Self>,
 	data_device_state: DataDeviceState,
 
-	seat: Seat<Self>,
-	size: (i32, i32),
-	pub dirty: bool,
-	pub(crate) mapped: Option<WlSurface>,
-	pub frame: Option<(u32, u32, Vec<u8>)>,
+	pub(crate) seat: Seat<Self>,
 }
 pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 	let display: Display<App> = Display::new()?;
 	let dh = display.handle();
-	let output = Output::new(
-		"nested-0".into(),
-		PhysicalProperties {
-			size: (0, 0).into(),
-			subpixel: Subpixel::Unknown,
-			make: "rcomp".into(),
-			model: "nested".into(),
-		},
-	);
-	output.create_global::<App>(&dh);
+	let scenes = vec![crate::outputs::Scene::new(&dh, "nested-0")];
+	smithay::wayland::output::OutputManagerState::new_with_xdg_output::<App>(&dh);
 
 	let compositor_state = CompositorState::new::<App>(&dh);
 	let shm_state = ShmState::new::<App>(&dh, vec![]);
@@ -180,26 +168,21 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 
 	let mut state = {
 		App {
+			parked: Vec::new(),
+			scenes,
 			compositor_state,
 			xdg_shell_state: XdgShellState::new::<App>(&dh),
 			shm_state,
 			seat_state,
 			data_device_state: DataDeviceState::new::<App>(&dh),
 			seat,
-			dirty: false,
 			scroll: Default::default(),
 			intercepted_vts: 0,
 			layouts: Default::default(),
-			direct: None,
 			standalone: false,
-			scale: crate::scale::Scale::ONE,
-			mapped: None,
 			relay: None,
 			dmabuf: smithay::wayland::dmabuf::DmabufState::new(),
 			dh: dh.clone(),
-			size: (800, 600),
-			output,
-			frame: None,
 		}
 	};
 	state.seat.add_keyboard(
@@ -221,7 +204,7 @@ impl FrameCallbacks {
 			callback.done(time);
 		}
 	}
-	fn collect(&mut self, surface: &wl_surface::WlSurface) {
+	pub(crate) fn collect(&mut self, surface: &wl_surface::WlSurface) {
 		with_surface_tree_downward(
 			surface,
 			(),
@@ -259,21 +242,32 @@ delegate_data_device!(App);
 
 impl App {
 	fn unmap(&mut self, surface: &WlSurface) {
-		if self.mapped.as_ref() != Some(surface) {
+		self.parked.retain(|p| p.surface != *surface);
+		let i = self.scene_index(surface);
+		if self.scenes[i].mapped.as_ref() != Some(surface) {
 			return;
 		}
-		self.mapped = None;
-		self.direct = None;
-		self.frame = None;
-		self.dirty = true;
+		self.scenes[i].output.leave(surface);
+		self.scenes[i].mapped = None;
+		self.scenes[i].direct = None;
+		self.scenes[i].frame = None;
+		self.scenes[i].dirty = true;
+		if self.standalone && !self.parked.is_empty() {
+			self.restore_windows();
+			self.configure_windows();
+		}
 		if let Some(r) = &mut self.relay {
 			r.hide()
 		}
-		if let Some(k) = self.seat.get_keyboard() {
-			k.set_focus(self, None, SERIAL_COUNTER.next_serial());
+		if let Some(k) = self.seat.get_keyboard()
+			&& k.current_focus().as_ref() == Some(surface)
+		{
+			let next = self.scenes.iter().find_map(|s| s.mapped.clone());
+			k.set_focus(self, next, SERIAL_COUNTER.next_serial());
 		}
 	}
 	fn attach(&mut self, surface: &WlSurface) {
+		let i = self.scene_index(surface);
 		let (buffer, damage, plain) = with_states(surface, |s| {
 			let mut cached = s.cached_state.get::<SurfaceAttributes>();
 			let current = cached.current();
@@ -288,8 +282,8 @@ impl App {
 		let Some(BufferAssignment::NewBuffer(buffer)) = buffer else {
 			if matches!(buffer, Some(BufferAssignment::Removed)) {
 				self.unmap(surface);
-			} else if self.mapped.as_ref() == Some(surface) {
-				self.dirty = true;
+			} else if self.scenes[i].mapped.as_ref() == Some(surface) {
+				self.scenes[i].dirty = true;
 			}
 			return;
 		};
@@ -299,106 +293,73 @@ impl App {
 			.iter()
 			.any(|t| t.wl_surface() == surface);
 		if top {
-			self.output.enter(surface);
-			self.dirty = true;
-			if self.mapped.as_ref() != Some(surface) {
-				self.mapped = Some(surface.clone());
+			if let Some(hidden) = self.parked.iter_mut().find(|p| p.surface == *surface) {
+				hidden.direct = crate::direct::Frame::attach(&buffer, plain, &hidden.direct);
+				if hidden.direct.is_none() {
+					hidden.frame = copy_shm(&buffer, hidden.frame.take());
+					buffer.release();
+				} else {
+					hidden.frame = None;
+				}
+				return;
+			}
+			self.scenes[i].output.enter(surface);
+			self.scenes[i].dirty = true;
+			if self.scenes[i].mapped.as_ref() != Some(surface) {
+				if self.standalone
+					&& let Some(old) = self.scenes[i].park()
+				{
+					self.parked.push(old);
+				}
+				self.scenes[i].mapped = Some(surface.clone());
+				self.scenes[i].scale.notify(surface);
 				if let Some(k) = self.seat.get_keyboard() {
 					k.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
 				}
 			}
 			if let Some(r) = &mut self.relay {
 				if r.show(&buffer, &damage, plain) {
-					self.dirty = false;
-					self.frame = None;
+					self.scenes[i].dirty = false;
+					self.scenes[i].frame = None;
 					return;
 				}
 				r.hide();
 			}
 			if self.standalone {
-				self.direct = crate::direct::Frame::attach(&buffer, plain, &self.direct);
-				if self.direct.is_some() {
-					self.frame = None;
+				self.scenes[i].direct =
+					crate::direct::Frame::attach(&buffer, plain, &self.scenes[i].direct);
+				if self.scenes[i].direct.is_some() {
+					self.scenes[i].frame = None;
 					return;
 				}
 			}
-			self.frame = smithay::wayland::shm::with_buffer_contents(&buffer, |ptr, len, d| {
-				let (w, h, stride, start) = (
-					usize::try_from(d.width).ok()?,
-					usize::try_from(d.height).ok()?,
-					usize::try_from(d.stride).ok()?,
-					usize::try_from(d.offset).ok()?,
-				);
-				let row = w.checked_mul(4)?;
-				if !valid(w, h, stride, start, len) {
-					return None;
-				}
-				let mut data = self
-					.frame
-					.take()
-					.map(|(_, _, data)| data)
-					.unwrap_or_default();
-				data.resize(row * h, 0);
-				for (i, dst) in data.chunks_exact_mut(row).enumerate() {
-					// SAFETY: valid bounds every row inside the pool. Copy within Smithay's
-					// guarded mapping callback without creating a slice into client memory.
-					unsafe {
-						std::ptr::copy_nonoverlapping(
-							ptr.add(start + i * stride),
-							dst.as_mut_ptr(),
-							row,
-						)
-					}
-				}
-				Some((w as u32, h as u32, data))
-			})
-			.ok()
-			.flatten();
+			self.scenes[i].frame = copy_shm(&buffer, self.scenes[i].frame.take());
 		}
 		buffer.release();
 	}
-	pub fn output_size(&self) -> (u32, u32) {
-		(self.size.0 as u32, self.size.1 as u32)
-	}
 	pub fn resize(&mut self, w: u32, h: u32) {
-		self.set_mode(w, h, 60000)
-	}
-	pub fn set_mode(&mut self, w: u32, h: u32, refresh: i32) {
-		self.size = (self.scale.logical(w), self.scale.logical(h));
-		let mode = Mode {
-			size: (w as i32, h as i32).into(),
-			refresh,
-		};
-		let old = self.output.current_mode();
-		self.output.change_current_state(
-			Some(mode),
-			None,
-			Some(smithay::output::Scale::Fractional(self.scale.factor())),
-			None,
+		self.scenes[0].configure(
+			Mode {
+				size: (w as i32, h as i32).into(),
+				refresh: 60000,
+			},
+			crate::scale::Scale::ONE,
+			0,
 		);
-		self.output.set_preferred(mode);
-		if let Some(old) = old
-			&& old != mode
-		{
-			self.output.delete_mode(old);
-		}
+		self.configure_windows();
+	}
+	pub(crate) fn configure_windows(&self) {
 		for t in self.xdg_shell_state.toplevel_surfaces() {
-			if self.standalone {
-				self.scale.notify(t.wl_surface());
+			if self.parked.iter().any(|p| p.surface == *t.wl_surface()) {
+				continue;
 			}
-			t.with_pending_state(|s| s.size = Some(self.size.into()));
+			let size = self.scenes[self.scene_index(t.wl_surface())].size;
+			t.with_pending_state(|s| s.size = Some(size.into()));
 			t.send_pending_configure();
 		}
 	}
-	pub fn take_callbacks(&self) -> FrameCallbacks {
-		let mut callbacks = FrameCallbacks::default();
-		for t in self.xdg_shell_state.toplevel_surfaces() {
-			callbacks.collect(t.wl_surface());
-		}
-		callbacks
-	}
 	pub fn done(&self, time: u32) {
-		self.take_callbacks().complete(time)
+		self.scenes[0].callbacks().complete(time)
 	}
 	/// Consume both edges of a stand-alone VT shortcut, even if modifiers
 	/// are released before the function key.
@@ -488,9 +449,21 @@ impl App {
 		let Some(p) = self.seat.get_pointer() else {
 			return;
 		};
-		let focus = position
-			.and_then(|_| self.mapped.clone())
-			.map(|s| (s, (0., 0.).into()));
+		let position = position.map(|(x, y)| (x, y.min(f64::from(self.at_x(x).size.1 - 1))));
+		let focus = position.and_then(|(x, _)| {
+			let scene = self.at_x(x);
+			scene
+				.mapped
+				.clone()
+				.map(|s| (s, (f64::from(scene.output.current_location().x), 0.).into()))
+		});
+		if self.standalone
+			&& let Some(k) = self.seat.get_keyboard()
+			&& let Some((surface, _)) = &focus
+			&& k.current_focus().as_ref() != Some(surface)
+		{
+			k.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
+		}
 		let location = position
 			.map(Into::into)
 			.unwrap_or_else(|| p.current_location());
@@ -578,4 +551,34 @@ impl App {
 			_ => {}
 		}
 	}
+}
+
+fn copy_shm(
+	buffer: &wl_buffer::WlBuffer,
+	previous: Option<(u32, u32, Vec<u8>)>,
+) -> Option<(u32, u32, Vec<u8>)> {
+	smithay::wayland::shm::with_buffer_contents(buffer, |ptr, len, d| {
+		let (w, h, stride, start) = (
+			usize::try_from(d.width).ok()?,
+			usize::try_from(d.height).ok()?,
+			usize::try_from(d.stride).ok()?,
+			usize::try_from(d.offset).ok()?,
+		);
+		let row = w.checked_mul(4)?;
+		if !valid(w, h, stride, start, len) {
+			return None;
+		}
+		let mut data = previous.map(|(_, _, data)| data).unwrap_or_default();
+		data.resize(row * h, 0);
+		for (i, dst) in data.chunks_exact_mut(row).enumerate() {
+			// SAFETY: valid bounds every row inside the pool. Copy within Smithay's
+			// guarded mapping callback without creating a slice into client memory.
+			unsafe {
+				std::ptr::copy_nonoverlapping(ptr.add(start + i * stride), dst.as_mut_ptr(), row)
+			}
+		}
+		Some((w as u32, h as u32, data))
+	})
+	.ok()
+	.flatten()
 }

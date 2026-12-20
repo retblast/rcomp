@@ -3,6 +3,7 @@ mod devices;
 mod direct;
 mod keyboard;
 mod kms;
+mod outputs;
 mod relay;
 mod renderer;
 mod scale;
@@ -74,7 +75,7 @@ impl ApplicationHandler for Desktop {
 				self.app.resize(s.width, s.height);
 				g.window.request_redraw();
 			}
-			WindowEvent::RedrawRequested => match g.draw(self.app.frame.as_ref()) {
+			WindowEvent::RedrawRequested => match g.draw(self.app.scenes[0].frame.as_ref()) {
 				Ok(true) => self.app.done(time),
 				Ok(false) => g.window.request_redraw(),
 				Err(e) => {
@@ -134,10 +135,10 @@ fn main() -> Result<()> {
 			desktop.app.done(desktop.start.elapsed().as_millis() as u32)
 		}
 		display.flush_clients()?;
-		if desktop.app.dirty
+		if desktop.app.scenes[0].dirty
 			&& let Some(g) = &desktop.gpu
 		{
-			desktop.app.dirty = false;
+			desktop.app.scenes[0].dirty = false;
 			g.window.request_redraw();
 			continue;
 		}

@@ -62,11 +62,11 @@ IFS= read -r line
 		}
 		display.dispatch_clients(&mut app)?;
 		let time = start.elapsed().as_millis() as u32;
-		if app.dirty {
-			app.dirty = false;
+		if app.scenes[0].dirty {
+			app.scenes[0].dirty = false;
 			app.done(time);
 		}
-		let size = app.frame.as_ref().map(|(w, h, _)| (*w, *h));
+		let size = app.scenes[0].frame.as_ref().map(|(w, h, _)| (*w, *h));
 		match step {
 			0 if size == Some((800, 600)) && root.join("before").exists() => {
 				for code in [30, 48, 46, 39] {
@@ -159,7 +159,7 @@ fn check_pointer(app: &mut super::App, time: u32) -> Result<()> {
 		},
 		time,
 	);
-	assert_eq!(pointer.current_focus(), app.mapped);
+	assert_eq!(pointer.current_focus(), app.scenes[0].mapped);
 	for state in [ElementState::Pressed, ElementState::Released] {
 		app.input(
 			&WindowEvent::MouseInput {

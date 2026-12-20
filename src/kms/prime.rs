@@ -1,6 +1,6 @@
 //! Hold the client buffer until the replacement page flip has completed.
 use super::{Card, DisplayHead};
-use crate::{Result, direct::Frame, server::App};
+use crate::{Result, direct::Frame, outputs::Scene};
 use drm::{
 	buffer::{self, Buffer, DrmFourcc},
 	control::{Device, PageFlipFlags, framebuffer},
@@ -49,7 +49,7 @@ impl DisplayHead {
 		})
 	}
 
-	pub(super) fn submit(&mut self, card: &Card, app: &mut App, stats: bool) -> Result<()> {
+	pub(super) fn submit(&mut self, card: &Card, app: &mut Scene, stats: bool) -> Result<()> {
 		if let Some(frame) = &app.direct {
 			let (w, h) = self.output.mode.size();
 			if frame.plain

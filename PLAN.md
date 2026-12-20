@@ -1,6 +1,6 @@
 # rcomp Architecture and Roadmap
 
-Status: nested single-window prototype and experimental standalone KMS output. Phases 0 through 2 are in progress. The v0.5 target is a full workday on the standalone desktop.
+Status: nested single-window prototype and experimental standalone multi-output KMS backend. Phases 0 through 2 are in progress. The v0.5 target is a full workday on the standalone desktop.
 
 ## 1. Goal
 
@@ -163,9 +163,10 @@ The guest must report two completed page flips. Diagnostics and captures
 are under `target/kms.*`.
 
 Only use `rcomp --drm DEVICE [--input EVENT_DEVICE]...` in a disposable VM during this phase. The session manager grants access to
-DRM and input devices through libseat. The backend picks a connected output and preferred mode,
-uses two XRGB framebuffers, and completes the callbacks for each submitted
-frame on its flip event. The Vulkan staging path reads back pixels and copies
+DRM and input devices through libseat. The backend assigns distinct compatible
+display controllers to connected outputs. Each uses its preferred mode, two
+XRGB staging buffers and an independent page flip queue. A flip completes the
+callbacks for that output. The Vulkan staging path reads back pixels and copies
 rows into the display buffer. It prioritizes compatibility during bring-up.
 
 The standalone backend advertises linear XRGB8888 DMA-BUFs. It accepts a
@@ -220,7 +221,12 @@ missed the inactive key, received the next key, and retained identical pixels
 after resume. The nested backend leaves VT control to the host.
 
 The standalone backend listens for DRM changes through udev and probes the
-card again on session resume. It drives one compatible connector at a time.
+card again on session resume. Outputs form a horizontal row in logical
+coordinates, with the external 5/3 display first and the laptop on the right.
+Each output can show one toplevel. New windows fill empty outputs first.
+When all outputs are occupied, displaced windows retain their buffers until
+an output becomes available. A returning connector gets its own window first.
+The current implementation rebuilds all scanout buffers on topology changes.
 With no connected display at startup it publishes an 800×600 logical output.
 On disconnect it keeps the last logical size and client image, releases both
 scanout buffers and waits for a display. It does not run a frame timer while
@@ -228,5 +234,12 @@ disconnected. The VM forces the virtual connector off at startup and again
 with a client mapped. It sends synthetic DRM change events and compares the
 restored screen capture with the original.
 
-Physical seat access, logind, physical cable hotplug, simultaneous outputs,
-mixed-scale desktop layout, Vulkan DMA-BUF image import and HDR remain open.
+The VM also enables a second connector with a 1024×768 mode at 4/3 scale.
+It checks the output origin and client configure size, captures both displays,
+moves the pointer both ways and checks keyboard focus. It then removes
+the second display and compares the images after reconnection.
+For these tests, comma-separated `RCOMP_SCALE_120` values select scales by
+one-based DRM interface number. A single value applies to all connectors.
+
+Physical seat access, logind, physical cable hotplug, multiple windows on
+one output, Vulkan DMA-BUF image import and HDR remain open.
