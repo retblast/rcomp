@@ -133,6 +133,7 @@ impl App {
 		}
 		self.restore_windows();
 		self.configure_windows();
+		self.refresh_pointer();
 		if let Some(keyboard) = self.seat.get_keyboard()
 			&& let Some(focus) = keyboard.current_focus()
 			&& !self
@@ -209,6 +210,7 @@ impl App {
 			}
 			scene.show(next);
 			self.configure_windows();
+			self.refresh_pointer();
 			current
 		} else {
 			let Some(other) = (1..self.scenes.len())

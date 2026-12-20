@@ -315,6 +315,7 @@ impl App {
 			self.restore_windows();
 			self.configure_windows();
 		}
+		self.refresh_pointer();
 		if let Some(r) = &mut self.relay {
 			r.hide()
 		}
@@ -370,6 +371,7 @@ impl App {
 				}
 				self.scenes[i].mapped = Some(surface.clone());
 				self.scenes[i].scale.notify(surface);
+				self.refresh_pointer();
 				if let Some(k) = self.seat.get_keyboard() {
 					k.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
 				}
@@ -511,6 +513,23 @@ mod terminal_test;
 
 impl App {
 	pub fn pointer_motion(&mut self, position: Option<(f64, f64)>, time: u32) {
+		self.route_pointer(position, time, true);
+	}
+
+	// Scene changes can move a window under a stationary pointer. Preserve
+	// keyboard focus on other outputs and let Smithay handle active grabs.
+	pub fn refresh_pointer(&mut self) {
+		if !self.standalone {
+			return;
+		}
+		let (x, y) = self.pointer_position();
+		let x = x.min(f64::from(self.output_size().0.saturating_sub(1)));
+		let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+		let time = (now.tv_sec * 1000 + now.tv_nsec / 1_000_000) as u32;
+		self.route_pointer(Some((x, y)), time, false);
+	}
+
+	fn route_pointer(&mut self, position: Option<(f64, f64)>, time: u32, follow: bool) {
 		use smithay::input::pointer::MotionEvent;
 		let Some(p) = self.seat.get_pointer() else {
 			return;
@@ -524,7 +543,7 @@ impl App {
 				.map(|s| (s, (f64::from(scene.output.current_location().x), 0.).into()))
 		});
 		if self.standalone
-			&& let Some(k) = self.seat.get_keyboard()
+			&& follow && let Some(k) = self.seat.get_keyboard()
 			&& let Some((surface, _)) = &focus
 			&& k.current_focus().as_ref() != Some(surface)
 		{

@@ -166,10 +166,14 @@ for i in $(seq 1 80); do grep -qs 'wl_keyboard.*enter(' /run/launched && break; 
 grep -q 'wl_keyboard.*enter(' /run/launched
 sleep .5
 echo SECOND_WINDOW
+for i in $(seq 1 50); do grep -q "wl_pointer.*button(.*, 272, 0)" /run/launched && break; sleep .05; done
+grep -q "wl_pointer.*button(.*, 272, 0)" /run/launched
 for i in $(seq 1 60); do grep -q 'wl_keyboard.*leave(' /run/launched && break; sleep .1; done
 grep -q 'wl_keyboard.*leave(' /run/launched
 sleep .5
 echo FIRST_AGAIN
+for i in $(seq 1 50); do grep -q "wl_pointer.*button(.*, 272, 0)" /run/base && break; sleep .05; done
+grep -q "wl_pointer.*button(.*, 272, 0)" /run/base
 for i in $(seq 1 60); do [ "$(grep -c 'wl_keyboard.*enter(' /run/launched)" -ge 2 ] && break; sleep .1; done
 [ "$(grep -c 'wl_keyboard.*enter(' /run/launched)" -ge 2 ]
 sleep .5
@@ -180,6 +184,12 @@ if grep -Eq 'wl_keyboard.*\.key\(.*, (15|16|88), [01]\)' /run/launched /run/base
 kill -0 "$client"
 sleep .5
 echo AFTER_CLOSE
+sleep .4
+for trace in base launched; do
+  [ "$(grep -c "wl_pointer.*\.button(.*, 272, 1)" /run/$trace)" -eq 2 ] || { tail -30 /run/$trace; exit 1; }
+  [ "$(grep -c "wl_pointer.*\.button(.*, 272, 0)" /run/$trace)" -eq 2 ]
+done
+echo STATIONARY_CLICKS_OK
 for i in $(seq 1 50); do test -s /run/launcher-request && break; sleep .1; done
 grep -qx 'rcomp-0 launcher' /run/launcher-request
 echo LAUNCHER_OK
@@ -275,6 +285,10 @@ echo "Guest diagnostics in $work"
 						fi
 						if [[ $state == BOTH_RESTORED ]]; then echo "screendump LEFT_AGAIN.ppm gpu 0"; echo "screendump RIGHT_AGAIN.ppm gpu 1"; break; fi
 						echo "screendump $state.ppm"
+						case "$state" in
+							SECOND_WINDOW|FIRST_AGAIN|SECOND_AGAIN|AFTER_CLOSE)
+								echo "mouse_button 1"; sleep .08; echo "mouse_button 0"; sleep .08 ;;
+						esac
 						if [[ $state == SECOND_WINDOW || $state == FIRST_AGAIN ]]; then echo "sendkey alt-tab"; fi
 						if [[ $state == SECOND_AGAIN ]]; then echo "sendkey meta_l-q"; fi
 						if [[ $state == AFTER_CLOSE ]]; then echo "sendkey meta_l-spc"; fi
@@ -328,6 +342,7 @@ for my $file (@ARGV) {
 }' "$work"/CLIENT_{VISIBLE,CLOSED}.ppm
 grep -q 'PROBE_DONE' "$work/console"
 grep -q 'CROSSING_OK' "$work/console"
+grep -q STATIONARY_CLICKS_OK "$work/console"
 grep -q 'LAUNCHER_OK' "$work/console"
 grep -q "geometry($((1280*120/RCOMP_SCALE_120)), 0, .*Virtual-2" "$work/console"
 grep -q 'xdg_toplevel.*configure(768, 576,' "$work/console"

@@ -285,5 +285,7 @@ The following bindings apply in standalone sessions.
 The terminal test launches RTerm through Super+Return, checks both fullscreen
 configures and closes it through Super+Q. The VM uses a fixed-color Wayland client
 as the F12 fixture and checks captures across two Alt+Tab switches and close.
+The VM clicks without moving the pointer after launch, both switches and close.
+It checks each client for two button presses and two releases.
 It uses a stub to verify the RShell command and socket. Running RShell itself
 and testing the hardware controls still require a complete session.
