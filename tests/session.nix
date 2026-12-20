@@ -1,0 +1,87 @@
+# Test the installed display-manager entry without opening a seat.
+{
+  pkgs ? import <nixpkgs> { },
+}:
+
+let
+  fallback = pkgs.writeTextFile {
+    name = "existing-session";
+    destination = "/share/wayland-sessions/existing.desktop";
+    passthru.providedSessions = [ "existing" ];
+    text = ''
+      [Desktop Entry]
+      Name=Existing
+      Type=Application
+      Exec=/bin/false
+    '';
+  };
+  evaluate =
+    settings:
+    (import <nixpkgs/nixos/lib/eval-config.nix> {
+      inherit pkgs;
+      modules = [
+        ../nixos-module.nix
+        {
+          programs.rcomp = settings;
+          services.displayManager = {
+            sddm.enable = true;
+            sessionPackages = [ fallback ];
+            defaultSession = "existing";
+          };
+          system.stateVersion = "25.11";
+        }
+      ];
+    }).config;
+  shell = pkgs.writeShellScriptBin "rshell" "exit 0";
+  terminal = pkgs.writeShellScriptBin "rterm" "exit 0";
+  compositor = pkgs.writeShellScriptBin "rcomp" ''
+    set -eu
+    test "$XDG_CURRENT_DESKTOP" = rcomp
+    test "$XDG_SESSION_TYPE" = wayland
+    test "$RCOMP_TERMINAL" = ${terminal}/bin/rterm
+    test "$(command -v rshell)" = ${shell}/bin/rshell
+    test "$(command -v rterm)" = ${terminal}/bin/rterm
+    for program in playerctl pamixer brightnessctl; do
+      command -v "$program" >/dev/null
+    done
+    test "$#" = 3
+    test "$1" = --drm
+    test "$2" = "$EXPECTED_CARD"
+    test "$3" = --rshell
+    echo session-ok
+  '';
+  settings = {
+    enable = true;
+    package = compositor;
+    shellPackage = shell;
+    terminalPackage = terminal;
+  };
+  disabled = evaluate { };
+  enabled = evaluate settings;
+  custom = evaluate (settings // { drmDevice = "/dev/dri/by-path/test card"; });
+  session =
+    config:
+    "${config.services.displayManager.sessionData.desktops}/share/wayland-sessions/rcomp.desktop";
+in
+assert !(builtins.elem "rcomp" disabled.services.displayManager.sessionData.sessionNames);
+assert builtins.elem "rcomp" enabled.services.displayManager.sessionData.sessionNames;
+assert builtins.elem "existing" enabled.services.displayManager.sessionData.sessionNames;
+assert enabled.services.displayManager.defaultSession == "existing";
+assert enabled.hardware.graphics.enable && enabled.security.polkit.enable;
+assert enabled.xdg.portal.enable && enabled.xdg.portal.wlr.enable;
+pkgs.runCommand "rcomp-session-test"
+  {
+    nativeBuildInputs = [ pkgs.desktop-file-utils ];
+  }
+  ''
+    set -eu
+    check_session() {
+      desktop-file-validate "$1"
+      launcher=$(sed -n 's/^Exec=//p' "$1")
+      test -x "$launcher"
+      env -i PATH=/no-host-tools EXPECTED_CARD="$2" "$launcher" | grep -x session-ok
+    }
+    check_session ${session enabled} auto
+    check_session ${session custom} '/dev/dri/by-path/test card'
+    touch "$out"
+  ''

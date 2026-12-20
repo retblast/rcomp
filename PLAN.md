@@ -144,6 +144,42 @@ RCOMP_BINARY="$(nix-build --no-out-link)/bin/rcomp" RCOMP_TEST_LOCK=1 scripts/te
 The VM supplies its own driver and seat. The installed login session and
 hardware acceptance checks remain separate.
 
+### NixOS session module
+
+For a test configuration, add this repository as a source input with
+`flake = false`. Pass the flake inputs to the NixOS modules with `specialArgs`.
+With RShell and RTerm as separate flake inputs, use the following module.
+
+```nix
+{ inputs, pkgs, ... }:
+let
+  system = pkgs.stdenv.hostPlatform.system;
+in {
+  imports = [ (inputs.rcomp + "/nixos-module.nix") ];
+  programs.rcomp = {
+    enable = true;
+    shellPackage = inputs.rshell.packages.${system}.default;
+    terminalPackage = inputs.rterm.packages.${system}.default;
+  };
+}
+```
+
+If overlays already supply `pkgs.rshell` and `pkgs.rterm`, omit the two
+package overrides. The module adds a Wayland session to an existing display
+manager. It leaves the default session unchanged. It also provides
+`rcomp-session` for a separate test TTY. Set `programs.rcomp.drmDevice` to
+an explicit card path when the primary GPU does not drive the display.
+
+Keep the previous session installed. To roll back, select it at login and
+disable `programs.rcomp.enable` in the next configuration. The module enables
+graphics, polkit, GTK and wlroots portals. Portal activation, screen sharing,
+a real display-manager login, and logout still require integration tests.
+
+Run `nix-build --no-out-link tests/session.nix` for the module test. It
+evaluates NixOS with SDDM, validates the generated desktop entries and
+executes the launchers against test programs with an isolated PATH. It checks
+automatic selection and an explicit card path that contains a space.
+
 ## 7. Traps to Avoid
 
 - Do not write GPU blur shaders before Phase 5. Prove nested rendering, DRM/KMS, and IPC with flat surfaces first.
@@ -355,16 +391,22 @@ a connected display. The shell uses RComp's Wayland socket. A shell exit
 leaves the compositor and application clients running. RComp does not
 restart the shell automatically.
 
-Run `RCOMP_TEST_SESSION=1 scripts/test-kms` with the same dependencies as
-the layer harness below. The VM starts the installed shell, checks its
-command socket, opens the launcher with Super+Space and types a desktop
+Run `RCOMP_TEST_SHELL_START=1 scripts/test-kms` with the layer harness
+dependencies, `dbus-daemon` and `dbus-send`. The VM starts a private
+session bus. It checks one shell launch, the Wayland socket name, the
+command socket and the notification server's GetServerInformation reply.
+It uses the installed shell executable with the guest's software Vulkan
+driver. This check does not establish notification rendering or portal access.
+
+`RCOMP_TEST_SESSION=1 scripts/test-kms` also requires the real bar.
+It opens the launcher with Super+Space and types a desktop
 entry name. Enter starts a Wayland application. The test checks the
 application pixels before and after terminating the shell in the guest.
 The application regains the 36 logical pixels reserved for the bar.
 
-The guest has no session bus. This check does not cover desktop notifications
-over D-Bus or workspace IPC. At 5/3 scale, RShell 0.23.2 requests a centered
-640-pixel bar on a 768-pixel logical output. Full-width placement remains open.
+RShell 0.24.0 responds to ping in the VM but the full session check stops
+before the bar opens. The shell waits for an output snapshot from its
+Hyprland backend. Native RComp output and workspace support remains open.
 
 ### Standalone pointer
 

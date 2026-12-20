@@ -33,7 +33,16 @@ driver=$(sed -n 's/.*"library_path": "\([^"]*\)".*/\1/p' "$icd")
 cp -L "$driver" "$root/lib/libvulkan_lvp.so"
 sed "s|$driver|/lib/libvulkan_lvp.so|" "$icd" > "$root/lvp.json"
 extra_libs=()
-if [[ ${RCOMP_TEST_SESSION:-0} == 1 ]]; then touch "$root/session"; fi
+if [[ ${RCOMP_TEST_SHELL_START:-0} == 1 ]]; then
+ test "${RCOMP_TEST_SESSION:-0}" != 1
+ touch "$root/shell-start"
+fi
+if [[ ${RCOMP_TEST_SESSION:-0} == 1 || -f "$root/shell-start" ]]; then
+ touch "$root/session"
+ cp -L "$(command -v dbus-daemon)" "$root/bin/dbus-daemon"
+ cp -L "$(command -v dbus-send)" "$root/bin/dbus-send"
+ extra_libs+=("$root/bin/dbus-daemon" "$root/bin/dbus-send")
+fi
 if [[ ${RCOMP_TEST_RSHELL:-0} == 1 || -f "$root/session" ]]; then
 shell=$(dirname "$(readlink -f "$(command -v rshell)")")/.rshell-wrapped
 cp "$shell" "$root/bin/rshell-probe"
@@ -106,6 +115,23 @@ echo "$WAYLAND_DISPLAY $*" > /run/launcher-request
 APP
 if test -f /session; then
  chown 0:0 /run
+ echo root:x:0:0:root:/tmp:/bin/sh >/etc/passwd
+ tr -d - </proc/sys/kernel/random/uuid >/etc/machine-id
+ export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/bus
+ cat >/run/session.conf <<'BUS'
+<busconfig>
+ <type>session</type>
+ <listen>unix:path=/run/bus</listen>
+ <auth>EXTERNAL</auth>
+ <policy context="default">
+  <allow send_destination="*"/>
+  <allow receive_sender="*"/>
+  <allow own="*"/>
+ </policy>
+</busconfig>
+BUS
+ dbus-daemon --config-file=/run/session.conf --fork
+ test -S /run/bus
  export FONTCONFIG_FILE=/etc/fonts/fonts.conf WGPU_BACKEND=vulkan XDG_DATA_HOME=/tmp/data
  mkdir -p /dev/shm /tmp/data/applications
  cat >/tmp/data/applications/probe.desktop <<'ENTRY'
@@ -171,6 +197,17 @@ done
 cat /run/log
 if test -f /session; then
  trap 'if [ "$?" != 0 ]; then grep xdg_toplevel /run/launched || true; tail -15 /run/log; tail -15 /run/shell-client; fi; poweroff -f' EXIT
+ for i in $(seq 1 80); do
+  if dbus-send --session --print-reply --dest=org.freedesktop.Notifications \
+   /org/freedesktop/Notifications org.freedesktop.Notifications.GetServerInformation \
+   >/run/notification-info 2>/dev/null; then break; fi
+  sleep .1
+ done
+ grep -qi 'string "rshell"' /run/notification-info
+ test "$(cat /run/shell-starts)" = rcomp-0
+ test "$(rshell-probe ping)" = pong
+ echo SHELL_START_OK
+ if test -f /shell-start; then exit 0; fi
  for i in $(seq 1 100); do
   grep -qs 'KMS panel upload_bytes=' /run/log && break
   sleep .1
@@ -180,8 +217,7 @@ if test -f /session; then
  height=$(((800*120+scale/2)/scale))
  reserved="$width, $((height-36))"
  full="$width, $height"
- test "$(cat /run/shell-starts)" = rcomp-0
- test "$(rshell-probe ping)" = pong
+ grep -q 'KMS panel upload_bytes=' /run/log
  grep -q '"rshell-bar"' /run/shell-client
  echo SHELL_BAR
  for i in $(seq 1 80); do grep -qs opened /run/shell-reply && break; sleep .1; done
@@ -1294,6 +1330,8 @@ fi
 )
 cat "$work/console"
 if [[ -f "$root/session" ]]; then
+ grep -q SHELL_START_OK "$work/console"
+ if [[ -f "$root/shell-start" ]]; then exit 0; fi
  grep -q WINDOWS_OK "$work/console"
  grep -q LAYOUT_OK "$work/console"
  perl -MJSON::PP -e '
