@@ -137,6 +137,8 @@ use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 impl smithay::wayland::output::OutputHandler for App {}
 smithay::delegate_output!(App);
 pub struct App {
+	pub direct: Option<std::rc::Rc<crate::direct::Frame>>,
+	pub standalone: bool,
 	layouts: crate::keyboard::Layouts,
 	intercepted_vts: u16,
 	scroll: crate::scroll::Scroll,
@@ -187,6 +189,8 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 			scroll: Default::default(),
 			intercepted_vts: 0,
 			layouts: Default::default(),
+			direct: None,
+			standalone: false,
 			mapped: None,
 			relay: None,
 			dmabuf: smithay::wayland::dmabuf::DmabufState::new(),
@@ -257,6 +261,7 @@ impl App {
 			return;
 		}
 		self.mapped = None;
+		self.direct = None;
 		self.frame = None;
 		self.dirty = true;
 		if let Some(r) = &mut self.relay {
@@ -307,6 +312,13 @@ impl App {
 					return;
 				}
 				r.hide();
+			}
+			if self.standalone {
+				self.direct = crate::direct::Frame::attach(&buffer, plain, &self.direct);
+				if self.direct.is_some() {
+					self.frame = None;
+					return;
+				}
 			}
 			self.frame = smithay::wayland::shm::with_buffer_contents(&buffer, |ptr, len, d| {
 				let (w, h, stride, start) = (

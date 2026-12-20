@@ -1,0 +1,98 @@
+//! Hold the client buffer until the replacement page flip has completed.
+use super::{Card, DisplayHead};
+use crate::{Result, direct::Frame, server::App};
+use drm::{
+	buffer::{self, Buffer, DrmFourcc},
+	control::{Device, PageFlipFlags, framebuffer},
+};
+use smithay::backend::allocator::Buffer as _;
+use std::rc::Rc;
+
+struct Imported<'a> {
+	frame: &'a Frame,
+	handle: buffer::Handle,
+}
+impl Buffer for Imported<'_> {
+	fn size(&self) -> (u32, u32) {
+		(self.frame.dma.width(), self.frame.dma.height())
+	}
+	fn format(&self) -> DrmFourcc {
+		DrmFourcc::Xrgb8888
+	}
+	fn pitch(&self) -> u32 {
+		self.frame.dma.strides().next().unwrap_or_default()
+	}
+	fn handle(&self) -> buffer::Handle {
+		self.handle
+	}
+}
+
+pub(super) struct ScanoutBuffer {
+	pub fb: framebuffer::Handle,
+	_frame: Rc<Frame>,
+}
+
+impl DisplayHead {
+	fn submit_direct(&self, card: &Card, frame: &Rc<Frame>) -> Result<ScanoutBuffer> {
+		let fd = frame.dma.handles().next().ok_or("missing DMA-BUF plane")?;
+		let handle = card.prime_fd_to_buffer(fd)?;
+		let result = card.add_framebuffer(&Imported { frame, handle }, 24, 32);
+		card.close_buffer(handle)?;
+		let fb = result?;
+		if let Err(error) = card.page_flip(self.output.crtc, fb, PageFlipFlags::EVENT, None) {
+			card.destroy_framebuffer(fb)?;
+			return Err(error.into());
+		}
+		Ok(ScanoutBuffer {
+			fb,
+			_frame: frame.clone(),
+		})
+	}
+
+	pub(super) fn submit(&mut self, card: &Card, app: &mut App, stats: bool) -> Result<()> {
+		if let Some(frame) = &app.direct {
+			let (w, h) = self.output.mode.size();
+			if frame.plain
+				&& frame.dma.width() == u32::from(w)
+				&& frame.dma.height() == u32::from(h)
+			{
+				match self.submit_direct(card, frame) {
+					Ok(next) => {
+						self.retired = self.front.replace(next);
+						if stats {
+							eprintln!("KMS direct upload_bytes=0");
+						}
+						return Ok(());
+					}
+					Err(error) => eprintln!("KMS direct scanout unavailable: {error}"),
+				}
+			}
+			match frame.copy() {
+				Ok(pixels) => app.frame = Some(pixels),
+				Err(error) => eprintln!("DMA-BUF read failed: {error}"),
+			}
+			app.direct = None;
+			if stats {
+				eprintln!("KMS DMA-BUF staging");
+			}
+		}
+		let (buffer, fb) = &mut self.buffers[self.back];
+		let pitch = buffer.pitch() as usize;
+		self.renderer.render(
+			app.frame.as_ref(),
+			card.map_dumb_buffer(buffer)?.as_mut(),
+			pitch,
+		)?;
+		card.page_flip(self.output.crtc, *fb, PageFlipFlags::EVENT, None)?;
+		self.retired = self.front.take();
+		self.back ^= 1;
+		Ok(())
+	}
+
+	pub(super) fn retire(&mut self, card: &Card) -> Result<()> {
+		if let Some(old) = self.retired.take() {
+			card.destroy_framebuffer(old.fb)?;
+		}
+		Ok(())
+	}
+}

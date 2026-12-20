@@ -1,10 +1,10 @@
 //! Single-output DRM backend. The caller supplies a dedicated seat device.
+mod prime;
 use crate::{Result, scanout::Scanout, server};
 use drm::{
 	buffer::{Buffer, DrmFourcc},
 	control::{
-		Device, Event, Mode, ModeTypeFlags, PageFlipFlags, connector, crtc, dumbbuffer::DumbBuffer,
-		framebuffer,
+		Device, Event, Mode, ModeTypeFlags, connector, crtc, dumbbuffer::DumbBuffer, framebuffer,
 	},
 };
 use rustix::event::{PollFd, PollFlags, poll};
@@ -73,6 +73,8 @@ impl Card {
 }
 
 struct DisplayHead {
+	front: Option<prime::ScanoutBuffer>,
+	retired: Option<prime::ScanoutBuffer>,
 	output: Output,
 	renderer: Scanout,
 	buffers: [(DumbBuffer, framebuffer::Handle); 2],
@@ -92,6 +94,8 @@ impl DisplayHead {
 			pitch,
 		)?;
 		let head = Self {
+			front: None,
+			retired: None,
 			output,
 			renderer,
 			buffers,
@@ -111,7 +115,11 @@ impl DisplayHead {
 	fn restore(&self, card: &Card) -> Result<()> {
 		card.set_crtc(
 			self.output.crtc,
-			Some(self.buffers[self.back ^ 1].1),
+			Some(
+				self.front
+					.as_ref()
+					.map_or(self.buffers[self.back ^ 1].1, |front| front.fb),
+			),
 			(0, 0),
 			&[self.output.connector],
 			Some(self.output.mode),
@@ -119,8 +127,12 @@ impl DisplayHead {
 		Ok(())
 	}
 
-	fn disable(self, card: &Card) -> Result<()> {
+	fn disable(mut self, card: &Card) -> Result<()> {
 		card.set_crtc(self.output.crtc, None, (0, 0), &[], None)?;
+		self.retire(card)?;
+		if let Some(front) = self.front.take() {
+			card.destroy_framebuffer(front.fb)?;
+		}
 		for (buffer, fb) in self.buffers {
 			card.destroy_framebuffer(fb)?;
 			card.destroy_dumb_buffer(buffer)?;
@@ -148,6 +160,9 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 		.listen()?;
 	let mut input = crate::devices::open(devices, session.clone())?;
 	let (mut display, mut app, listener) = server::init()?;
+	app.standalone = true;
+	app.dmabuf
+		.create_global::<server::App>(&app.dh, [crate::direct::FORMAT]);
 	let mut head = card
 		.output()?
 		.map(|output| DisplayHead::enable(&card, output, &mut app))
@@ -244,6 +259,9 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 			if (replace || resumed)
 				&& let Some(callbacks) = pending.take()
 			{
+				if let Some(current) = &mut head {
+					current.retire(&card)?;
+				}
 				callbacks.complete(start.elapsed().as_millis() as u32);
 				// Drain the previous mode's flip before submitting another frame.
 				let mut card_fd = [PollFd::new(&card, PollFlags::IN)];
@@ -260,6 +278,9 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 					&& head.as_ref().is_some_and(|h| flip.crtc == h.output.crtc)
 					&& let Some(callbacks) = pending.take()
 				{
+					if let Some(current) = &mut head {
+						current.retire(&card)?;
+					}
 					callbacks.complete(start.elapsed().as_millis() as u32);
 					if stats {
 						eprintln!("KMS flip complete sequence={}", flip.frame);
@@ -283,15 +304,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 			&& pending.is_none()
 			&& let Some(head) = &mut head
 		{
-			let (buffer, fb) = &mut head.buffers[head.back];
-			let pitch = buffer.pitch() as usize;
-			head.renderer.render(
-				app.frame.as_ref(),
-				card.map_dumb_buffer(buffer)?.as_mut(),
-				pitch,
-			)?;
-			card.page_flip(head.output.crtc, *fb, PageFlipFlags::EVENT, None)?;
-			head.back ^= 1;
+			head.submit(&card, &mut app, stats)?;
 			pending = Some(app.take_callbacks());
 			app.dirty = false;
 		}

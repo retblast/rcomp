@@ -154,6 +154,14 @@ impl DmabufHandler for App {
 		&mut self.dmabuf
 	}
 	fn dmabuf_imported(&mut self, _: &DmabufGlobal, d: Dmabuf, n: ImportNotifier) {
+		if self.standalone {
+			if crate::direct::supported(&d) {
+				let _ = n.successful::<App>();
+			} else {
+				n.failed();
+			}
+			return;
+		}
 		let Some(r) = &mut self.relay else {
 			n.failed();
 			return;

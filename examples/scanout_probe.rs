@@ -1,0 +1,171 @@
+//! VM-only test client. Export three virtio dumb buffers to the Wayland server.
+use drm::{
+	buffer::{Buffer, DrmFourcc},
+	control::Device,
+};
+use std::{
+	fs::File,
+	os::fd::{AsFd, BorrowedFd},
+	time::Duration,
+};
+use wayland_client::{
+	Connection, Dispatch, QueueHandle, delegate_noop,
+	globals::{GlobalListContents, registry_queue_init},
+	protocol::{wl_buffer, wl_callback, wl_compositor, wl_registry, wl_surface},
+};
+use wayland_protocols::{
+	wp::linux_dmabuf::zv1::client::{
+		zwp_linux_buffer_params_v1 as params, zwp_linux_dmabuf_v1 as linux,
+	},
+	xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+};
+
+struct Card(File);
+impl AsFd for Card {
+	fn as_fd(&self) -> BorrowedFd<'_> {
+		self.0.as_fd()
+	}
+}
+impl drm::Device for Card {}
+impl Device for Card {}
+
+#[derive(Default)]
+struct State {
+	configured: bool,
+	presented: bool,
+	released: [bool; 3],
+}
+delegate_noop!(State: ignore wl_surface::WlSurface);
+delegate_noop!(State: ignore wl_compositor::WlCompositor);
+delegate_noop!(State: ignore xdg_toplevel::XdgToplevel);
+delegate_noop!(State: ignore linux::ZwpLinuxDmabufV1);
+delegate_noop!(State: ignore params::ZwpLinuxBufferParamsV1);
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+	fn event(
+		_: &mut Self,
+		_: &wl_registry::WlRegistry,
+		_: wl_registry::Event,
+		_: &GlobalListContents,
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+	}
+}
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
+	fn event(
+		_: &mut Self,
+		base: &xdg_wm_base::XdgWmBase,
+		event: xdg_wm_base::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		if let xdg_wm_base::Event::Ping { serial } = event {
+			base.pong(serial);
+		}
+	}
+}
+impl Dispatch<xdg_surface::XdgSurface, ()> for State {
+	fn event(
+		s: &mut Self,
+		surface: &xdg_surface::XdgSurface,
+		event: xdg_surface::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		if let xdg_surface::Event::Configure { serial } = event {
+			surface.ack_configure(serial);
+			s.configured = true;
+		}
+	}
+}
+impl Dispatch<wl_buffer::WlBuffer, usize> for State {
+	fn event(
+		s: &mut Self,
+		_: &wl_buffer::WlBuffer,
+		_: wl_buffer::Event,
+		index: &usize,
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		s.released[*index] = true;
+	}
+}
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+	fn event(
+		s: &mut Self,
+		_: &wl_callback::WlCallback,
+		_: wl_callback::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		s.presented = true;
+	}
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+	let card = Card(
+		File::options()
+			.read(true)
+			.write(true)
+			.open("/dev/dri/card0")?,
+	);
+	let conn = Connection::connect_to_env()?;
+	let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
+	let q = &queue.handle();
+	let mut state = State::default();
+	let compositor: wl_compositor::WlCompositor = globals.bind(q, 4..=4, ())?;
+	let shell: xdg_wm_base::XdgWmBase = globals.bind(q, 1..=1, ())?;
+	let dma: linux::ZwpLinuxDmabufV1 = globals.bind(q, 3..=3, ())?;
+	let surface = compositor.create_surface(q, ());
+	let xdg = shell.get_xdg_surface(&surface, q, ());
+	let _top = xdg.get_toplevel(q, ());
+	surface.commit();
+	while !state.configured {
+		queue.blocking_dispatch(&mut state)?;
+	}
+	for (index, (w, h, color)) in [
+		(1280, 800, [0x56, 0x34, 0x12, 0xff]),
+		(1280, 800, [0xab, 0xcd, 0xef, 0xff]),
+		(200, 100, [0x21, 0x43, 0x65, 0xff]),
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let mut dumb = card.create_dumb_buffer((w, h), DrmFourcc::Xrgb8888, 32)?;
+		let pitch = dumb.pitch();
+		{
+			let mut map = card.map_dumb_buffer(&mut dumb)?;
+			for pixel in map.as_mut().as_chunks_mut::<4>().0 {
+				pixel.copy_from_slice(&color);
+			}
+		}
+		let fd = card.buffer_to_prime_fd(dumb.handle(), 0)?;
+		let p = dma.create_params(q, ());
+		p.add(fd.as_fd(), 0, 0, pitch, 0, 0);
+		let buffer = p.create_immed(
+			w as i32,
+			h as i32,
+			DrmFourcc::Xrgb8888 as u32,
+			params::Flags::empty(),
+			q,
+			index,
+		);
+		p.destroy();
+		state.presented = false;
+		surface.attach(Some(&buffer), 0, 0);
+		surface.damage_buffer(0, 0, w as i32, h as i32);
+		surface.frame(q, ());
+		surface.commit();
+		while !state.presented {
+			queue.blocking_dispatch(&mut state)?;
+		}
+		queue.roundtrip(&mut state)?;
+		assert_eq!(state.released, [index >= 1, index == 2, index == 2]);
+		println!("PROBE_FRAME_{index}");
+		std::thread::sleep(Duration::from_secs(1));
+	}
+	Ok(())
+}

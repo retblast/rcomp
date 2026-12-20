@@ -154,7 +154,7 @@ are references for isolated load tests and damage tracking.
 
 ## 9. Standalone display bring-up
 
-Build with `nix-shell --run 'cargo build --locked'`, then run
+Build the compositor and test client with `nix-shell --run scripts/check`, then run
 `scripts/test-kms` on an x86_64 NixOS host with KVM, QEMU and Mesa Lavapipe.
 The test boots an isolated kernel and initramfs with a virtio GPU. It passes
 no host card, disks or input devices to the guest. It uses a real shared-memory
@@ -167,6 +167,19 @@ DRM and input devices through libseat. The backend picks a connected output and 
 uses two XRGB framebuffers, and completes the callbacks for each submitted
 frame on its flip event. The Vulkan staging path reads back pixels and copies
 rows into the display buffer. It prioritizes compatibility during bring-up.
+
+The standalone backend advertises linear XRGB8888 DMA-BUFs. It accepts a
+single readable plane at offset zero. An untransformed unit-scale buffer
+that covers the output goes through DRM PRIME and a KMS page flip. RComp
+keeps the previous framebuffer and client buffer until the next flip
+completes. This path uses implicit synchronization. Smaller buffers and
+rejected direct flips use a synchronized CPU copy and Vulkan staging.
+
+The VM's `scanout_probe` exports two full-size buffers and a smaller one.
+It checks release events after each presentation. The harness checks both
+direct flips, the transition to staging and every pixel in all three captures.
+This test uses virtio GPU buffers. It does not measure physical GPU latency
+or establish support for tiled modifiers or explicit fences.
 
 With no explicit input paths, libinput watches the udev seat reported by
 libseat. Supplying one or more `--input` paths selects
@@ -202,4 +215,4 @@ with a client mapped. It sends synthetic DRM change events and compares the
 restored screen capture with the original.
 
 Physical seat access, logind, physical cable hotplug, simultaneous outputs,
-fractional scaling, direct GPU buffer import and HDR remain open.
+fractional scaling, Vulkan DMA-BUF image import and HDR remain open.
