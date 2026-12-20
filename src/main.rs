@@ -141,7 +141,7 @@ fn main() -> Result<()> {
 			return kms::run(std::path::Path::new(&path), &inputs, rshell);
 		}
 		return Err(
-			"usage: rcomp [--snapshot | --watch | --keyboard-layout GENERATION es|us|next ACTION | (--focus-workspace | --focus-window | --close-window) GENERATION ID ACTION | --drm DEVICE [--rshell] [--input DEVICE]...]"
+			"usage: rcomp [--snapshot | --watch | --keyboard-layout GENERATION es|us|next ACTION | (--focus-workspace | --focus-window | --close-window) GENERATION ID ACTION | --drm DEVICE|auto [--rshell] [--input DEVICE]...]"
 				.into(),
 		);
 	}

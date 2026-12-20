@@ -135,7 +135,9 @@ else
 fi
 chmod +x /bin/rshell
 if ! test -f /tiles; then export RCOMP_LAYOUT=stack; fi
-rcomp --drm /dev/dri/card0 "$@" >/run/log 2>&1 &
+device=/dev/dri/card0
+if test -f /auto-drm; then device=auto; fi
+rcomp --drm "$device" "$@" >/run/log 2>&1 &
 server=$!
 for i in $(seq 1 100); do test -S /run/rcomp-0 && grep -q 'KMS waiting' /run/log && break; sleep .1; done
 test -S /run/rcomp-0 && grep -q 'KMS waiting' /run/log || { cat /run/log; exit 1; }
@@ -157,6 +159,7 @@ if test -f /lock; then
  grep -q LOCK_HEADLESS_OK /run/headless
  echo LOCK_HEADLESS_OK
 fi
+if test -f /auto-drm; then grep -q '^KMS selected /dev/dri/card0 on seat0$' /run/log; fi
 echo HEADLESS_OK
 echo detect > "$connector"
 echo change > /sys/class/drm/card0/uevent
@@ -910,6 +913,7 @@ echo BOTH_RESTORED
 sleep 1
 GUEST
 echo "$RCOMP_SCALE_120,160" > "$root/test-scale"
+if [[ ${RCOMP_TEST_AUTO_DRM:-0} == 1 ]]; then touch "$root/auto-drm"; fi
 if [[ ${RCOMP_TEST_DPMS:-0} == 1 ]]; then
  touch "$root/dpms"
 fi

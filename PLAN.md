@@ -222,7 +222,14 @@ Wayland client and checks QEMU screen captures before and after client exit.
 The guest must report two completed page flips. Diagnostics and captures
 are under `target/kms.*`.
 
-Only use `rcomp --drm DEVICE [--rshell] [--input EVENT_DEVICE]...` in a disposable VM during this phase. The session manager grants access to
+Use `rcomp --drm auto [--rshell]` in a disposable VM. After libseat activates
+the session, Smithay selects the seat's boot VGA device or its first DRM
+card. This selects one GPU. It does not combine connectors on multiple GPUs.
+Use `--drm DEVICE` to override selection and repeat `--input EVENT_DEVICE`
+to limit input devices. Without overrides, libinput monitors the active seat.
+
+Run `RCOMP_TEST_AUTO_DRM=1 scripts/test-kms` to verify the selected card
+and seat before virtual connector hotplug. The session manager grants access to
 DRM and input devices through libseat. The backend assigns distinct compatible
 display controllers to connected outputs. Each uses its preferred mode, two
 XRGB staging buffers and an independent page flip queue. A flip completes the

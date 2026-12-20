@@ -1,4 +1,4 @@
-//! Multi-output DRM backend. The caller supplies a dedicated seat device.
+//! Multi-output DRM backend. Use the active seat’s primary GPU or an explicit card.
 mod cursor;
 mod power;
 mod prime;
@@ -247,6 +247,16 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		sessions.dispatch(None, &mut changes)?;
 		changes.clear();
 	}
+	let selected;
+	let path = if path == Path::new("auto") {
+		let seat = session.seat();
+		selected = smithay::backend::udev::primary_gpu(&seat)?
+			.ok_or_else(|| format!("no DRM card available on {seat}"))?;
+		eprintln!("KMS selected {} on {seat}", selected.display());
+		selected.as_path()
+	} else {
+		path
+	};
 	let card = Card(session.open(path, rustix::fs::OFlags::RDWR)?);
 	let mut active = true;
 	let dpms = power::delay()?;

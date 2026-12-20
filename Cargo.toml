@@ -1,6 +1,6 @@
 [package]
 name = "rcomp"
-version = "0.2.0-dev.44"
+version = "0.2.0-dev.45"
 edition = "2024"
 
 [dependencies]
@@ -13,7 +13,7 @@ wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-protocols = { version = "0.32", features = ["client"] }
 rustix = { version = "1", features = ["event", "fs", "net", "time"] }
-smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop", "backend_session_libseat", "backend_libinput"] }
+smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop", "backend_session_libseat", "backend_libinput", "backend_udev"] }
 winit = { version = "0.30", default-features = false, features = ["wayland", "rwh_06", "wayland-dlopen"] }
 wgpu = { version = "30", default-features = false, features = ["std", "vulkan", "wgsl"] }
 pollster = "0.4"
