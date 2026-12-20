@@ -147,6 +147,11 @@ impl CompositorHandler for App {
 
 	fn commit(&mut self, surface: &WlSurface) {
 		self.attach(surface);
+		if self.swipe.progress() != 0. {
+			for scene in &mut self.scenes {
+				scene.invalidate();
+			}
+		}
 	}
 }
 

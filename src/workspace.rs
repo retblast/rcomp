@@ -32,6 +32,11 @@ impl Default for Strip {
 	}
 }
 impl Strip {
+	pub fn relative(&self, output: usize, delta: isize) -> Option<Id> {
+		self.slots
+			.get((self.base + output).checked_add_signed(delta)?)
+			.copied()
+	}
 	pub fn at(&self, output: usize) -> Id {
 		self.slots[self.base + output]
 	}
@@ -80,6 +85,16 @@ impl Strip {
 }
 
 impl App {
+	pub fn slide_progress(&self) -> f64 {
+		let progress = self.swipe.progress();
+		if progress > 0. && self.strip.base == 0
+			|| progress < 0. && self.strip.base >= self.strip.limit(&self.occupied())
+		{
+			0.
+		} else {
+			progress
+		}
+	}
 	pub fn park_visible(&mut self) {
 		for (index, scene) in self.scenes.iter_mut().enumerate() {
 			for (surface, _) in scene.tiles.drain(..) {

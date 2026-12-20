@@ -1,6 +1,7 @@
 //! Vulkan staging path for KMS devices without shared render buffers.
 mod blit;
 mod region;
+mod slide;
 use crate::Result;
 use wgpu::{self as gpu, TextureUsages as Usage};
 

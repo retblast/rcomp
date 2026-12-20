@@ -13,6 +13,13 @@ pub struct Swipe {
 }
 
 impl Swipe {
+	pub fn progress(&self) -> f64 {
+		if self.x.abs() > self.y.abs() {
+			self.x / WIDTH
+		} else {
+			0.
+		}
+	}
 	pub fn cancel(&mut self) {
 		self.device = None;
 		self.samples.clear();

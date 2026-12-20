@@ -254,6 +254,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 
 	let start = Instant::now();
 	let stats = std::env::var_os("RCOMP_FRAME_STATS").is_some();
+	let mut previous_slide = 0.;
 	let mut animation = crate::pointer_image::Animation::default();
 	loop {
 		let device_events = if active {
@@ -384,11 +385,23 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 		display.flush_clients()?;
 		if active {
 			let pointer = crate::pointer_image::Pointer::new(&app.cursor, app.pointer_position());
-			for (head, scene) in heads.iter_mut().zip(&mut app.scenes) {
+			let slide = app.slide_progress();
+			if slide != previous_slide {
+				for scene in &mut app.scenes {
+					scene.invalidate();
+				}
+				previous_slide = slide;
+			}
+			for (i, head) in heads.iter_mut().enumerate() {
+				let scene = &mut app.scenes[i];
 				head.cursor
 					.update(&card, &head.output, scene, &pointer, stats);
 				if (scene.dirty || head.cursor.dirty) && head.pending.is_none() {
-					head.submit(&card, scene, &mut app.parked, stats)?;
+					if slide != 0. {
+						head.renderer.slide(&app, i, slide);
+					}
+					let scene = &mut app.scenes[i];
+					head.submit(&card, scene, &mut app.parked, stats, slide != 0.)?;
 					head.pending = Some(scene.callbacks());
 					scene.dirty = false;
 					scene.changed_tiles.clear();

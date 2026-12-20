@@ -45,7 +45,7 @@ impl Rect {
 	}
 }
 
-fn layout((w, h): (i32, i32), count: usize) -> Vec<Rect> {
+pub(crate) fn layout((w, h): (i32, i32), count: usize) -> Vec<Rect> {
 	let mut slots = Vec::new();
 	if count < 2 {
 		return slots;

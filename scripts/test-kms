@@ -353,11 +353,22 @@ if grep -Eq 'wl_keyboard.*\.key\(.*, 18, 1\)' /run/left || grep -Eq 'wl_keyboard
 cursor_is 1 true
 cursor_is 2 false
 echo CROSSING_OK
+swipe() {
+ sleep .3
+ swipe-probe "$1" | while read -r marker; do
+  for output in 0 1; do
+   offset=$(grep "KMS slide output=$output " /run/log | tail -1)
+   echo "HELD_$2 $output ${offset##* }"
+  done
+  echo "$marker"
+ done
+ echo "SWIPED_$2"
+}
 for stage in SHIFTED TRAILING RESTORED MOVED RETURNED WHEEL BACK; do
  if test -x /bin/swipe-probe; then
   case "$stage" in
-   WHEEL) sleep .3; swipe-probe left; echo SWIPED_LEFT ;;
-   BACK) sleep .3; swipe-probe right; echo SWIPED_RIGHT ;;
+   WHEEL) swipe left LEFT ;;
+   BACK) swipe right RIGHT ;;
   esac
  fi
  case "$stage" in
@@ -547,6 +558,9 @@ fi
 								STRIP_MOVED) echo "sendkey ctrl-alt-shift-left"; sleep .2; echo "sendkey k" ;;
 								STRIP_RETURNED)
           if [[ -x root/bin/swipe-probe ]]; then
+           for _ in {1..60}; do grep -qs HOLD_LEFT console && break; sleep .1; done
+           echo "screendump HOLD_LEFT_L.ppm gpu 0"
+           echo "screendump HOLD_LEFT_R.ppm gpu 1"
            for _ in {1..60}; do grep -qs SWIPED_LEFT console && break; sleep .1; done
           else
            echo "sendkey meta_l 350"; sleep .1; echo "mouse_move 0 0 -1"; sleep .4
@@ -554,6 +568,9 @@ fi
           echo "sendkey l" ;;
 								STRIP_WHEEL)
           if [[ -x root/bin/swipe-probe ]]; then
+           for _ in {1..60}; do grep -qs HOLD_RIGHT console && break; sleep .1; done
+           echo "screendump HOLD_RIGHT_L.ppm gpu 0"
+           echo "screendump HOLD_RIGHT_R.ppm gpu 1"
            for _ in {1..60}; do grep -qs SWIPED_RIGHT console && break; sleep .1; done
           else
            echo "sendkey meta_l 350"; sleep .1; echo "mouse_move 0 0 1"; sleep .4
@@ -719,6 +736,36 @@ grep -q STATIONARY_CLICKS_OK "$work/console"
 grep -q 'LAUNCHER_OK' "$work/console"
 grep -q "geometry($((1280*120/RCOMP_SCALE_120)), 0, .*Virtual-2" "$work/console"
 grep -q 'xdg_toplevel.*configure(768, 576,' "$work/console"
+if [[ -x "$root/bin/swipe-probe" ]]; then
+ perl -e '
+ my $work=shift;
+ open my $log, "<","$work/console" or die $!;
+ my %offset;
+ while (<$log>) {
+  $offset{$1}{$2}=$3 if /HELD_(LEFT|RIGHT) ([01]) offset=(-?\d+)/;
+ }
+ for my $direction (qw(LEFT RIGHT)) {
+  my $offset=$offset{$direction}{0} // die "missing preview offset";
+  my $x=$direction eq "LEFT" ? 1280+$offset : $offset;
+  die "preview outside strip" unless $x>0 && $x<1280;
+  for my $side (qw(L R)) {
+   open my $fh, "<","$work/HOLD_${direction}_$side.ppm" or die $!;
+   my ($w,$h,$n)=$side eq "L" ? (1280,800,333) : (1024,768,267);
+   die "preview header" unless <$fh> eq "P6\n" && <$fh> eq "$w $h\n" && <$fh> eq "255\n";
+   local $/;
+   my $pixels=<$fh>;
+   my $line="\0" x ($w*3);
+   my $other=$offset{$direction}{1} // die "missing second offset";
+   die "misaligned strip" if abs($other-$offset*1024/1280)>1;
+   my $b=$side eq "L" ? $x : $direction eq "LEFT" ? $other : $other-1024;
+   for my $i (0..$w-1) {
+    if ($side eq "L" && $i<$x-1280+$n) {substr($line,3*$i,3)="\x12\x34\x56";}
+    if ($i>=$b && $i<$b+$n) {substr($line,3*$i,3)="\x65\x43\x21";}
+   }
+   die "preview $direction $side" unless $pixels eq ($line x $n . "\0" x ($w*($h-$n)*3));
+  }
+ }' "$work"
+fi
 for side in L R; do cmp "$work/STRIP_SHIFTED_${side}.ppm" "$work/STRIP_WHEEL_${side}.ppm"; done
 for state in STRIP_RESTORED STRIP_RETURNED STRIP_BACK; do
  cmp "$work/LEFT.ppm" "$work/${state}_L.ppm"

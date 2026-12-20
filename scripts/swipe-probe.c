@@ -65,6 +65,12 @@ int main(int argc, char **argv) {
 		emit(EV_ABS, ABS_X, x - 100);
 		emit(EV_ABS, ABS_Y, 300);
 		emit(EV_SYN, SYN_REPORT, 0);
+		if (frame == (direction < 0 ? 6 : 12)) {
+			usleep(350000);
+			puts(direction < 0 ? "HOLD_LEFT" : "HOLD_RIGHT");
+			fflush(stdout);
+			usleep(600000);
+		}
 		usleep(8000);
 	}
 	emit(EV_KEY, BTN_TOUCH, 0);
