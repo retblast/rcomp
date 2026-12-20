@@ -1,8 +1,6 @@
-# R-suite engineering guide
+# rcomp repository instructions
 
-The common rules apply across R-suite projects. When adopting this guide,
-replace the project section with the local entry points and verification commands.
-Keep personal settings, provider details and machine paths outside the repository.
+This repository inherits the shared R-suite engineering guide in `../meniscus/AGENTS.md` (Rust, Nix, PR stack review, SemVer/release checks, HTML-mock-first, and verification rules). The snapshot below should be kept trimmed to `rcomp`-specific entry points and overrides as the codebase grows.
 
 ## Start with evidence
 
