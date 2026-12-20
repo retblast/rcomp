@@ -69,7 +69,7 @@ int main(int argc, char **argv) {
 			usleep(350000);
 			puts(direction < 0 ? "HOLD_LEFT" : "HOLD_RIGHT");
 			fflush(stdout);
-			usleep(600000);
+			usleep(direction < 0 ? 600000 : 1400000);
 		}
 		usleep(8000);
 	}

@@ -416,6 +416,9 @@ impl App {
 			.iter()
 			.any(|t| t.wl_surface() == surface);
 		if top {
+			if self.standalone {
+				crate::scanout::slide::new_buffer(surface);
+			}
 			if let Some(hidden) = self.parked.iter_mut().find(|p| p.surface == *surface) {
 				if self.scenes[i].contains(surface) {
 					self.scenes[i].damage_surface(surface);

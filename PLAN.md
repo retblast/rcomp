@@ -340,9 +340,13 @@ and uses the receiving display's scale. Focus, ownership and client size
 stay fixed until release. The strip stops at the first and last positions.
 
 The preview uses staged composition, including for direct scanout clients.
-It currently uploads visible buffers on each preview frame. The final
-layout snaps into place on release. An eased finish and shell events remain
-open.
+Each output retains up to 64 preview textures with at most 64 MiB of pixel
+data in total. A new buffer attachment invalidates that surface on every
+output, even if the client reuses its buffer. A cache hit skips the upload
+and the CPU read of a direct buffer. The preview still updates the position
+and viewport. Returning to a stationary layout clears the cache.
+The final layout snaps into place on release. An eased finish and shell
+events remain open.
 
 Three-finger swipes use 400 libinput units per workspace. Release commits at
 40% travel. A flick at or above 0.6 units per millisecond projects the
@@ -354,8 +358,12 @@ Run `nix-shell --run 'RCOMP_TEST_SWIPE=1 scripts/test-kms'` to replace the
 wheel steps in the dual-output test with left and right swipes. The guest
 creates a virtual three-contact touchpad through uinput. It holds each
 swipe before release and checks clipping on both displays against the
-reported offsets. It checks focus and compares the resulting frames with
-the keyboard navigation frames.
+reported offsets. It replaces a client buffer during the reverse swipe and
+checks both the new pixels and the restored frame. It also checks focus
+and compares the resulting frames with keyboard navigation. The upload
+counter measures input texture bytes. The reuse counter totals the bytes
+that the same draws would upload without the cache. Neither counter
+measures output readback or frame latency.
 
 ### Standalone tiling
 

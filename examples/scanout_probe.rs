@@ -203,7 +203,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		}
 		let pixel = u32::from_str_radix(&color, 16)?.to_ne_bytes();
 		file.write_all(&pixel.repeat(200 * 200))?;
-		let resize = std::env::args().nth(2).as_deref() == Some("--resize");
+		let resize = std::env::args().any(|a| a == "--resize");
 		if resize {
 			file.write_all(&0xff34cdefu32.to_ne_bytes().repeat(100 * 100))?;
 		}

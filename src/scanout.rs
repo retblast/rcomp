@@ -1,7 +1,7 @@
 //! Vulkan staging path for KMS devices without shared render buffers.
 mod blit;
 mod region;
-mod slide;
+pub(crate) mod slide;
 use crate::Result;
 use wgpu::{self as gpu, TextureUsages as Usage};
 
@@ -11,6 +11,7 @@ pub struct Overlay {
 }
 
 pub struct Scanout {
+	pub previews: slide::Cache,
 	history: region::History,
 	clear: Option<blit::Clear>,
 	stats: bool,
@@ -55,6 +56,7 @@ impl Scanout {
 		});
 		Ok(Self {
 			scaler: None,
+			previews: Default::default(),
 			history: Default::default(),
 			clear: None,
 			stats: std::env::var_os("RCOMP_FRAME_STATS").is_some(),

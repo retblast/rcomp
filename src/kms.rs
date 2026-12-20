@@ -390,6 +390,11 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 				for scene in &mut app.scenes {
 					scene.invalidate();
 				}
+				if slide == 0. {
+					for head in &mut heads {
+						head.renderer.previews.clear();
+					}
+				}
 				previous_slide = slide;
 			}
 			for (i, head) in heads.iter_mut().enumerate() {

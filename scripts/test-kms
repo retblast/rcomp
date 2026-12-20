@@ -332,7 +332,7 @@ test "$(cat "$second")" = connected
 WAYLAND_DEBUG=client scanout_probe ff123456 --crosshair 2>/run/left &
 left=$!
 sleep 1
-WAYLAND_DEBUG=client scanout_probe ff654321 --crosshair 2>/run/right &
+WAYLAND_DEBUG=client scanout_probe ff654321 --crosshair --resize 2>/run/right &
 right=$!
 sleep 2
 grep -E "wl_output.*(name|geometry|mode)|xdg_toplevel.*configure" /run/right
@@ -401,6 +401,9 @@ kill -0 "$left"
 kill -0 "$right"
 sleep 1
 if grep -q "hardware cursor unavailable" /run/log; then cat /run/log; exit 1; fi
+if test -x /bin/swipe-probe; then
+ grep 'KMS slide output=' /run/log
+fi
 echo CURSOR_OK
 echo BOTH_RESTORED
 sleep 1
@@ -571,6 +574,10 @@ fi
            for _ in {1..60}; do grep -qs HOLD_RIGHT console && break; sleep .1; done
            echo "screendump HOLD_RIGHT_L.ppm gpu 0"
            echo "screendump HOLD_RIGHT_R.ppm gpu 1"
+           echo "sendkey u"; sleep .4
+           echo "screendump UPDATED.ppm gpu 0"
+           echo "sendkey y"; sleep .4
+           echo "screendump REATTACHED.ppm gpu 0"
            for _ in {1..60}; do grep -qs SWIPED_RIGHT console && break; sleep .1; done
           else
            echo "sendkey meta_l 350"; sleep .1; echo "mouse_move 0 0 1"; sleep .4
@@ -737,6 +744,9 @@ grep -q 'LAUNCHER_OK' "$work/console"
 grep -q "geometry($((1280*120/RCOMP_SCALE_120)), 0, .*Virtual-2" "$work/console"
 grep -q 'xdg_toplevel.*configure(768, 576,' "$work/console"
 if [[ -x "$root/bin/swipe-probe" ]]; then
+ cmp "$work/HOLD_RIGHT_L.ppm" "$work/REATTACHED.ppm"
+ awk -F'[ =]' '/KMS slide output=/ { upload+=$6; reuse+=$8 }
+ END {print "Swipe bytes uploaded",upload,"reused",reuse; if(upload<=0 || reuse<=upload)exit 1 }' "$work/console"
  perl -e '
  my $work=shift;
  open my $log, "<","$work/console" or die $!;
@@ -747,6 +757,15 @@ if [[ -x "$root/bin/swipe-probe" ]]; then
  for my $direction (qw(LEFT RIGHT)) {
   my $offset=$offset{$direction}{0} // die "missing preview offset";
   my $x=$direction eq "LEFT" ? 1280+$offset : $offset;
+  if ($direction eq "RIGHT") {
+   open my $fh, "<","$work/UPDATED.ppm" or die $!;
+   die "update header" unless <$fh> eq "P6\n" && <$fh> eq "1280 800\n" && <$fh> eq "255\n";
+   local $/;
+   my $pixels=<$fh>;
+   my $line="\0" x (1280*3);
+   substr($line,$x*3,167*3)="\x34\xcd\xef" x 167;
+   die "stale preview" unless $pixels eq ($line x 167 . "\0" x (1280*633*3));
+  }
   die "preview outside strip" unless $x>0 && $x<1280;
   for my $side (qw(L R)) {
    open my $fh, "<","$work/HOLD_${direction}_$side.ppm" or die $!;

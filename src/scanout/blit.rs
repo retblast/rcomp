@@ -63,6 +63,15 @@ impl Scaler {
 		frame: &(u32, u32, Vec<u8>),
 		blit: Blit,
 	) {
+		self.upload(device, queue, frame);
+		if let Some((_, group)) = &self.input {
+			self.paint(device, queue, target, group, blit);
+		}
+	}
+	pub(super) fn take_group(&mut self) -> Option<BindGroup> {
+		self.input.take().map(|(_, group)| group)
+	}
+	pub(super) fn upload(&mut self, device: &Device, queue: &Queue, frame: &(u32, u32, Vec<u8>)) {
 		let (w, h, pixels) = frame;
 		let size = Extent3d {
 			width: *w,
@@ -72,7 +81,7 @@ impl Scaler {
 		if self.input.as_ref().is_some_and(|(t, _)| t.size() != size) {
 			self.input = None;
 		}
-		let (texture, group) = self.input.get_or_insert_with(|| {
+		let (texture, _) = self.input.get_or_insert_with(|| {
 			let texture = device.create_texture(&TextureDescriptor {
 				label: Some("Viewport input"),
 				size,
@@ -114,6 +123,15 @@ impl Scaler {
 			},
 			size,
 		);
+	}
+	pub(super) fn paint(
+		&self,
+		device: &Device,
+		queue: &Queue,
+		target: &Texture,
+		group: &BindGroup,
+		blit: Blit,
+	) {
 		let [x, y, width, height] = blit.src;
 		let [dw, dh] = blit.dst;
 		let [left, top] = blit.origin.map(i64::from);
@@ -141,7 +159,7 @@ impl Scaler {
 				..Default::default()
 			});
 			pass.set_pipeline(&self.pipeline);
-			pass.set_bind_group(0, &*group, &[]);
+			pass.set_bind_group(0, group, &[]);
 			let x0 = left.max(0);
 			let y0 = top.max(0);
 			let x1 = (left + i64::from(dw.min(blit.clip[0]))).min(i64::from(target.width()));
