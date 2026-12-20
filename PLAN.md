@@ -184,5 +184,14 @@ inactive and returns via the guest console. It verifies that the client
 missed the inactive key, received the next key, and retained identical pixels
 after resume. The nested backend leaves VT control to the host.
 
-Physical seat access, logind, display hotplug, simultaneous outputs,
+The standalone backend listens for DRM changes through udev and probes the
+card again on session resume. It drives one compatible connector at a time.
+With no connected display at startup it publishes an 800×600 logical output.
+On disconnect it keeps the last logical size and client image, releases both
+scanout buffers and waits for a display. It does not run a frame timer while
+disconnected. The VM forces the virtual connector off at startup and again
+with a client mapped. It sends synthetic DRM change events and compares the
+restored screen capture with the original.
+
+Physical seat access, logind, physical cable hotplug, simultaneous outputs,
 fractional scaling, direct GPU buffer import and HDR remain open.

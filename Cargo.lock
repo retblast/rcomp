@@ -1454,13 +1454,14 @@ dependencies = [
 
 [[package]]
 name = "rcomp"
-version = "0.2.0-dev.4"
+version = "0.2.0-dev.5"
 dependencies = [
  "drm",
  "input",
  "pollster",
  "rustix 1.1.6",
  "smithay",
+ "udev",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",

@@ -1,9 +1,10 @@
 [package]
 name = "rcomp"
-version = "0.2.0-dev.4"
+version = "0.2.0-dev.5"
 edition = "2024"
 
 [dependencies]
+udev = "0.9"
 input = { version = "0.9", default-features = false, features = ["libinput_1_19", "udev"] }
 drm = "0.14"
 wayland-client = "0.31"

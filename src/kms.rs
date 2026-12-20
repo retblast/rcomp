@@ -28,6 +28,7 @@ impl AsFd for Card {
 impl drm::Device for Card {}
 impl Device for Card {}
 
+#[derive(PartialEq)]
 struct Output {
 	connector: connector::Handle,
 	crtc: crtc::Handle,
@@ -35,7 +36,7 @@ struct Output {
 }
 
 impl Card {
-	fn output(&self) -> Result<Output> {
+	fn output(&self) -> Result<Option<Output>> {
 		let resources = self.resource_handles()?;
 		for &handle in resources.connectors() {
 			let info = self.get_connector(handle, true)?;
@@ -53,21 +54,78 @@ impl Card {
 			for &encoder in info.encoders() {
 				let mask = self.get_encoder(encoder)?.possible_crtcs();
 				if let Some(&crtc) = resources.filter_crtcs(mask).first() {
-					return Ok(Output {
+					return Ok(Some(Output {
 						connector: handle,
 						crtc,
 						mode,
-					});
+					}));
 				}
 			}
 		}
-		Err("no connected display with a compatible CRTC".into())
+		Ok(None)
 	}
 
 	fn buffer(&self, size: (u32, u32)) -> Result<(DumbBuffer, framebuffer::Handle)> {
 		let buffer = self.create_dumb_buffer(size, DrmFourcc::Xrgb8888, 32)?;
 		let fb = self.add_framebuffer(&buffer, 24, 32)?;
 		Ok((buffer, fb))
+	}
+}
+
+struct DisplayHead {
+	output: Output,
+	renderer: Scanout,
+	buffers: [(DumbBuffer, framebuffer::Handle); 2],
+	back: usize,
+}
+
+impl DisplayHead {
+	fn enable(card: &Card, output: Output, app: &mut server::App) -> Result<Self> {
+		let (w, h) = output.mode.size();
+		let size = (u32::from(w), u32::from(h));
+		let renderer = Scanout::new(size.0, size.1)?;
+		let mut buffers = [card.buffer(size)?, card.buffer(size)?];
+		let pitch = buffers[0].0.pitch() as usize;
+		renderer.render(
+			app.frame.as_ref(),
+			card.map_dumb_buffer(&mut buffers[0].0)?.as_mut(),
+			pitch,
+		)?;
+		let head = Self {
+			output,
+			renderer,
+			buffers,
+			back: 1,
+		};
+		head.restore(card)?;
+		app.set_mode(
+			size.0,
+			size.1,
+			i32::try_from(head.output.mode.vrefresh())? * 1000,
+		);
+		app.dirty = true;
+		eprintln!("KMS active {w}x{h} at {} Hz", head.output.mode.vrefresh());
+		Ok(head)
+	}
+
+	fn restore(&self, card: &Card) -> Result<()> {
+		card.set_crtc(
+			self.output.crtc,
+			Some(self.buffers[self.back ^ 1].1),
+			(0, 0),
+			&[self.output.connector],
+			Some(self.output.mode),
+		)?;
+		Ok(())
+	}
+
+	fn disable(self, card: &Card) -> Result<()> {
+		card.set_crtc(self.output.crtc, None, (0, 0), &[], None)?;
+		for (buffer, fb) in self.buffers {
+			card.destroy_framebuffer(fb)?;
+			card.destroy_dumb_buffer(buffer)?;
+		}
+		Ok(())
 	}
 }
 
@@ -85,32 +143,20 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 	}
 	let card = Card(session.open(path, rustix::fs::OFlags::RDWR)?);
 	let mut active = true;
-	let output = card.output()?;
-	let (w, h) = output.mode.size();
-	let size = (u32::from(w), u32::from(h));
+	let monitor = udev::MonitorBuilder::new()?
+		.match_subsystem("drm")?
+		.listen()?;
 	let mut input = crate::devices::open(devices, session.clone())?;
-	let renderer = Scanout::new(size.0, size.1)?;
-	let mut buffers = [card.buffer(size)?, card.buffer(size)?];
 	let (mut display, mut app, listener) = server::init()?;
-	app.set_mode(
-		size.0,
-		size.1,
-		i32::try_from(output.mode.vrefresh())? * 1000,
-	);
-	let pitch = buffers[0].0.pitch() as usize;
-	renderer.render(
-		None,
-		card.map_dumb_buffer(&mut buffers[0].0)?.as_mut(),
-		pitch,
-	)?;
-	card.set_crtc(
-		output.crtc,
-		Some(buffers[0].1),
-		(0, 0),
-		&[output.connector],
-		Some(output.mode),
-	)?;
-	eprintln!("KMS active {w}x{h} at {} Hz", output.mode.vrefresh());
+	let mut head = card
+		.output()?
+		.map(|output| DisplayHead::enable(&card, output, &mut app))
+		.transpose()?;
+	if head.is_none() {
+		app.resize(800, 600);
+		eprintln!("KMS waiting for display");
+	}
+	let mut size = app.output_size();
 	println!(
 		"WAYLAND_DISPLAY={}",
 		listener
@@ -120,7 +166,6 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 	);
 	// Initial device notifications can already be queued before the first poll.
 	crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
-	let mut back = 1;
 	let mut pending: Option<server::FrameCallbacks> = None;
 	let start = Instant::now();
 	let stats = std::env::var_os("RCOMP_FRAME_STATS").is_some();
@@ -136,6 +181,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 			PollFd::new(&display, PollFlags::IN),
 			PollFd::new(&input, device_events),
 			PollFd::new(&sessions, PollFlags::IN),
+			PollFd::new(&monitor, PollFlags::IN),
 		];
 		match poll(&mut fds, None) {
 			Err(rustix::io::Errno::INTR) => continue,
@@ -146,6 +192,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 		if ready[4].intersects(PollFlags::ERR | PollFlags::HUP) {
 			return Err("seat connection lost".into());
 		}
+		let mut resumed = false;
 		if ready[4].contains(PollFlags::IN) {
 			sessions.dispatch(std::time::Duration::ZERO, &mut changes)?;
 			for change in changes.drain(..) {
@@ -159,21 +206,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 					SessionEvent::ActivateSession if !active => {
 						input.resume().map_err(|_| "input resume failed")?;
 						crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
-						card.set_crtc(
-							output.crtc,
-							Some(buffers[back ^ 1].1),
-							(0, 0),
-							&[output.connector],
-							Some(output.mode),
-						)?;
-						if let Some(callbacks) = pending.take() {
-							callbacks.complete(start.elapsed().as_millis() as u32);
-							// The card was excluded from polling while paused. Consume
-							// any old flip event before submitting the resume frame.
-							let mut card_fd = [PollFd::new(&card, PollFlags::IN)];
-							poll(&mut card_fd, Some(&rustix::event::Timespec::default()))?;
-							ready[0] = card_fd[0].revents();
-						}
+						resumed = true;
 						active = true;
 						app.dirty = true;
 						eprintln!("session resumed");
@@ -183,13 +216,48 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 			}
 		}
 
+		if ready[5].intersects(PollFlags::ERR | PollFlags::HUP) {
+			return Err("DRM monitor lost".into());
+		}
+		let mut changed = false;
+		if ready[5].contains(PollFlags::IN) {
+			for event in monitor.iter() {
+				changed |= event.event_type() == udev::EventType::Change;
+			}
+		}
+		if active && (changed || resumed) {
+			let next = card.output()?;
+			let replace = head.as_ref().map(|h| &h.output) != next.as_ref();
+			if replace {
+				if let Some(old) = head.take() {
+					old.disable(&card)?;
+				}
+				if let Some(output) = next {
+					head = Some(DisplayHead::enable(&card, output, &mut app)?);
+					size = app.output_size();
+				} else {
+					eprintln!("KMS waiting for display");
+				}
+			} else if resumed && let Some(current) = &head {
+				current.restore(&card)?;
+			}
+			if (replace || resumed)
+				&& let Some(callbacks) = pending.take()
+			{
+				callbacks.complete(start.elapsed().as_millis() as u32);
+				// Drain the previous mode's flip before submitting another frame.
+				let mut card_fd = [PollFd::new(&card, PollFlags::IN)];
+				poll(&mut card_fd, Some(&rustix::event::Timespec::default()))?;
+				ready[0] = card_fd[0].revents();
+			}
+		}
 		if ready[0].intersects(PollFlags::ERR | PollFlags::HUP) {
 			return Err("DRM device lost".into());
 		}
 		if active && ready[0].contains(PollFlags::IN) {
 			for event in card.receive_events()? {
 				if let Event::PageFlip(flip) = event
-					&& flip.crtc == output.crtc
+					&& head.as_ref().is_some_and(|h| flip.crtc == h.output.crtc)
 					&& let Some(callbacks) = pending.take()
 				{
 					callbacks.complete(start.elapsed().as_millis() as u32);
@@ -210,16 +278,20 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 			crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
 		}
 		display.flush_clients()?;
-		if active && app.dirty && pending.is_none() {
-			let (buffer, fb) = &mut buffers[back];
+		if active
+			&& app.dirty
+			&& pending.is_none()
+			&& let Some(head) = &mut head
+		{
+			let (buffer, fb) = &mut head.buffers[head.back];
 			let pitch = buffer.pitch() as usize;
-			renderer.render(
+			head.renderer.render(
 				app.frame.as_ref(),
 				card.map_dumb_buffer(buffer)?.as_mut(),
 				pitch,
 			)?;
-			card.page_flip(output.crtc, *fb, PageFlipFlags::EVENT, None)?;
-			back ^= 1;
+			card.page_flip(head.output.crtc, *fb, PageFlipFlags::EVENT, None)?;
+			head.back ^= 1;
 			pending = Some(app.take_callbacks());
 			app.dirty = false;
 		}

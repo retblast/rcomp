@@ -334,6 +334,9 @@ impl App {
 		}
 		buffer.release();
 	}
+	pub fn output_size(&self) -> (u32, u32) {
+		(self.size.0 as u32, self.size.1 as u32)
+	}
 	pub fn resize(&mut self, w: u32, h: u32) {
 		self.set_mode(w, h, 60000)
 	}

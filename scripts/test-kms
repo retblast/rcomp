@@ -58,8 +58,16 @@ udevadm settle --timeout=5
 export LIBSEAT_BACKEND=seatd
 seatd -l info &
 for i in $(seq 1 50); do test -S /run/seatd.sock && break; sleep .1; done
+set -- /sys/class/drm/card0-*/status
+connector=$1
+echo off > "$connector"
 rcomp --drm /dev/dri/card0 >/run/log 2>&1 &
 server=$!
+for i in $(seq 1 100); do test -S /run/rcomp-0 && grep -q 'KMS waiting' /run/log && break; sleep .1; done
+test -S /run/rcomp-0 && grep -q 'KMS waiting' /run/log || { cat /run/log; exit 1; }
+echo HEADLESS_OK
+echo detect > "$connector"
+echo change > /sys/class/drm/card0/uevent
 for i in $(seq 1 100); do
 	grep -q 'KMS active' /run/log && break
 	kill -0 "$server" || { cat /run/log; exit 1; }
@@ -113,6 +121,17 @@ grep -Eq 'wl_keyboard.*\.key\(.*, 32, 1\)' /run/wire
 grep -Eq 'wl_keyboard.*\.key\(.*, 32, 0\)' /run/wire
 if grep -Eq 'wl_keyboard.*\.key\(.*, 60, [01]\)' /run/wire; then exit 1; fi
 echo VT_OK
+echo off > "$connector"
+echo change > /sys/class/drm/card0/uevent
+for i in $(seq 1 50); do [ "$(grep -c 'KMS waiting' /run/log)" -ge 2 ] && break; sleep .1; done
+[ "$(grep -c 'KMS waiting' /run/log)" -ge 2 ] || { cat /run/log; cat "$connector"; exit 1; }
+echo detect > "$connector"
+echo change > /sys/class/drm/card0/uevent
+for i in $(seq 1 100); do [ "$(grep -c 'KMS active' /run/log)" -ge 2 ] && break; sleep .1; done
+[ "$(grep -c 'KMS active' /run/log)" -ge 2 ] || { cat /run/log; exit 1; }
+kill -0 "$client"
+echo DISPLAY_RESTORED
+sleep 1
 kill "$client"
 sleep 1
 cat /run/log
@@ -131,7 +150,7 @@ echo "Guest diagnostics in $work"
 		-display none -serial file:console -no-reboot \
 		-kernel "$kernel/bzImage" -initrd initrd -append 'console=ttyS0 quiet panic=-1' \
 		-monitor stdio < <(
-			for state in CLIENT_VISIBLE REMOVE_KEYBOARD REPLACE_KEYBOARD KEYBOARD_READY VT_REQUEST VT_INACTIVE VISIBLE_AGAIN CLIENT_CLOSED; do
+			for state in CLIENT_VISIBLE REMOVE_KEYBOARD REPLACE_KEYBOARD KEYBOARD_READY VT_REQUEST VT_INACTIVE VISIBLE_AGAIN DISPLAY_RESTORED CLIENT_CLOSED; do
 				for _ in {1..300}; do
 					if grep -qs "Power down" console; then exit 1; fi
 					if grep -qs "$state" console; then
@@ -173,7 +192,9 @@ grep -q "CLIENT_CLOSED" "$work/console"
 grep -q "INPUT_OK" "$work/console"
 grep -q "HOTPLUG_OK" "$work/console"
 grep -q "VT_OK" "$work/console"
+grep -q "HEADLESS_OK" "$work/console"
 cmp "$work/CLIENT_VISIBLE.ppm" "$work/VISIBLE_AGAIN.ppm"
+cmp "$work/CLIENT_VISIBLE.ppm" "$work/DISPLAY_RESTORED.ppm"
 perl -e '
 for my $file (@ARGV) {
 	open my $fh, "<", $file or die "$file: $!";
