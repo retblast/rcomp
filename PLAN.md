@@ -180,6 +180,27 @@ evaluates NixOS with SDDM, validates the generated desktop entries and
 executes the launchers against test programs with an isolated PATH. It checks
 automatic selection and an explicit card path that contains a space.
 
+Run the installed TTY login test on a Linux builder with KVM. Supply the
+two desktop packages from the configuration under test. With both overlays
+in the default package set, run `nix-build --no-out-link tests/login.nix`.
+For explicit package paths, use the following command with Nix store
+directories in `RSHELL_PACKAGE` and `RTERM_PACKAGE`.
+
+```sh
+nix-build --no-out-link tests/login.nix \
+  --arg shellPackage "builtins.storePath \"$RSHELL_PACKAGE\"" \
+  --arg terminalPackage "builtins.storePath \"$RTERM_PACKAGE\""
+```
+
+The VM signs in a regular user on tty1 and runs the registered desktop
+entry. It checks automatic DRM selection on seat0, one RShell instance,
+bar reservation, Super+Return, the focused RTerm window and Super+Q.
+The guest has no checkout or development shell. This passed on virtio-gpu
+with software Vulkan, a locally packaged RShell adapter and a Wayland-capable
+RTerm build. Another RTerm 0.1.0 package started a process without mapping
+a window. Check the exact package with `scripts/test-terminal "$RTERM_PACKAGE/bin/rterm"`
+before the VM run. The TTY test does not cover a display manager or logout.
+
 ## 7. Traps to Avoid
 
 - Do not write GPU blur shaders before Phase 5. Prove nested rendering, DRM/KMS, and IPC with flat surfaces first.
