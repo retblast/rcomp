@@ -466,6 +466,9 @@ Vulkan draws background and bottom surfaces below windows. Top and overlay
 surfaces appear above them. Fullscreen hides all layers except overlays.
 Layer input regions affect pointer targeting. The bar leaves keyboard
 focus with the application. Layer buffers use staged composition.
+Each output caches up to 64 panel textures within 64 MiB. A new buffer
+invalidates the texture. Enable `RCOMP_FRAME_STATS=1` to compare panel
+uploads with reused bytes. The layer test checks both counters.
 
 Run `RCOMP_TEST_LAYER=1 scripts/test-kms` to test a 36 logical pixel top
 bar at 5/3 scale. The guest checks the frame callback, pointer clicks,

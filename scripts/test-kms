@@ -194,6 +194,9 @@ if test -f /layer; then
  wait_key app 37
  if grep -Eq 'wl_keyboard.*key(.*, (34|35|36), [01])' /run/app || grep -Eq 'wl_keyboard.*key(.*, (33|35|37), [01])' /run/demand; then exit 1; fi
  kill "$demand"
+ grep "KMS panel" /run/log
+ grep -q "KMS panel upload_bytes=0 reused_bytes=110592" /run/log
+ test "$(grep -c "KMS panel upload_bytes=110592 reused_bytes=0" /run/log)" = 2
  echo FOCUS_OK
  sleep .4
  exit 0

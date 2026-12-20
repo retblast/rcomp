@@ -1,5 +1,6 @@
 //! Vulkan staging path for KMS devices without shared render buffers.
 mod blit;
+mod panels;
 mod region;
 pub(crate) mod slide;
 use crate::Result;
@@ -12,6 +13,7 @@ pub struct Overlay {
 
 pub struct Scanout {
 	pub previews: slide::Cache,
+	panels: panels::Cache,
 	history: region::History,
 	clear: Option<blit::Clear>,
 	stats: bool,
@@ -57,6 +59,7 @@ impl Scanout {
 		Ok(Self {
 			scaler: None,
 			previews: Default::default(),
+			panels: Default::default(),
 			history: Default::default(),
 			clear: None,
 			stats: std::env::var_os("RCOMP_FRAME_STATS").is_some(),
@@ -348,9 +351,18 @@ impl Scanout {
 				(px(r.x + r.w) - px(r.x)) as u32,
 				(px(r.y + r.h) - px(r.y)) as u32,
 			];
-			self.overlay
-				.get_or_insert_with(|| blit::Scaler::new(&self.device, true))
-				.draw(&self.device, &self.queue, &self.image, frame, blit);
+			let scaler = self
+				.overlay
+				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
+			if let Some(group) =
+				self.panels
+					.texture(panel, scaler, &self.device, &self.queue, self.stats)
+			{
+				scaler.paint(&self.device, &self.queue, &self.image, &group, blit);
+			}
 		}
+	}
+	pub fn prune_panels(&mut self, scene: &crate::outputs::Scene) {
+		self.panels.prune(scene);
 	}
 }

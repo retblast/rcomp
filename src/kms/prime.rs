@@ -57,6 +57,9 @@ impl DisplayHead {
 		stats: bool,
 		sliding: bool,
 	) -> Result<()> {
+		if !sliding {
+			self.renderer.prune_panels(app);
+		}
 		let refresh = app.dirty || app.direct.is_some();
 		if !sliding && let Some(frame) = &app.direct {
 			let (w, h) = self.output.mode.size();

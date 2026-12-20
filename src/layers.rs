@@ -22,6 +22,7 @@ use smithay::{
 pub struct Panel {
 	pub role: LayerSurface,
 	pub frame: Option<(u32, u32, Vec<u8>)>,
+	pub revision: u64,
 	pub rect: Rect,
 	pub state: State,
 	committed: bool,
@@ -232,6 +233,7 @@ impl App {
 		}
 		match buffer {
 			Some(BufferAssignment::NewBuffer(b)) => {
+				panel.revision = panel.revision.wrapping_add(1);
 				if !panel.role.ensure_configured() {
 					b.release();
 					return true;
@@ -304,6 +306,7 @@ impl WlrLayerShellHandler for App {
 		scene.panels.push(Panel {
 			role,
 			frame: None,
+			revision: 0,
 			rect: scene.full_area(),
 			state: State {
 				layer,
