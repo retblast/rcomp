@@ -95,6 +95,30 @@ for i in $(seq 1 100); do
 	sleep .1
 done
 cat /run/log
+if test -f /cross; then
+ trap 'if [ "$?" != 0 ]; then tail -40 /run/a; tail -15 /run/log; fi; poweroff -f' EXIT
+ echo on > "$second"
+ echo change > /sys/class/drm/card0/uevent
+ sleep 2
+ WAYLAND_DEBUG=client scanout_probe ff123456 --drag 2>/run/a &
+ sleep 1
+ echo CROSS_READY
+ for event in START:30:200 RIGHT:31:160 BACK:32:200 DROP:33:160; do
+  stage=${event%%:*}
+  rest=${event#*:}
+  key=${rest%:*}
+  for i in $(seq 1 60); do grep -q "wl_keyboard.*key(.*, $key, 1)" /run/a && break; sleep .1; done
+  grep -q "wl_keyboard.*key(.*, $key, 1)" /run/a
+  grep 'preferred_scale(' /run/a | tail -1 | grep -q "preferred_scale(${rest#*:})"
+  sleep .4
+  echo CROSS_$stage
+ done
+ test "$(grep -c 'wl_pointer.*button(.*, 272, 0)' /run/a)" = 2
+ grep -q 'xdg_toplevel.*configure(768, 576,' /run/a
+ echo CROSS_DONE
+ sleep .5
+ exit 0
+fi
 if test -f /tiles; then
  trap 'if [ "$?" != 0 ]; then tail -20 /run/log /run/a /run/b; fi; poweroff -f' EXIT
  drag=
@@ -364,6 +388,10 @@ if [[ ${RCOMP_SOFTWARE_CURSOR:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
  touch "$root/software"
 fi
+if [[ ${RCOMP_TEST_CROSS:-0} == 1 ]]; then
+ test "$RCOMP_SCALE_120" = 200
+ touch "$root/tiles" "$root/cross"
+fi
 if [[ ${RCOMP_TEST_TILES:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
  touch "$root/tiles"
@@ -379,7 +407,43 @@ echo "Guest diagnostics in $work"
 		-display none -serial file:console -no-reboot \
 		-kernel "$kernel/bzImage" -initrd initrd -append 'console=ttyS0 quiet panic=-1' \
 		-monitor stdio < <(
-			if [[ -f root/tiles ]]; then
+			if [[ -f root/cross ]]; then
+ for state in READY START RIGHT BACK DROP; do
+  for _ in {1..300}; do
+   grep -qs "Power down" console && exit 1
+   if grep -qs "CROSS_$state" console; then
+    if [[ $state != READY ]]; then
+     echo "screendump ${state}_L.ppm gpu 0"
+     echo "screendump ${state}_R.ppm gpu 1"
+    fi
+    case $state in
+     READY)
+      for key in ctrl-alt-shift-right meta_l-shift-spc ctrl-alt-shift-left meta_l-shift-spc; do echo "sendkey $key"; sleep .3; done
+      echo "mouse_move 50 50"; sleep .3; echo "sendkey a" ;;
+     START|RIGHT|BACK)
+      if [[ $state == RIGHT ]]; then
+       delta=-100; key=d
+      else
+       delta=100; key=s
+       if [[ $state == BACK ]]; then
+        echo "mouse_button 0"; sleep .2
+        for key in ctrl-alt-shift-right meta_l-shift-spc ctrl-alt-shift-left; do echo "sendkey $key"; sleep .3; done
+        key=f
+       fi
+       echo "mouse_button 1"; sleep .2
+      fi
+      for _ in {1..30}; do echo "mouse_move $delta $delta"; sleep .02; done
+      if [[ $state == BACK ]]; then echo "mouse_button 0"; fi
+      sleep .4; echo "sendkey $key" ;;
+    esac
+    break
+   fi
+   sleep .1
+  done
+ done
+ exit 0
+fi
+if [[ -f root/tiles ]]; then
  for state in TILES_SPLIT TILES_FOCUS TILES_SMALL TILES_GROWN FLOAT_INITIAL FLOAT_CYCLE FLOAT_MOVE FLOAT_RESIZE FLOAT_BACK FLOAT_FULL FLOAT_UNFULL FLOAT_TILED TILES_LEFT_FULL TILES_LEFT_BACK TILES_FULL TILES_RESTORED TILES_SINGLE; do
   for _ in {1..300}; do
    grep -qs "Power down" console && exit 1
@@ -506,6 +570,25 @@ fi
 		) >monitor 2>&1
 )
 cat "$work/console"
+if [[ -f "$root/cross" ]]; then
+ grep -q CROSS_DONE "$work/console"
+ perl -e '
+ for my $file (@ARGV) {
+  open my $fh, "<", $file or die $!;
+  my ($w,$h)=$file =~ /_L.ppm$/ ? (1280,800) : (1024,768);
+  die "header" unless <$fh> eq "P6\n" && <$fh> eq "$w $h\n" && <$fh> eq "255\n";
+  local $/;
+  my $rgb=<$fh>;
+  my $expected="\0" x ($w*$h*3);
+  my ($x,$y,$side)=$file =~ /START_L/ ? (27,27,333) : $file =~ /RIGHT_R/ ? (757,501,267) :
+    $file =~ /BACK_L/ ? (0,0,333) : $file =~ /DROP_R/ ? (0,0,267) : (0,0,0);
+  for my $row (0..$side-1) {
+   substr($expected,(($y+$row)*$w+$x)*3,$side*3)="\x12\x34\x56" x $side;
+  }
+  die "crossing pixels $file" unless $expected eq $rgb;
+ }' "$work"/{START,RIGHT,BACK,DROP}_{L,R}.ppm
+ exit 0
+fi
 if [[ -f "$root/tiles" ]]; then
  cmp "$work/TILES_SPLIT.ppm" "$work/FLOAT_TILED.ppm"
  cmp "$work/FLOAT_RESIZE.ppm" "$work/FLOAT_BACK.ppm"

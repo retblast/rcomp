@@ -240,6 +240,13 @@ impl App {
 			if let Some(drag) = self.floating.drag.take_if(|d| d.button == button) {
 				if drag.edge != Edge::None {
 					self.resizing(&drag.surface, false);
+				} else {
+					self.cross_output(
+						&drag.surface,
+						self.scene_index(&drag.surface),
+						self.pointer_position().0,
+						true,
+					);
 				}
 				self.refresh_pointer();
 				return !drag.client;
@@ -282,11 +289,60 @@ impl App {
 		}
 		grab
 	}
+	// Keep the press offset in destination-local coordinates. A tiled workspace
+	// only takes ownership on release so crossing it does not reflow its clients.
+	fn cross_output(&mut self, surface: &WlSurface, from: usize, x: f64, release: bool) {
+		let source = &self.scenes[from];
+		if !source.floating || !source.contains(surface) {
+			return;
+		}
+		let destination = self.at_x(x);
+		let origin = source.output.current_location().x;
+		let target = destination.output.current_location().x;
+		if target == origin
+			|| (!release && !destination.floating)
+			|| destination
+				.mapped
+				.as_ref()
+				.is_some_and(|s| self.fullscreen.contains(s))
+			|| self
+				.seat
+				.get_keyboard()
+				.and_then(|k| k.current_focus())
+				.as_ref() != Some(surface)
+		{
+			return;
+		}
+		let Some(to) = self
+			.scenes
+			.iter()
+			.position(|s| s.output == destination.output)
+		else {
+			return;
+		};
+		if let Some(drag) = self.floating.drag.as_mut() {
+			drag.start.0 += f64::from(target - origin);
+		}
+		self.navigate(crate::workspace::Navigation::Move(to as i32 - from as i32));
+	}
 	pub fn float_motion(&mut self, position: (f64, f64)) -> bool {
 		let Some(drag) = &self.floating.drag else {
 			return false;
 		};
-		let i = self.scene_index(&drag.surface);
+		let mut i = self.scene_index(&drag.surface);
+		let source = &self.scenes[i];
+		let local_x = position.0 - f64::from(source.output.current_location().x);
+		if drag.edge == Edge::None
+			&& (local_x < 0. || local_x >= f64::from(source.size.0))
+			&& self.at_x(position.0).floating
+		{
+			let surface = drag.surface.clone();
+			self.cross_output(&surface, i, position.0, false);
+			i = self.scene_index(&surface);
+		}
+		let Some(drag) = &self.floating.drag else {
+			return false;
+		};
 		let scene = &self.scenes[i];
 		if !scene.floating || !scene.contains(&drag.surface) {
 			return true;

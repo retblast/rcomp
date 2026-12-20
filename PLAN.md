@@ -281,7 +281,7 @@ The following bindings apply in standalone sessions.
 | Super+1 through Super+0 | Align workspace 1 through 10 with the focused output, within the strip limits. |
 | Super+wheel | Slide the strip one step per wheel detent. |
 | Super+Shift+Space | Toggle floating mode for the focused workspace in the default layout. |
-| Super+left mouse drag | Move a floating window within its output. |
+| Super+left mouse drag | Move a floating window across outputs. |
 | Super+right mouse drag | Resize a floating window from its lower right corner. |
 | Super+Space | Run `rshell launcher`. |
 | Super+E | Run `nautilus`. |
@@ -389,4 +389,13 @@ a workspace switch, fullscreen restoration and return to tiling. Run
 `RCOMP_TEST_TILES=1 RCOMP_TEST_CLIENT_DRAG=1 scripts/test-kms` to repeat
 the drag sequence through XDG requests. The probe sends a stale serial
 before each valid request and checks the resize state transitions.
-Cross-output dragging and shell drag events remain open.
+When the pointer enters another floating workspace, the window follows it.
+The press offset and window size use logical coordinates. RComp updates the
+preferred scale and keeps the window within the new output. Tiled workspaces
+accept a drop on release. A fullscreen window blocks the drop. Resizes stay
+on the original output.
+
+Run `RCOMP_TEST_CROSS=1 scripts/test-kms` to check a continuous round trip
+between outputs at 5/3 and 4/3 scale and a drop onto a tiled workspace.
+The test checks both displays, scale changes, keyboard focus and button
+release. Shell drag events remain open.
