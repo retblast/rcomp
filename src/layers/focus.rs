@@ -14,7 +14,7 @@ impl App {
 			.iter()
 			.flat_map(|s| s.panels.iter().filter(|p| s.visible_panel(p)))
 	}
-	fn exclusive_panel(&self) -> Option<WlSurface> {
+	pub(crate) fn exclusive_panel(&self) -> Option<WlSurface> {
 		self.visible_panels()
 			.filter(|p| p.above() && p.state.keyboard_interactivity == Keys::Exclusive)
 			.max_by_key(|p| p.state.layer as u8)

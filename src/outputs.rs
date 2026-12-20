@@ -216,6 +216,17 @@ impl Scene {
 }
 
 impl App {
+	pub(crate) fn show_parked(&mut self, current: usize, index: usize) {
+		let workspace = self.strip.at(current);
+		let next = self.parked.remove(index);
+		let scene = &mut self.scenes[current];
+		if let Some(old) = scene.park(workspace) {
+			self.parked.push(old);
+		}
+		scene.show(next);
+		self.configure_windows();
+		self.refresh_pointer();
+	}
 	pub fn cycle_window(&mut self) {
 		let current = self
 			.window_focus()
@@ -228,14 +239,7 @@ impl App {
 		let workspace = self.strip.at(current);
 		let target = if let Some(index) = self.parked.iter().position(|p| p.workspace == workspace)
 		{
-			let next = self.parked.remove(index);
-			let scene = &mut self.scenes[current];
-			if let Some(old) = scene.park(workspace) {
-				self.parked.push(old);
-			}
-			scene.show(next);
-			self.configure_windows();
-			self.refresh_pointer();
+			self.show_parked(current, index);
 			current
 		} else {
 			let Some(other) = (1..self.scenes.len())

@@ -16,7 +16,16 @@ struct Request {
 	version: u8,
 	generation: String,
 	action: u64,
-	focus_workspace: Id,
+	#[serde(flatten)]
+	command: Command,
+}
+
+#[derive(Deserialize, Serialize, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Command {
+	FocusWorkspace(Id),
+	FocusWindow(String),
+	CloseWindow(String),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -34,6 +43,7 @@ enum Status {
 	StaleSession,
 	Inactive,
 	UnknownWorkspace,
+	UnknownWindow,
 	Unavailable,
 }
 
@@ -48,10 +58,31 @@ impl Request {
 		if !active {
 			return Status::Inactive;
 		}
-		match app.focus_workspace(self.focus_workspace) {
-			Err(FocusError::Unknown) => Status::UnknownWorkspace,
-			Err(FocusError::Unavailable) => Status::Unavailable,
-			Ok(()) => Status::Applied,
+		match &self.command {
+			Command::FocusWorkspace(id) => match app.focus_workspace(*id) {
+				Err(FocusError::Unknown) => Status::UnknownWorkspace,
+				Err(FocusError::Unavailable) => Status::Unavailable,
+				Ok(()) => Status::Applied,
+			},
+			Command::FocusWindow(id) | Command::CloseWindow(id) => {
+				let Some(surface) = app.windows.find(id) else {
+					return Status::UnknownWindow;
+				};
+				if matches!(self.command, Command::CloseWindow(_)) {
+					let Some(top) = app
+						.xdg_shell_state
+						.toplevel_surfaces()
+						.iter()
+						.find(|t| t.wl_surface() == &surface)
+					else {
+						return Status::UnknownWindow;
+					};
+					top.send_close();
+				} else if !app.activate_window(surface) {
+					return Status::Unavailable;
+				}
+				Status::Applied
+			}
 		}
 	}
 }
@@ -105,13 +136,13 @@ impl Input {
 	}
 }
 
-pub fn focus(generation: String, workspace: u64, action: u64) -> Result<()> {
+pub fn send(generation: String, command: Command, action: u64) -> Result<()> {
 	let mut socket = super::connect()?;
 	let request = Request {
 		version: 1,
 		generation,
 		action,
-		focus_workspace: Id::from_raw(workspace),
+		command,
 	};
 	let mut line = serde_json::to_vec(&request)?;
 	line.push(b'\n');
@@ -125,10 +156,10 @@ pub fn focus(generation: String, workspace: u64, action: u64) -> Result<()> {
 			if reply.result == Status::Applied && reply.generation == request.generation {
 				return Ok(());
 			}
-			return Err("workspace request rejected".into());
+			return Err("shell request rejected".into());
 		}
 	}
-	Err("workspace stream closed before reply".into())
+	Err("shell stream closed before reply".into())
 }
 
 #[test]
@@ -144,4 +175,17 @@ fn test_ipc_action_fragmented_and_coalesced_requests() -> io::Result<()> {
 	assert_eq!(actions, [42, 42]);
 	assert!(input.consume(&[b'x'; 1025], |_| Ok(())).is_err());
 	Ok(())
+}
+
+#[test]
+fn test_ipc_action_requires_one_target() {
+	for extra in [
+		r#","close_window":"x""#,
+		r#","unknown":0"#,
+		r#","focus_workspace":1"#,
+	] {
+		let request =
+			format!(r#"{{"version":1,"generation":"a","action":7,"focus_window":"x"{extra}}}"#);
+		assert!(serde_json::from_str::<Request>(&request).is_err());
+	}
 }

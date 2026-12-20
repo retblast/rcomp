@@ -190,6 +190,8 @@ if test -f /session; then
  for i in $(seq 1 60); do grep -qs WINDOW_DONE /run/windows && break; sleep .1; done
  grep -qx 'WINDOW_TITLE Zebra' /run/windows
  grep -qx 'WINDOW_APP org.example.Zebra' /run/windows
+ window=$(awk '/^WINDOW_ID /{print $2;exit}' /run/windows)
+ test -n "$window"
  rcomp --snapshot >/run/single
  echo SHELL_LAUNCHED
  for i in $(seq 1 80); do grep -qs '"number":2' /run/snapshots && break; sleep .1; done
@@ -207,6 +209,14 @@ if test -f /session; then
 
  sleep .4
  echo IPC_RETURN
+ for i in $(seq 1 80); do tail -1 /run/snapshots | grep -q '"number":2' && break; sleep .1; done
+ tail -1 /run/snapshots | grep -q '"number":2'
+ if rcomp --close-window stale "$window" 45 >/run/reply; then exit 1; fi
+ grep -q '"action":45,"result":"stale_session"' /run/reply
+ rcomp --focus-window "$generation" "$window" 46 >/run/reply
+ grep -q '"action":46,"result":"applied"' /run/reply
+ sleep .5
+ echo WINDOW_RETURN
  sleep .6
  kill -KILL "$(cat /run/shell-pid)"
  for i in $(seq 1 60); do grep 'xdg_toplevel.*configure(' /run/launched | tail -1 | grep -q "configure($full," && break; sleep .1; done
@@ -221,12 +231,32 @@ if test -f /session; then
  grep -qx 'WINDOW_TITLE Zebra edited' /run/windows
  grep -qx 'WINDOW_APP org.example.Editor' /run/windows
  rcomp --snapshot | sed 's/^/RENAMED /'
- echo WINDOW_RENAMED
+ WAYLAND_DEBUG=client scanout_probe ff123456 2>/run/second &
+ second_app=$!
+ for i in $(seq 1 60); do grep -qs 'wl_keyboard.*enter(' /run/second && break; sleep .1; done
+ grep -q 'wl_keyboard.*enter(' /run/second
+ sleep .4
+ echo WINDOW_OTHER
+ sleep .6
+ rcomp --focus-window "$generation" "$window" 47 >/run/reply
+ grep -q '"action":47,"result":"applied"' /run/reply
+ sleep .4
+ echo WINDOW_SELECTED
+ sleep .6
+ rcomp --close-window "$generation" "$window" 48 >/run/reply
+ grep -q '"action":48,"result":"applied"' /run/reply
  for i in $(seq 1 60); do grep -qs WINDOW_CLOSED /run/windows && break; sleep .1; done
  grep -qx WINDOW_CLOSED /run/windows
  wait "$observer"
- test "$(grep -c '^WINDOW_OPEN' /run/windows)" = 1
- cat /run/windows
+ test "$(grep -c '^WINDOW_OPEN' /run/windows)" = 2
+ echo "WINDOW_ID $window"
+ grep -q 'xdg_toplevel.*close(' /run/launched
+ if rcomp --focus-window "$generation" "$window" 49 >/run/reply; then exit 1; fi
+ grep -q '"action":49,"result":"unknown_window"' /run/reply
+ kill -0 "$second_app"
+ sleep .4
+ echo WINDOW_REMAINING
+ wait "$second_app"
  rcomp --snapshot | sed 's/^/CLOSED /'
  echo WINDOWS_OK
  exit 0
@@ -672,14 +702,15 @@ echo "Guest diagnostics in $work"
 		-kernel "$kernel/bzImage" -initrd initrd -append 'console=ttyS0 quiet panic=-1' \
 		-monitor stdio < <(
 			if [[ -f root/session ]]; then
- for state in SHELL_BAR SHELL_LAUNCHER SHELL_LAUNCHED IPC_AWAY IPC_RETURN SHELL_GONE WINDOW_RENAMED; do
+ for state in SHELL_BAR SHELL_LAUNCHER SHELL_LAUNCHED IPC_AWAY IPC_RETURN WINDOW_RETURN SHELL_GONE WINDOW_OTHER WINDOW_SELECTED WINDOW_REMAINING; do
   for _ in {1..200}; do
    grep -qs 'Power down' console && exit 1
    if grep -qs "$state" console; then
     echo "screendump $state.ppm"
     case "$state" in
      SHELL_GONE) sleep .3; echo 'sendkey r' ;;
-     WINDOW_RENAMED) echo 'sendkey meta_l-q' ;;
+     IPC_RETURN) sleep .3; echo 'sendkey ctrl-alt-right' ;;
+     WINDOW_REMAINING) sleep .3; echo 'sendkey meta_l-q' ;;
      SHELL_BAR) echo 'sendkey meta_l-spc' ;;
      SHELL_LAUNCHED) sleep .3; echo 'sendkey ctrl-alt-right'; ;;
      SHELL_LAUNCHER)
@@ -979,16 +1010,17 @@ if [[ -f "$root/session" ]]; then
    local $/;
    my $frame=<$fh>;
    $frame =~ s/\AP6\n1280 800\n255\n// or die "frame header";
-   my $top=$file =~ /SHELL_GONE/ ? 0 : 36*$scale/120;
+   my $top=$file =~ /SHELL_GONE|WINDOW_(OTHER|SELECTED|REMAINING)/ ? 0 : 36*$scale/120;
    if ($file =~ /IPC_AWAY/) {
     die "hidden application $file" unless substr($frame,$top*1280*3) eq "\0" x ((800-$top)*1280*3);
     next;
    }
-   my $row="\x13\x57\x9b" x $size . "\0" x ((1280-$size)*3);
+   my $color=$file =~ /WINDOW_(OTHER|REMAINING)/ ? "\x12\x34\x56" : "\x13\x57\x9b";
+   my $row=$color x $size . "\0" x ((1280-$size)*3);
    my $expected=$row x $size . "\0" x ((800-$size-$top)*1280*3);
    die "application pixels $file" unless substr($frame,$top*1280*3) eq $expected;
   }
- ' "$work"/SHELL_{LAUNCHED,GONE}.ppm "$work"/IPC_{AWAY,RETURN}.ppm
+ ' "$work"/SHELL_{LAUNCHED,GONE}.ppm "$work"/IPC_{AWAY,RETURN}.ppm "$work"/WINDOW_{RETURN,OTHER,SELECTED,REMAINING}.ppm
  exit 0
 fi
 if [[ -x "$root/bin/rshell-probe" ]]; then

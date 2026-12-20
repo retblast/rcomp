@@ -576,4 +576,18 @@ Unmapping closes the handle. Layer surfaces are excluded.
 The session VM binds the list from a separate client after application
 launch. It compares identifiers across both interfaces, switches workspaces,
 changes the title and application ID, then verifies removal after close.
-The standard list provides discovery only. Window control remains open.
+The standard list provides discovery only. The shell socket also accepts
+`rcomp --focus-window GENERATION ID ACTION` and
+`rcomp --close-window GENERATION ID ACTION`. Use the opaque window ID.
+On the wire, replace the workspace field with one string field named
+`focus_window` or `close_window`. Each request must have exactly one target.
+
+Focus restores the workspace, selects the requested stack member and raises
+a floating window. An exclusive shell panel blocks focus requests. Close
+sends the XDG close event without changing focus. An applied close request
+can still leave the window open if the application asks to save work.
+Watch the feed for removal. An expired ID returns `unknown_window`.
+
+The session test returns to a hidden window by ID, opens another client,
+selects the original window, closes it and checks the remaining client.
+It also checks stale session rejection and reuse of an expired ID.

@@ -80,6 +80,12 @@ impl Windows {
 			self.list.remove_toplevel(&entry.handle);
 		}
 	}
+	pub fn find(&self, id: &str) -> Option<WlSurface> {
+		self.mapped
+			.iter()
+			.find(|(_, entry)| entry.metadata.id == id)
+			.map(|(surface, _)| surface.clone())
+	}
 	pub fn get(&self, surface: &WlSurface) -> Option<Rc<Metadata>> {
 		self.mapped.get(surface).map(|entry| entry.metadata.clone())
 	}
@@ -91,3 +97,42 @@ impl ForeignToplevelListHandler for App {
 	}
 }
 smithay::delegate_foreign_toplevel_list!(App);
+
+impl App {
+	pub fn activate_window(&mut self, surface: WlSurface) -> bool {
+		if self.exclusive_panel().is_some() {
+			return false;
+		}
+		let output = if let Some(output) = self.scenes.iter().position(|s| s.contains(&surface)) {
+			output
+		} else {
+			let Some(workspace) = self
+				.parked
+				.iter()
+				.find(|p| p.surface == surface)
+				.map(|p| p.workspace)
+			else {
+				return false;
+			};
+			if self.focus_workspace(workspace).is_err() {
+				return false;
+			}
+			let output = self.navigation_output();
+			// Navigation can restore this window or a different member of its stack.
+			if !self.scenes[output].contains(&surface) {
+				let Some(index) = self.parked.iter().position(|p| p.surface == surface) else {
+					return false;
+				};
+				self.show_parked(output, index);
+			}
+			output
+		};
+		self.swipe.cancel();
+		if self.scenes[output].floating {
+			self.raise_float(&surface);
+		} else {
+			self.focus_window(Some(surface));
+		}
+		true
+	}
+}
