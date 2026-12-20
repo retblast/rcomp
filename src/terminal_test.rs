@@ -40,6 +40,8 @@ IFS= read -r line
 				"WAYLAND_DISPLAY",
 				listener.socket_name().ok_or("missing socket")?,
 			)
+			.env("WAYLAND_DEBUG", "client")
+			.stderr(fs::File::create(root.join("wire"))?)
 			.env("HOME", &root)
 			.env("XDG_CONFIG_HOME", &root)
 			.env("XDG_CACHE_HOME", &root)
@@ -98,6 +100,7 @@ IFS= read -r line
 					after[0] > before[0] && after[1] > before[1],
 					"{before:?} -> {after:?}"
 				);
+				check_pointer(&mut app, time)?;
 				app.xdg_shell_state
 					.toplevel_surfaces()
 					.first()
@@ -111,9 +114,68 @@ IFS= read -r line
 		if let Some(status) = child.0.try_wait()? {
 			assert_eq!(step, 4, "unexpected exit {status}");
 			assert!(status.success(), "{status}");
+			let trace = fs::read_to_string(root.join("wire"))?;
+			for event in [".enter(", ".button(", ".axis(", ".axis_stop(", ".leave("] {
+				assert!(
+					trace
+						.lines()
+						.any(|line| line.contains("wl_pointer") && line.contains(event)),
+					"missing wl_pointer{event}"
+				);
+			}
 			return Ok(());
 		}
 		thread::sleep(Duration::from_millis(5));
 	}
 	Err(format!("terminal timed out at step {step}").into())
+}
+
+fn check_pointer(app: &mut super::App, time: u32) -> Result<()> {
+	use winit::{
+		dpi::PhysicalPosition,
+		event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
+	};
+	let device_id = DeviceId::dummy();
+	let pointer = app.seat.get_pointer().ok_or("missing pointer")?;
+	app.input(
+		&WindowEvent::CursorMoved {
+			device_id,
+			position: PhysicalPosition::new(350., 250.),
+		},
+		time,
+	);
+	assert_eq!(pointer.current_focus(), app.mapped);
+	for state in [ElementState::Pressed, ElementState::Released] {
+		app.input(
+			&WindowEvent::MouseInput {
+				device_id,
+				state,
+				button: MouseButton::Left,
+			},
+			time,
+		);
+	}
+	for (delta, phase) in [
+		(MouseScrollDelta::LineDelta(0., -1.), TouchPhase::Moved),
+		(
+			MouseScrollDelta::PixelDelta(PhysicalPosition::new(2.5, 0.)),
+			TouchPhase::Started,
+		),
+		(
+			MouseScrollDelta::PixelDelta(PhysicalPosition::new(0., 0.)),
+			TouchPhase::Ended,
+		),
+	] {
+		app.input(
+			&WindowEvent::MouseWheel {
+				device_id,
+				delta,
+				phase,
+			},
+			time,
+		);
+	}
+	app.input(&WindowEvent::CursorLeft { device_id }, time);
+	assert!(pointer.current_focus().is_none());
+	Ok(())
 }

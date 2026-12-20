@@ -1,6 +1,7 @@
 mod damage;
 mod relay;
 mod renderer;
+mod scroll;
 mod server;
 use rustix::event::{PollFd, PollFlags, poll};
 use std::{

@@ -137,6 +137,7 @@ use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 impl smithay::wayland::output::OutputHandler for App {}
 smithay::delegate_output!(App);
 pub struct App {
+	scroll: crate::scroll::Scroll,
 	pub relay: Option<crate::relay::Relay>,
 	pub dmabuf: smithay::wayland::dmabuf::DmabufState,
 	pub dh: wayland_server::DisplayHandle,
@@ -181,6 +182,7 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 			data_device_state: DataDeviceState::new::<App>(&dh),
 			seat,
 			dirty: false,
+			scroll: Default::default(),
 			mapped: None,
 			relay: None,
 			dmabuf: smithay::wayland::dmabuf::DmabufState::new(),
@@ -399,11 +401,32 @@ impl App {
 				);
 				p.frame(self);
 			}
+			E::MouseWheel { delta, phase, .. } => {
+				if let Some(frame) = self.scroll.event(*delta, *phase, time) {
+					p.axis(self, frame);
+					p.frame(self);
+				}
+			}
+			E::CursorLeft { .. } => {
+				self.scroll = Default::default();
+				p.motion(
+					self,
+					None,
+					&MotionEvent {
+						location: p.current_location(),
+						serial,
+						time,
+					},
+				);
+				p.frame(self);
+			}
 			E::MouseInput { button, state, .. } => {
 				let button = match button {
 					MouseButton::Left => 272,
 					MouseButton::Right => 273,
 					MouseButton::Middle => 274,
+					MouseButton::Back => 275,
+					MouseButton::Forward => 276,
 					_ => return,
 				};
 				p.button(
