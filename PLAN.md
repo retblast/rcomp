@@ -1,6 +1,6 @@
 # rcomp Architecture and Roadmap
 
-Status: nested single-window prototype. Phases 0 and 1 are in progress. The v0.5 target is a full workday on the standalone desktop.
+Status: nested single-window prototype and experimental standalone KMS output. Phases 0 through 2 are in progress. The v0.5 target is a full workday on the standalone desktop.
 
 ## 1. Goal
 
@@ -151,3 +151,23 @@ measure display latency, verify pixels or prove direct scanout.
 [Aizome's benchmark](https://github.com/bitemyapp/sekka/blob/3d14ce6a7d9c53c6e39be3e98ca6c958c0e8770b/desktop/aizome/crates/aizome-comp/examples/frame_bench.rs)
 and [nested backend](https://github.com/bitemyapp/sekka/blob/3d14ce6a7d9c53c6e39be3e98ca6c958c0e8770b/desktop/aizome/crates/aizome-comp-core/src/backend/winit.rs)
 are references for isolated load tests and damage tracking.
+
+## 9. Standalone display bring-up
+
+Build with `nix-shell --run 'cargo build --locked'`, then run
+`scripts/test-kms` on an x86_64 NixOS host with KVM, QEMU and Mesa Lavapipe.
+The test boots an isolated kernel and initramfs with a virtio GPU. It passes
+no host card, disks or input devices to the guest. It uses a real shared-memory
+Wayland client and checks QEMU screen captures before and after client exit.
+The guest must report two completed page flips. Diagnostics and captures
+are under `target/kms.*`.
+
+Only use `rcomp --drm DEVICE` in a disposable VM during this phase. It takes
+DRM master directly. The backend picks a connected output and preferred mode,
+uses two XRGB framebuffers, and completes the callbacks for each submitted
+frame on its flip event. The Vulkan staging path reads back pixels and copies
+rows into the display buffer. It prioritizes compatibility during bring-up.
+
+The VM verifies single-output modesetting and presentation. Physical seat
+management, VT pause and resume, input devices, hotplug, simultaneous outputs,
+fractional scaling, direct GPU buffer import and HDR remain open.

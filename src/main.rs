@@ -1,6 +1,8 @@
 mod damage;
+mod kms;
 mod relay;
 mod renderer;
+mod scanout;
 mod scroll;
 mod server;
 use rustix::event::{PollFd, PollFlags, poll};
@@ -81,6 +83,16 @@ impl ApplicationHandler for Desktop {
 	}
 }
 fn main() -> Result<()> {
+	let mut args = std::env::args_os().skip(1);
+	if let Some(option) = args.next() {
+		if option == "--drm"
+			&& let Some(path) = args.next()
+			&& args.next().is_none()
+		{
+			return kms::run(std::path::Path::new(&path));
+		}
+		return Err("usage: rcomp [--drm DEVICE]".into());
+	}
 	let mut events = EventLoop::new()?;
 	let (mut display, app, listener) = server::init()?;
 	let mut desktop = Desktop {

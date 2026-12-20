@@ -1,9 +1,10 @@
 [package]
 name = "rcomp"
-version = "0.1.0-dev"
+version = "0.2.0-dev.1"
 edition = "2024"
 
 [dependencies]
+drm = "0.14"
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-protocols = { version = "0.32", features = ["client"] }

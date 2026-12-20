@@ -196,26 +196,31 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 	state.seat.add_pointer();
 	Ok((display, state, ListeningSocket::bind_auto("rcomp", 0..32)?))
 }
-pub fn send_frames_surface_tree(surface: &wl_surface::WlSurface, time: u32) {
-	with_surface_tree_downward(
-		surface,
-		(),
-		|_, _, &()| TraversalAction::DoChildren(()),
-		|_surf, states, &()| {
-			// the surface may not have any user_data if it is a subsurface and has not
-			// yet been commited
-			for callback in states
-				.cached_state
-				.get::<SurfaceAttributes>()
-				.current()
-				.frame_callbacks
-				.drain(..)
-			{
-				callback.done(time);
-			}
-		},
-		|_, _, &()| true,
-	);
+#[derive(Default)]
+pub struct FrameCallbacks(Vec<wayland_server::protocol::wl_callback::WlCallback>);
+impl FrameCallbacks {
+	pub fn complete(self, time: u32) {
+		for callback in self.0 {
+			callback.done(time);
+		}
+	}
+	fn collect(&mut self, surface: &wl_surface::WlSurface) {
+		with_surface_tree_downward(
+			surface,
+			(),
+			|_, _, &()| TraversalAction::DoChildren(()),
+			|_surf, states, &()| {
+				self.0.append(
+					&mut states
+						.cached_state
+						.get::<SurfaceAttributes>()
+						.current()
+						.frame_callbacks,
+				);
+			},
+			|_, _, &()| true,
+		);
+	}
 }
 
 #[derive(Default)]
@@ -328,10 +333,13 @@ impl App {
 		buffer.release();
 	}
 	pub fn resize(&mut self, w: u32, h: u32) {
+		self.set_mode(w, h, 60000)
+	}
+	pub fn set_mode(&mut self, w: u32, h: u32, refresh: i32) {
 		self.size = (w as i32, h as i32);
 		let mode = Mode {
 			size: self.size.into(),
-			refresh: 60000,
+			refresh,
 		};
 		let old = self.output.current_mode();
 		self.output
@@ -347,10 +355,15 @@ impl App {
 			t.send_pending_configure();
 		}
 	}
-	pub fn done(&self, time: u32) {
+	pub fn take_callbacks(&self) -> FrameCallbacks {
+		let mut callbacks = FrameCallbacks::default();
 		for t in self.xdg_shell_state.toplevel_surfaces() {
-			send_frames_surface_tree(t.wl_surface(), time)
+			callbacks.collect(t.wl_surface());
 		}
+		callbacks
+	}
+	pub fn done(&self, time: u32) {
+		self.take_callbacks().complete(time)
 	}
 	pub fn key(&mut self, code: u32, pressed: bool, time: u32) {
 		use smithay::backend::input::KeyState;
