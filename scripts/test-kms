@@ -83,6 +83,9 @@ echo CLIENT_VISIBLE
 sleep 3
 grep -Eq 'wl_keyboard.*\.key\(.*, 30, 1\)' /run/wire
 grep -Eq 'wl_keyboard.*\.key\(.*, 30, 0\)' /run/wire
+grep -Eq 'wl_keyboard.*\.modifiers\(.*, 1\)' /run/wire
+if grep -Eq 'wl_keyboard.*\.key\(.*, 37, [01]\)' /run/wire; then exit 1; fi
+echo LAYOUT_OK
 grep -Eq 'wl_pointer.*\.button\(.*, 272, 1\)' /run/wire
 grep -Eq 'wl_pointer.*\.button\(.*, 272, 0\)' /run/wire
 grep -Eq 'wl_pointer.*\.motion\(' /run/wire
@@ -169,6 +172,8 @@ echo "Guest diagnostics in $work"
 						echo "screendump $state.ppm"
 						if [[ $state == CLIENT_VISIBLE ]]; then
 							echo "sendkey a"
+							sleep .2
+							echo "sendkey meta_l-k"
 							echo "mouse_move 50 50"
 							sleep .1
 							echo "mouse_move 10 10"
@@ -190,6 +195,7 @@ cat "$work/console"
 grep -q 'KMS flip complete' "$work/console"
 grep -q "CLIENT_CLOSED" "$work/console"
 grep -q "INPUT_OK" "$work/console"
+grep -q "LAYOUT_OK" "$work/console"
 grep -q "HOTPLUG_OK" "$work/console"
 grep -q "VT_OK" "$work/console"
 grep -q "HEADLESS_OK" "$work/console"

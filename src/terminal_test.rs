@@ -69,14 +69,29 @@ IFS= read -r line
 		let size = app.frame.as_ref().map(|(w, h, _)| (*w, *h));
 		match step {
 			0 if size == Some((800, 600)) && root.join("before").exists() => {
-				for code in [30, 48, 46, 28] {
+				for code in [30, 48, 46, 39] {
 					app.key(code, true, time);
 					app.key(code, false, time);
 				}
+				// The same physical key produces ñ on Spanish and ; on US.
+				for us_first in [true, false] {
+					app.device_key(39, true, time, us_first);
+					app.device_key(39, false, time, us_first);
+				}
+				app.key(125, true, time);
+				app.key(37, true, time);
+				app.key(125, false, time);
+				app.key(37, false, time);
+				for us_first in [false, true] {
+					app.device_key(39, true, time, us_first);
+					app.device_key(39, false, time, us_first);
+				}
+				app.key(28, true, time);
+				app.key(28, false, time);
 				step = 1;
 			}
 			1 if root.join("input").metadata().is_ok_and(|m| m.len() > 0) => {
-				assert_eq!(fs::read_to_string(root.join("input"))?, "abc\n");
+				assert_eq!(fs::read_to_string(root.join("input"))?, "abcñ;ñ;ñ\n");
 				app.resize(1024, 768);
 				step = 2;
 			}

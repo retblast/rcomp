@@ -137,6 +137,7 @@ use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 impl smithay::wayland::output::OutputHandler for App {}
 smithay::delegate_output!(App);
 pub struct App {
+	layouts: crate::keyboard::Layouts,
 	intercepted_vts: u16,
 	scroll: crate::scroll::Scroll,
 	pub relay: Option<crate::relay::Relay>,
@@ -185,6 +186,7 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 			dirty: false,
 			scroll: Default::default(),
 			intercepted_vts: 0,
+			layouts: Default::default(),
 			mapped: None,
 			relay: None,
 			dmabuf: smithay::wayland::dmabuf::DmabufState::new(),
@@ -194,7 +196,14 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 			frame: None,
 		}
 	};
-	state.seat.add_keyboard(Default::default(), 400, 25)?;
+	state.seat.add_keyboard(
+		smithay::input::keyboard::XkbConfig {
+			layout: "es,us",
+			..Default::default()
+		},
+		400,
+		25,
+	)?;
 	state.seat.add_pointer();
 	Ok((display, state, ListeningSocket::bind_auto("rcomp", 0..32)?))
 }
@@ -393,8 +402,27 @@ impl App {
 		Some(vt as i32)
 	}
 	pub fn key(&mut self, code: u32, pressed: bool, time: u32) {
+		self.device_key(code, pressed, time, false);
+	}
+	pub fn device_key(&mut self, code: u32, pressed: bool, time: u32, us_first: bool) {
 		use smithay::backend::input::KeyState;
 		if let Some(k) = self.seat.get_keyboard() {
+			let mods = k.modifier_state();
+			let shortcut = mods.logo
+				&& !mods.ctrl
+				&& !mods.alt && !mods.shift
+				&& !mods.iso_level3_shift
+				&& !mods.iso_level5_shift;
+			let consumed = self.layouts.intercept(code, pressed, shortcut);
+			let group = self.layouts.group(us_first);
+			if pressed && mods.serialized.layout_effective != group {
+				k.with_xkb_state(self, |mut state| {
+					state.set_layout(smithay::input::keyboard::Layout(group));
+				});
+			}
+			if consumed {
+				return;
+			}
 			k.input::<(), _>(
 				self,
 				(code + 8).into(),

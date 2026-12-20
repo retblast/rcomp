@@ -173,6 +173,14 @@ libseat. Supplying one or more `--input` paths selects
 only those devices and disables automatic discovery. Touchpad settings
 apply on each device addition.
 
+The seat advertises an XKB `es,us` keymap. The standalone backend starts
+both DaKai keyboard interfaces in US English and other keyboards in Spanish.
+Super+K swaps both preferences. A key press selects the group for its source
+device before the client receives the key. The nested backend sees a single
+host keyboard and starts in Spanish. The terminal test checks the resulting
+text in a real PTY. The VM checks that the group changes and the shortcut's
+K press and release stay out of the client event stream.
+
 The guest runs udev with the input classification rule. It sends keystrokes,
 motion, clicks and wheel events through a USB keyboard and a virtio mouse.
 It removes the keyboard, waits for the removal event, plugs in a replacement,

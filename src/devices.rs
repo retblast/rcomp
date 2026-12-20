@@ -125,7 +125,12 @@ pub fn dispatch(
 							eprintln!("Cannot switch to VT {vt}: {error}");
 						}
 					} else {
-						app.key(e.key(), pressed, e.time());
+						app.device_key(
+							e.key(),
+							pressed,
+							e.time(),
+							crate::keyboard::starts_in_us(e.device().name()),
+						);
 					}
 				}
 			}
