@@ -113,6 +113,8 @@ impl App {
 				self.scenes[0].scale,
 			));
 		}
+		self.park_visible();
+		self.strip.fit(modes.len());
 		let mut old = std::mem::take(&mut self.scenes);
 		let mut x = 0;
 		for (name, mode, scale) in modes {
@@ -125,10 +127,7 @@ impl App {
 			x += scene.size.0;
 			self.scenes.push(scene);
 		}
-		for mut removed in old {
-			if let Some(window) = removed.park() {
-				self.parked.push(window);
-			}
+		for removed in old {
 			self.dh.remove_global::<App>(removed.global);
 		}
 		self.restore_windows();
@@ -147,38 +146,30 @@ impl App {
 	}
 
 	pub fn restore_windows(&mut self) {
-		// Give returning connectors first choice before assigning overflow.
-		for exact in [true, false] {
-			for scene in &mut self.scenes {
-				if scene.mapped.is_some() {
-					continue;
-				}
-				let Some(index) = self
-					.parked
-					.iter()
-					.rposition(|p| !exact || p.connector == scene.output.name())
-				else {
-					continue;
-				};
-				let window = self.parked.remove(index);
-				scene.show(window);
+		for (index, scene) in self.scenes.iter_mut().enumerate() {
+			if scene.mapped.is_some() {
+				continue;
+			}
+			let id = self.strip.at(index);
+			if let Some(i) = self.parked.iter().rposition(|p| p.workspace == id) {
+				scene.show(self.parked.remove(i));
 			}
 		}
 	}
 }
 
 pub struct Parked {
-	connector: String,
+	pub workspace: crate::workspace::Id,
 	pub surface: WlSurface,
 	pub direct: Option<std::rc::Rc<crate::direct::Frame>>,
 	pub frame: Option<(u32, u32, Vec<u8>)>,
 }
 impl Scene {
-	pub fn park(&mut self) -> Option<Parked> {
+	pub fn park(&mut self, workspace: crate::workspace::Id) -> Option<Parked> {
 		let surface = self.mapped.take()?;
 		self.output.leave(&surface);
 		Some(Parked {
-			connector: self.output.name(),
+			workspace,
 			surface,
 			direct: self.direct.take(),
 			frame: self.frame.take(),
@@ -196,16 +187,12 @@ impl App {
 			.as_ref()
 			.map(|s| self.scene_index(s))
 			.unwrap_or_default();
-		let name = self.scenes[current].output.name();
-		let target = if let Some(index) = self
-			.parked
-			.iter()
-			.position(|p| p.connector == name)
-			.or_else(|| (!self.parked.is_empty()).then_some(0))
+		let workspace = self.strip.at(current);
+		let target = if let Some(index) = self.parked.iter().position(|p| p.workspace == workspace)
 		{
 			let next = self.parked.remove(index);
 			let scene = &mut self.scenes[current];
-			if let Some(old) = scene.park() {
+			if let Some(old) = scene.park(workspace) {
 				self.parked.push(old);
 			}
 			scene.show(next);

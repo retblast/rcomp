@@ -123,6 +123,7 @@ grep -Eq 'wl_pointer.*\.button\(.*, 272, 1\)' /run/wire
 grep -Eq 'wl_pointer.*\.button\(.*, 272, 0\)' /run/wire
 grep -Eq 'wl_pointer.*\.motion\(' /run/wire
 grep -Eq 'wl_pointer.*\.axis\(' /run/wire
+grep "wl_pointer.*axis(" /run/wire
 echo INPUT_OK
 echo REMOVE_KEYBOARD
 for i in $(seq 1 100); do grep -q "input removed" /run/log && break; sleep .1; done
@@ -255,6 +256,23 @@ if grep -Eq 'wl_keyboard.*\.key\(.*, 18, 1\)' /run/left || grep -Eq 'wl_keyboard
 cursor_is 1 true
 cursor_is 2 false
 echo CROSSING_OK
+for stage in SHIFTED TRAILING RESTORED MOVED RETURNED WHEEL BACK; do
+ case "$stage" in
+  SHIFTED) trace=right; key=34 ;;
+  TRAILING) sleep .7; echo STRIP_TRAILING; continue ;;
+  RESTORED) trace=left; key=35 ;;
+  MOVED) trace=left; key=36 ;;
+  RETURNED) trace=left; key=37 ;;
+  WHEEL) trace=right; key=38 ;;
+  BACK) trace=left; key=50 ;;
+ esac
+ for i in $(seq 1 50); do grep -Eq "wl_keyboard.*key\(.*, $key, 1\)" /run/$trace && break; sleep .1; done
+ grep -Eq "wl_keyboard.*key\(.*, $key, 1\)" /run/$trace || { tail -20 /run/left; tail -20 /run/right; exit 1; }
+ sleep .3
+ echo "STRIP_$stage"
+done
+if grep -Eq 'wl_keyboard.*key\(.*, (105|106|2|11|23), [01]\)' /run/left /run/right; then exit 1; fi
+sleep .4
 echo off > "$second"
 echo change > /sys/class/drm/card0/uevent
 for i in $(seq 1 60); do grep -q 'global_remove' /run/right && break; sleep .1; done
@@ -304,7 +322,7 @@ echo "Guest diagnostics in $work"
 				done
 				exit 0
 			fi
-			for state in CLIENT_VISIBLE REMOVE_KEYBOARD REPLACE_KEYBOARD KEYBOARD_READY VT_REQUEST VT_INACTIVE VISIBLE_AGAIN DISPLAY_RESTORED BASE_WINDOW LAUNCH_WINDOW SECOND_WINDOW FIRST_AGAIN SECOND_AGAIN AFTER_CLOSE CLIENT_CLOSED PROBE_FRAME_0 PROBE_FRAME_1 PROBE_FRAME_2 BOTH_VISIBLE RETURN_LEFT LEFT_ONLY BOTH_RESTORED; do
+			for state in CLIENT_VISIBLE REMOVE_KEYBOARD REPLACE_KEYBOARD KEYBOARD_READY VT_REQUEST VT_INACTIVE VISIBLE_AGAIN DISPLAY_RESTORED BASE_WINDOW LAUNCH_WINDOW SECOND_WINDOW FIRST_AGAIN SECOND_AGAIN AFTER_CLOSE CLIENT_CLOSED PROBE_FRAME_0 PROBE_FRAME_1 PROBE_FRAME_2 BOTH_VISIBLE RETURN_LEFT CROSSING_OK STRIP_SHIFTED STRIP_TRAILING STRIP_RESTORED STRIP_MOVED STRIP_RETURNED STRIP_WHEEL STRIP_BACK LEFT_ONLY BOTH_RESTORED; do
 				for _ in {1..300}; do
 					if grep -qs "Power down" console; then exit 1; fi
 					if grep -qs "$state" console; then
@@ -331,6 +349,22 @@ echo "Guest diagnostics in $work"
 						if [[ $state == RETURN_LEFT ]]; then
 							for _ in {1..24}; do echo "mouse_move -100 0"; sleep .02; done
 							echo "sendkey f"
+							break
+						fi
+						if [[ $state == CROSSING_OK || $state == STRIP_* ]]; then
+							if [[ $state != CROSSING_OK ]]; then
+								echo "screendump ${state}_L.ppm gpu 0"
+								echo "screendump ${state}_R.ppm gpu 1"
+							fi
+							case "$state" in
+								CROSSING_OK) echo "sendkey ctrl-alt-right"; sleep .2; echo "sendkey g" ;;
+								STRIP_SHIFTED) echo "sendkey meta_l-0"; sleep .2; echo "sendkey i" ;;
+								STRIP_TRAILING) echo "sendkey meta_l-1"; sleep .2; echo "sendkey h" ;;
+								STRIP_RESTORED) echo "sendkey ctrl-alt-shift-right"; sleep .2; echo "sendkey j" ;;
+								STRIP_MOVED) echo "sendkey ctrl-alt-shift-left"; sleep .2; echo "sendkey k" ;;
+								STRIP_RETURNED) echo "sendkey meta_l 350"; sleep .1; echo "mouse_move 0 0 -1"; sleep .4; echo "sendkey l" ;;
+								STRIP_WHEEL) echo "sendkey meta_l 350"; sleep .1; echo "mouse_move 0 0 1"; sleep .4; echo "sendkey m" ;;
+							esac
 							break
 						fi
 						if [[ $state == BOTH_RESTORED ]]; then echo "screendump LEFT_AGAIN.ppm gpu 0"; echo "screendump RIGHT_AGAIN.ppm gpu 1"; break; fi
@@ -418,6 +452,23 @@ grep -q STATIONARY_CLICKS_OK "$work/console"
 grep -q 'LAUNCHER_OK' "$work/console"
 grep -q "geometry($((1280*120/RCOMP_SCALE_120)), 0, .*Virtual-2" "$work/console"
 grep -q 'xdg_toplevel.*configure(768, 576,' "$work/console"
+for side in L R; do cmp "$work/STRIP_SHIFTED_${side}.ppm" "$work/STRIP_WHEEL_${side}.ppm"; done
+for state in STRIP_RESTORED STRIP_RETURNED STRIP_BACK; do
+ cmp "$work/LEFT.ppm" "$work/${state}_L.ppm"
+ cmp "$work/RIGHT.ppm" "$work/${state}_R.ppm"
+done
+perl -e '
+for my $file (@ARGV) {
+ open my $fh, "<", $file or die "$file: $!";
+ my ($w,$h,$scale) = $file =~ /_L.ppm$/ ? (1280,800,$ENV{RCOMP_SCALE_120}) : (1024,768,160);
+ die "strip header" unless <$fh> eq "P6\n" && <$fh> eq "$w $h\n" && <$fh> eq "255\n";
+ local $/;
+ my $rgb=<$fh>;
+ my $n=int(200*$scale/120+.5);
+ my $color=$file =~ /SHIFTED_L/ ? "\x65\x43\x21" : $file =~ /MOVED_R/ ? "\x12\x34\x56" : "\0\0\0";
+ my $expected=($color x $n . "\0" x (($w-$n)*3)) x $n . "\0" x (($h-$n)*$w*3);
+ die "strip pixels $file" unless $rgb eq $expected;
+}' "$work"/STRIP_{SHIFTED,TRAILING,MOVED}_{L,R}.ppm
 cmp "$work/LEFT.ppm" "$work/LEFT_ONLY.ppm"
 cmp "$work/LEFT.ppm" "$work/LEFT_AGAIN.ppm"
 cmp "$work/RIGHT.ppm" "$work/RIGHT_AGAIN.ppm"

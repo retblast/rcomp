@@ -177,6 +177,7 @@ pub struct App {
 	pub cursor: smithay::input::pointer::CursorImageStatus,
 	shortcuts: crate::shortcuts::Shortcuts,
 	pub clipboard: crate::clipboard::Clipboard,
+	pub strip: crate::workspace::Strip,
 	pub parked: Vec<crate::outputs::Parked>,
 	pub scenes: Vec<crate::outputs::Scene>,
 	pub standalone: bool,
@@ -214,6 +215,7 @@ pub fn init() -> crate::Result<(Display<App>, App, ListeningSocket)> {
 	let mut state = {
 		App {
 			cursor: smithay::input::pointer::CursorImageStatus::default_named(),
+			strip: Default::default(),
 			parked: Vec::new(),
 			shortcuts,
 			scenes,
@@ -304,7 +306,11 @@ delegate_data_device!(App);
 
 impl App {
 	fn unmap(&mut self, surface: &WlSurface) {
+		let len = self.parked.len();
 		self.parked.retain(|p| p.surface != *surface);
+		if self.parked.len() != len {
+			self.compact_strip();
+		}
 		let i = self.scene_index(surface);
 		if self.scenes[i].mapped.as_ref() != Some(surface) {
 			return;
@@ -372,7 +378,7 @@ impl App {
 			self.scenes[i].output.enter(surface);
 			self.scenes[i].dirty = true;
 			if self.scenes[i].mapped.as_ref() != Some(surface) {
-				if let Some(old) = self.scenes[i].park() {
+				if let Some(old) = self.scenes[i].park(self.strip.at(i)) {
 					self.parked.push(old);
 				}
 				self.scenes[i].mapped = Some(surface.clone());
@@ -602,6 +608,20 @@ impl App {
 		p.frame(self);
 	}
 	pub fn pointer_axis(&mut self, frame: smithay::input::pointer::AxisFrame) {
+		if self.standalone
+			&& let Some((_, units)) = frame.v120
+			&& units != 0
+			&& let Some(k) = self.seat.get_keyboard()
+		{
+			let m = k.modifier_state();
+			if m.logo && !m.shift && !m.alt && !m.ctrl {
+				let steps = self.strip.wheel_steps(units);
+				if steps != 0 {
+					self.navigate(crate::workspace::Navigation::Step(steps));
+				}
+				return;
+			}
+		}
 		if let Some(p) = self.seat.get_pointer() {
 			p.axis(self, frame);
 			p.frame(self);
@@ -697,6 +717,7 @@ impl App {
 				None => self.shortcuts.launch("ptyxis".into(), &["--standalone"]),
 			},
 			Action::Run(program, args) => self.shortcuts.launch(program.into(), args),
+			Action::Workspace(nav) => self.navigate(nav),
 			Action::Cycle => self.cycle_window(),
 			Action::Close | Action::Fullscreen => {
 				let Some(focus) = self.seat.get_keyboard().and_then(|k| k.current_focus()) else {

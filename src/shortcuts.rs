@@ -8,6 +8,7 @@ use std::{
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
+	Workspace(crate::workspace::Navigation),
 	Close,
 	Fullscreen,
 	Cycle,
@@ -17,7 +18,19 @@ pub enum Action {
 
 fn binding(code: u32, mods: ModifiersState, standalone: bool) -> Option<Action> {
 	use Action::*;
-	if mods.iso_level3_shift || mods.iso_level5_shift || mods.ctrl {
+	if mods.iso_level3_shift || mods.iso_level5_shift {
+		return None;
+	}
+	if mods.ctrl {
+		if standalone && mods.alt && !mods.logo && matches!(code, 105 | 106) {
+			let delta = if code == 105 { -1 } else { 1 };
+			use crate::workspace::Navigation;
+			return Some(Workspace(if mods.shift {
+				Navigation::Move(delta)
+			} else {
+				Navigation::Step(delta)
+			}));
+		}
 		return None;
 	}
 	match (mods.logo, mods.alt, mods.shift, code) {
@@ -26,6 +39,9 @@ fn binding(code: u32, mods: ModifiersState, standalone: bool) -> Option<Action> 
 		(true, false, false, 33) => Some(Fullscreen),
 		(false, true, false, 15) if standalone => Some(Cycle),
 		_ if !standalone => None,
+		(true, false, false, 2..=11) => Some(Workspace(crate::workspace::Navigation::Number(
+			code as usize - 1,
+		))),
 		(true, false, false, 18) => Some(Run("nautilus", &[])),
 		(true, false, false, 57) => Some(Run("rshell", &["launcher"])),
 		(false, false, false, 164) => Some(Run("playerctl", &["play-pause"])),
@@ -132,4 +148,33 @@ fn test_shortcuts_suppress_both_edges_and_leave_modified_keys_alone() {
 		binding(115, Default::default(), true),
 		Some(Action::Run("pamixer", &["-i", "5"]))
 	);
+}
+
+#[test]
+fn test_shortcuts_workspace_bindings_are_standalone() {
+	use crate::workspace::Navigation;
+	let mut mods = ModifiersState {
+		ctrl: true,
+		alt: true,
+		..Default::default()
+	};
+	assert_eq!(binding(106, mods, false), None);
+	assert_eq!(
+		binding(106, mods, true),
+		Some(Action::Workspace(Navigation::Step(1)))
+	);
+	mods.shift = true;
+	assert_eq!(
+		binding(105, mods, true),
+		Some(Action::Workspace(Navigation::Move(-1)))
+	);
+	let logo = ModifiersState {
+		logo: true,
+		..Default::default()
+	};
+	assert_eq!(
+		binding(11, logo, true),
+		Some(Action::Workspace(Navigation::Number(10)))
+	);
+	assert_eq!(binding(2, logo, false), None);
 }

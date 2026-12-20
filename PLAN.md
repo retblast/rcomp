@@ -242,8 +242,8 @@ The standalone backend listens for DRM changes through udev and probes the
 card again on session resume. Outputs form a horizontal row in logical
 coordinates, with the external 5/3 display first and the laptop on the right.
 Each output can show one toplevel. New windows fill empty outputs first.
-When all outputs are occupied, displaced windows retain their buffers until
-an output becomes available. A returning connector gets its own window first.
+Each window retains its workspace when another window covers it or a display
+disconnects. Returning displays show the next workspaces in strip order.
 The current implementation rebuilds all scanout buffers on topology changes.
 With no connected display at startup it publishes an 800×600 logical output.
 On disconnect it keeps the last logical size and client image, releases both
@@ -275,7 +275,11 @@ The following bindings apply in standalone sessions.
 
 | Keys | Action |
 | --- | --- |
-| Alt+Tab | Cycle through parked windows on the focused output, then use another output if no windows are parked. |
+| Alt+Tab | Cycle through windows on the focused workspace, then focus another visible output if there are no other windows on this workspace. |
+| Ctrl+Alt+Left or Right | Slide the whole workspace strip by one position. |
+| Ctrl+Alt+Shift+Left or Right | Move the focused window to the adjacent workspace and follow it. |
+| Super+1 through Super+0 | Align workspace 1 through 10 with the focused output, within the strip limits. |
+| Super+wheel | Slide the strip one step per wheel detent. |
 | Super+Space | Run `rshell launcher`. |
 | Super+E | Run `nautilus`. |
 | Play, next, previous | Send the corresponding command to `playerctl`. |
@@ -315,3 +319,16 @@ Run `RCOMP_SOFTWARE_CURSOR=1 scripts/test-kms` to force the fallback at 5/3
 scale. The test compares both corner captures with the expected pixels and
 checks that pointer motion skips the application upload. Large images can
 clip at 64 pixels. Cursor viewport transforms and DMA-BUF images remain open.
+
+### Standalone workspace strip
+
+Each display shows one position in a shared strip. Its left edge can advance
+one position past the last occupied workspace. This leaves one empty slot
+per display. Hidden empty slots disappear during compaction. Window ownership
+uses stable identities, so renumbering keeps the window stacks intact.
+
+The VM checks both displays after a slide, a jump to the trailing limit,
+a return to workspace 1 and a window move in each direction. It also checks
+keyboard focus and shortcut suppression. The strip currently switches
+immediately. Touchpad animation, shell events and multiple visible tiles
+per workspace remain open.
