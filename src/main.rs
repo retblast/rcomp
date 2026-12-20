@@ -103,15 +103,20 @@ fn main() -> Result<()> {
 			&& let Some(path) = args.next()
 		{
 			let mut inputs = Vec::new();
+			let mut rshell = false;
 			while let Some(flag) = args.next() {
+				if flag == "--rshell" && !rshell {
+					rshell = true;
+					continue;
+				}
 				if flag != "--input" {
-					return Err("expected --input DEVICE".into());
+					return Err("expected --input DEVICE or one --rshell flag".into());
 				}
 				inputs.push(args.next().ok_or("missing input path")?);
 			}
-			return kms::run(std::path::Path::new(&path), &inputs);
+			return kms::run(std::path::Path::new(&path), &inputs, rshell);
 		}
-		return Err("usage: rcomp [--drm DEVICE [--input DEVICE]...]".into());
+		return Err("usage: rcomp [--drm DEVICE [--rshell] [--input DEVICE]...]".into());
 	}
 	let mut events = EventLoop::new()?;
 	let (mut display, app, listener) = server::init(false)?;

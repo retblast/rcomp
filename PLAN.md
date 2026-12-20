@@ -180,7 +180,7 @@ Wayland client and checks QEMU screen captures before and after client exit.
 The guest must report two completed page flips. Diagnostics and captures
 are under `target/kms.*`.
 
-Only use `rcomp --drm DEVICE [--input EVENT_DEVICE]...` in a disposable VM during this phase. The session manager grants access to
+Only use `rcomp --drm DEVICE [--rshell] [--input EVENT_DEVICE]...` in a disposable VM during this phase. The session manager grants access to
 DRM and input devices through libseat. The backend assigns distinct compatible
 display controllers to connected outputs. Each uses its preferred mode, two
 XRGB staging buffers and an independent page flip queue. A flip completes the
@@ -295,8 +295,27 @@ configures and closes it through Super+Q. The VM uses a fixed-color Wayland clie
 as the F12 fixture and checks captures across two Alt+Tab switches and close.
 The VM clicks without moving the pointer after launch, both switches and close.
 It checks each client for two button presses and two releases.
-It uses a stub to verify the RShell command and socket. Running RShell itself
-and testing the hardware controls still require a complete session.
+The default VM uses a stub to verify the RShell command and socket.
+Hardware controls still require a complete session.
+
+### Standalone shell startup
+
+Pass `--rshell` after the DRM device to launch `rshell` from PATH once
+the first display is active. This also works if the session starts without
+a connected display. The shell uses RComp's Wayland socket. A shell exit
+leaves the compositor and application clients running. RComp does not
+restart the shell automatically.
+
+Run `RCOMP_TEST_SESSION=1 scripts/test-kms` with the same dependencies as
+the layer harness below. The VM starts the installed shell, checks its
+command socket, opens the launcher with Super+Space and types a desktop
+entry name. Enter starts a Wayland application. The test checks the
+application pixels before and after terminating the shell in the guest.
+The application regains the 36 logical pixels reserved for the bar.
+
+The guest has no session bus. This check does not cover desktop notifications
+over D-Bus or workspace IPC. At 5/3 scale, RShell 0.23.2 requests a centered
+640-pixel bar on a 768-pixel logical output. Full-width placement remains open.
 
 ### Standalone pointer
 

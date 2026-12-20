@@ -33,7 +33,8 @@ driver=$(sed -n 's/.*"library_path": "\([^"]*\)".*/\1/p' "$icd")
 cp -L "$driver" "$root/lib/libvulkan_lvp.so"
 sed "s|$driver|/lib/libvulkan_lvp.so|" "$icd" > "$root/lvp.json"
 extra_libs=()
-if [[ ${RCOMP_TEST_RSHELL:-0} == 1 ]]; then
+if [[ ${RCOMP_TEST_SESSION:-0} == 1 ]]; then touch "$root/session"; fi
+if [[ ${RCOMP_TEST_RSHELL:-0} == 1 || -f "$root/session" ]]; then
 shell=$(dirname "$(readlink -f "$(command -v rshell)")")/.rshell-wrapped
 cp "$shell" "$root/bin/rshell-probe"
 mkdir -p "$root/fonts" "$root/etc/fonts"
@@ -102,9 +103,38 @@ cat >/bin/rshell <<'APP'
 #!/bin/sh
 echo "$WAYLAND_DISPLAY $*" > /run/launcher-request
 APP
+if test -f /session; then
+ chown 0:0 /run
+ export FONTCONFIG_FILE=/etc/fonts/fonts.conf WGPU_BACKEND=vulkan XDG_DATA_HOME=/tmp/data
+ mkdir -p /dev/shm /tmp/data/applications
+ cat >/tmp/data/applications/probe.desktop <<'ENTRY'
+[Desktop Entry]
+Type=Application
+Name=Zebra
+Exec=/bin/terminal-probe
+ENTRY
+ cat >/tmp/data/applications/alpha.desktop <<'ENTRY'
+[Desktop Entry]
+Type=Application
+Name=Alpha
+Exec=/bin/false
+ENTRY
+ cat >/bin/rshell <<'APP'
+#!/bin/sh
+if test "$#" = 0; then
+ echo $$ >/run/shell-pid
+ echo "$WAYLAND_DISPLAY" >> /run/shell-starts
+ exec env WAYLAND_DEBUG=client rshell-probe 2>/run/shell-client
+fi
+exec rshell-probe "$@" >>/run/shell-reply
+APP
+ set -- --rshell
+else
+ set --
+fi
 chmod +x /bin/rshell
 if ! test -f /tiles; then export RCOMP_LAYOUT=stack; fi
-rcomp --drm /dev/dri/card0 >/run/log 2>&1 &
+rcomp --drm /dev/dri/card0 "$@" >/run/log 2>&1 &
 server=$!
 for i in $(seq 1 100); do test -S /run/rcomp-0 && grep -q 'KMS waiting' /run/log && break; sleep .1; done
 test -S /run/rcomp-0 && grep -q 'KMS waiting' /run/log || { cat /run/log; exit 1; }
@@ -117,6 +147,37 @@ for i in $(seq 1 100); do
 	sleep .1
 done
 cat /run/log
+if test -f /session; then
+ trap 'if [ "$?" != 0 ]; then grep xdg_toplevel /run/launched || true; tail -15 /run/log; tail -15 /run/shell-client; fi; poweroff -f' EXIT
+ for i in $(seq 1 100); do
+  grep -qs 'KMS panel upload_bytes=' /run/log && break
+  sleep .1
+ done
+ test "$(cat /run/shell-starts)" = rcomp-0
+ test "$(rshell-probe ping)" = pong
+ grep -q '"rshell-bar"' /run/shell-client
+ echo SHELL_BAR
+ for i in $(seq 1 80); do grep -qs opened /run/shell-reply && break; sleep .1; done
+ grep -q opened /run/shell-reply
+ sleep 1
+ echo SHELL_LAUNCHER
+ for i in $(seq 1 100); do grep -qs 'xdg_toplevel.*configure(768, 444,' /run/launched && break; sleep .1; done
+ grep 'xdg_toplevel.*configure(' /run/launched | tail -1 | grep -q 'configure(768, 444,'
+ test "$(rshell-probe ping)" = pong
+ kill -0 "$server"
+ # Wait for the transient launch notification to leave the work area.
+ sleep 5
+ echo SHELL_LAUNCHED
+ sleep .6
+ kill -KILL "$(cat /run/shell-pid)"
+ for i in $(seq 1 60); do grep 'xdg_toplevel.*configure(' /run/launched | tail -1 | grep -q 'configure(768, 480,' && break; sleep .1; done
+ grep 'xdg_toplevel.*configure(' /run/launched | tail -1 | grep -q 'configure(768, 480,'
+ kill -0 "$server"
+ sleep .5
+ echo SHELL_GONE
+ sleep .6
+ exit 0
+fi
 if test -x /bin/rshell-probe; then
  export FONTCONFIG_FILE=/etc/fonts/fonts.conf XDG_SESSION_TYPE=wayland WGPU_BACKEND=vulkan
  mkdir -p /dev/shm
@@ -550,7 +611,26 @@ echo "Guest diagnostics in $work"
 		-display none -serial file:console -no-reboot \
 		-kernel "$kernel/bzImage" -initrd initrd -append 'console=ttyS0 quiet panic=-1' \
 		-monitor stdio < <(
-			if [[ -x root/bin/rshell-probe ]]; then
+			if [[ -f root/session ]]; then
+ for state in SHELL_BAR SHELL_LAUNCHER SHELL_LAUNCHED SHELL_GONE; do
+  for _ in {1..200}; do
+   grep -qs 'Power down' console && exit 1
+   if grep -qs "$state" console; then
+    echo "screendump $state.ppm"
+    case "$state" in
+     SHELL_BAR) echo 'sendkey meta_l-spc' ;;
+     SHELL_LAUNCHER)
+      for key in z e b r a; do echo "sendkey $key"; sleep .15; done
+      sleep .5; echo 'screendump SEARCH.ppm'; echo 'sendkey ret' ;;
+    esac
+    break
+   fi
+   sleep .1
+  done
+ done
+ exit 0
+fi
+if [[ -x root/bin/rshell-probe ]]; then
  for _ in {1..200}; do
   grep -qs 'Power down' console && exit 1
   if grep -qs RSHELL_READY console; then
@@ -785,6 +865,22 @@ fi
 		) >monitor 2>&1
 )
 cat "$work/console"
+if [[ -f "$root/session" ]]; then
+ grep -q SHELL_GONE "$work/console"
+ perl -e '
+  for my $file (@ARGV) {
+   open my $fh,"<",$file or die $!;
+   local $/;
+   my $frame=<$fh>;
+   $frame =~ s/\AP6\n1280 800\n255\n// or die "frame header";
+   my $top=$file =~ /LAUNCHED/ ? 60 : 0;
+   my $row="\x13\x57\x9b" x 333 . "\0" x (947*3);
+   my $expected=$row x 333 . "\0" x ((467-$top)*1280*3);
+   die "application pixels $file" unless substr($frame,$top*1280*3) eq $expected;
+  }
+ ' "$work"/SHELL_{LAUNCHED,GONE}.ppm
+ exit 0
+fi
 if [[ -x "$root/bin/rshell-probe" ]]; then
  grep -q RSHELL_DONE "$work/console"
  grep -q 'layer control click output=.* count=1' "$work/console"

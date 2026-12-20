@@ -216,7 +216,7 @@ fn enable(card: &Card, outputs: Vec<Output>, app: &mut server::App) -> Result<Ve
 		.collect()
 }
 
-pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
+pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -> Result<()> {
 	let (mut session, notifier) = LibSeatSession::new()?;
 	let mut sessions = EventLoop::<Vec<SessionEvent>>::try_new()?;
 	sessions
@@ -257,6 +257,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString]) -> Result<()> {
 	let mut previous_slide = 0.;
 	let mut animation = crate::pointer_image::Animation::default();
 	loop {
+		if start_shell && active && !heads.is_empty() {
+			app.start_rshell();
+			start_shell = false;
+		}
 		let device_events = if active {
 			PollFlags::IN
 		} else {

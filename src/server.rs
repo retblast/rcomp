@@ -815,6 +815,10 @@ impl App {
 		self.configure_windows();
 		self.sync_focus();
 	}
+	pub fn start_rshell(&self) {
+		self.shortcuts.launch("rshell".into(), &[]);
+	}
+
 	fn perform(&mut self, action: crate::shortcuts::Action) {
 		use crate::shortcuts::Action;
 		match action {
