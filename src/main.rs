@@ -19,6 +19,7 @@ mod server;
 mod shortcuts;
 mod swipe;
 mod tiling;
+mod windows;
 mod workspace;
 use rustix::event::{PollFd, PollFlags, poll};
 use std::{

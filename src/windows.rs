@@ -1,0 +1,93 @@
+//! Mapped XDG toplevels share one identity across Wayland and shell IPC.
+use crate::server::App;
+use serde::Serialize;
+use smithay::{
+	reexports::wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
+	wayland::{
+		compositor::with_states,
+		foreign_toplevel_list::{
+			ForeignToplevelHandle, ForeignToplevelListHandler, ForeignToplevelListState,
+		},
+		shell::xdg::XdgToplevelSurfaceData,
+	},
+};
+use std::{collections::HashMap, rc::Rc};
+
+#[derive(Serialize, PartialEq)]
+pub struct Metadata {
+	id: String,
+	title: String,
+	app_id: String,
+}
+
+struct Entry {
+	handle: ForeignToplevelHandle,
+	metadata: Rc<Metadata>,
+}
+
+pub struct Windows {
+	list: ForeignToplevelListState,
+	mapped: HashMap<WlSurface, Entry>,
+}
+
+fn properties(surface: &WlSurface) -> (String, String) {
+	with_states(surface, |s| {
+		let Some(data) = s.data_map.get::<XdgToplevelSurfaceData>() else {
+			return Default::default();
+		};
+		let data = data.lock().unwrap_or_else(|e| e.into_inner());
+		(
+			data.title.clone().unwrap_or_default(),
+			data.app_id.clone().unwrap_or_default(),
+		)
+	})
+}
+
+impl Windows {
+	pub fn new(dh: &DisplayHandle, standalone: bool) -> Self {
+		Self {
+			list: ForeignToplevelListState::new_with_filter::<App>(dh, move |_| standalone),
+			mapped: HashMap::new(),
+		}
+	}
+	pub fn map(&mut self, surface: &WlSurface) {
+		let (title, app_id) = properties(surface);
+		let handle = self.list.new_toplevel::<App>(&title, &app_id);
+		let metadata = Rc::new(Metadata {
+			id: handle.identifier(),
+			title,
+			app_id,
+		});
+		self.mapped
+			.insert(surface.clone(), Entry { handle, metadata });
+	}
+	pub fn update(&mut self, surface: &WlSurface) {
+		let Some(entry) = self.mapped.get_mut(surface) else {
+			return;
+		};
+		let (title, app_id) = properties(surface);
+		entry.handle.send_title(&title);
+		entry.handle.send_app_id(&app_id);
+		entry.handle.send_done();
+		entry.metadata = Rc::new(Metadata {
+			id: entry.handle.identifier(),
+			title,
+			app_id,
+		});
+	}
+	pub fn unmap(&mut self, surface: &WlSurface) {
+		if let Some(entry) = self.mapped.remove(surface) {
+			self.list.remove_toplevel(&entry.handle);
+		}
+	}
+	pub fn get(&self, surface: &WlSurface) -> Option<Rc<Metadata>> {
+		self.mapped.get(surface).map(|entry| entry.metadata.clone())
+	}
+}
+
+impl ForeignToplevelListHandler for App {
+	fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
+		&mut self.windows.list
+	}
+}
+smithay::delegate_foreign_toplevel_list!(App);

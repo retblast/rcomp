@@ -31,7 +31,16 @@ struct Workspace {
 	floating: bool,
 }
 #[derive(Serialize, PartialEq)]
+struct Window {
+	#[serde(flatten)]
+	metadata: std::rc::Rc<crate::windows::Metadata>,
+	workspace: Id,
+	focused: bool,
+	visible: bool,
+}
+#[derive(Serialize, PartialEq)]
 struct State {
+	windows: Vec<Window>,
 	outputs: Vec<Output>,
 	workspaces: Vec<Workspace>,
 }
@@ -59,14 +68,38 @@ impl State {
 			})
 			.collect();
 		let mut counts = std::collections::HashMap::new();
+		let focused = app.seat.get_keyboard().and_then(|k| k.current_focus());
+		let mut owners = std::collections::HashMap::new();
 		for w in &app.parked {
-			*counts.entry(w.workspace).or_insert(0) += 1;
+			owners.insert(&w.surface, (w.workspace, false));
 		}
 		for (i, s) in app.scenes.iter().enumerate() {
-			if s.mapped.is_some() {
-				*counts.entry(app.strip.at(i)).or_insert(0) += 1;
+			let placement = (app.strip.at(i), i < connected);
+			for surface in s
+				.mapped
+				.iter()
+				.chain(s.tiles.iter().map(|(surface, _)| surface))
+			{
+				owners.insert(surface, placement);
 			}
 		}
+		let windows = app
+			.xdg_shell_state
+			.toplevel_surfaces()
+			.iter()
+			.filter_map(|top| {
+				let surface = top.wl_surface();
+				let (workspace, visible) = *owners.get(surface)?;
+				let metadata = app.windows.get(surface)?;
+				*counts.entry(workspace).or_insert(0) += 1;
+				Some(Window {
+					metadata,
+					workspace,
+					focused: focused.as_ref() == Some(surface),
+					visible,
+				})
+			})
+			.collect();
 		let workspaces = app
 			.strip
 			.ids()
@@ -79,6 +112,7 @@ impl State {
 			})
 			.collect();
 		Self {
+			windows,
 			outputs,
 			workspaces,
 		}

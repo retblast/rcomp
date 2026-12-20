@@ -1,4 +1,6 @@
 //! VM-only test client. Export three virtio dumb buffers to the Wayland server.
+#[path = "scanout_probe/windows.rs"]
+mod windows;
 use drm::{
 	buffer::{Buffer, DrmFourcc},
 	control::Device,
@@ -37,6 +39,7 @@ impl Device for Card {}
 
 #[derive(Default)]
 struct State {
+	rename: Option<xdg_toplevel::XdgToplevel>,
 	drag: Option<(wl_seat::WlSeat, xdg_toplevel::XdgToplevel)>,
 	resizing: bool,
 	resize: Option<bool>,
@@ -136,6 +139,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
 	let q = &queue.handle();
 	let mut state = State::default();
+	if std::env::args().nth(1).as_deref() == Some("--windows") {
+		let _list:wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1=globals.bind(q,1..=1,())?;
+		while !state.closed {
+			queue.blocking_dispatch(&mut state)?;
+		}
+		return Ok(());
+	}
 	let compositor: wl_compositor::WlCompositor = globals.bind(q, 4..=4, ())?;
 	let shell: xdg_wm_base::XdgWmBase = globals.bind(q, 1..=1, ())?;
 	let dma: linux::ZwpLinuxDmabufV1 = globals.bind(q, 3..=3, ())?;
@@ -218,6 +228,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	}
 	let xdg = shell.get_xdg_surface(&surface, q, ());
 	let top = xdg.get_toplevel(q, ());
+	top.set_title("Zebra".into());
+	top.set_app_id("org.example.Zebra".into());
+	state.rename = Some(top.clone());
 	surface.commit();
 	while !state.configured {
 		queue.blocking_dispatch(&mut state)?;
@@ -422,6 +435,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 		_: &Connection,
 		_: &QueueHandle<Self>,
 	) {
+		if let wl_keyboard::Event::Key {
+			key: 19,
+			state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),
+			..
+		} = event && let Some(top) = s.rename.take()
+		{
+			top.set_title("Zebra edited".into());
+			top.set_app_id("org.example.Editor".into());
+		}
 		if let wl_keyboard::Event::Key {
 			key: key @ (21 | 22),
 			state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),

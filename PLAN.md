@@ -558,3 +558,22 @@ again with `RCOMP_SCALE_120=200`. The test checks the stream from headless
 startup through hotplug, panel reservation, application launch, a workspace
 round trip and shell exit. It also checks a one-shot snapshot against the
 same session generation.
+
+### Window discovery
+
+Standalone sessions advertise `ext-foreign-toplevel-list-v1`. Clients with
+access to the display can read application IDs and window titles, including
+those on hidden workspaces. Treat these strings as untrusted private data.
+Do not log live snapshots in public reports.
+
+Each mapped XDG toplevel has one identifier shared by Wayland and the
+`windows` array in the IPC snapshot. Entries contain `id`, `title`, `app_id`,
+`workspace`, `focused` and `visible`. Focus follows the keyboard seat.
+Visibility means the window is in a connected output's layout. It does
+not test occlusion. Switching workspaces preserves the identifier.
+Unmapping closes the handle. Layer surfaces are excluded.
+
+The session VM binds the list from a separate client after application
+launch. It compares identifiers across both interfaces, switches workspaces,
+changes the title and application ID, then verifies removal after close.
+The standard list provides discovery only. Window control remains open.

@@ -92,6 +92,12 @@ impl XdgShellHandler for App {
 	fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
 		self.set_fullscreen(&surface, false);
 	}
+	fn title_changed(&mut self, surface: ToplevelSurface) {
+		self.windows.update(surface.wl_surface());
+	}
+	fn app_id_changed(&mut self, surface: ToplevelSurface) {
+		self.windows.update(surface.wl_surface());
+	}
 	fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
 		self.unmap(surface.wl_surface());
 	}
@@ -204,6 +210,7 @@ use smithay::output::Mode;
 impl smithay::wayland::output::OutputHandler for App {}
 smithay::delegate_output!(App);
 pub struct App {
+	pub windows: crate::windows::Windows,
 	pub focus: crate::layers::Focus,
 	pub layer_shell: smithay::wayland::shell::wlr_layer::WlrLayerShellState,
 	pub cursor: smithay::input::pointer::CursorImageStatus,
@@ -251,6 +258,7 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 	let primary_selection = PrimarySelectionState::new::<App>(&dh);
 	let mut state = {
 		App {
+			windows: crate::windows::Windows::new(&dh, standalone),
 			focus: Default::default(),
 			cursor: smithay::input::pointer::CursorImageStatus::default_named(),
 			floating: Default::default(),
@@ -350,6 +358,7 @@ delegate_data_device!(App);
 
 impl App {
 	fn unmap(&mut self, surface: &WlSurface) {
+		self.windows.unmap(surface);
 		self.floating.forget(surface);
 		self.fullscreen.retain(|s| s != surface);
 		let i = self.scene_index(surface);
@@ -444,6 +453,9 @@ impl App {
 					self.parked.push(old);
 				}
 				self.scenes[i].mapped = Some(surface.clone());
+				if self.standalone {
+					self.windows.map(surface);
+				}
 				self.scenes[i].scale.notify(surface);
 				if self.scenes[i].floating {
 					let size = smithay::wayland::shm::with_buffer_contents(&buffer, |_, _, d| {

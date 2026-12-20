@@ -185,6 +185,11 @@ if test -f /session; then
  kill -0 "$server"
  # Wait for the transient launch notification to leave the work area.
  sleep 5
+ scanout_probe --windows >/run/windows &
+ observer=$!
+ for i in $(seq 1 60); do grep -qs WINDOW_DONE /run/windows && break; sleep .1; done
+ grep -qx 'WINDOW_TITLE Zebra' /run/windows
+ grep -qx 'WINDOW_APP org.example.Zebra' /run/windows
  rcomp --snapshot >/run/single
  echo SHELL_LAUNCHED
  for i in $(seq 1 80); do grep -qs '"number":2' /run/snapshots && break; sleep .1; done
@@ -212,7 +217,18 @@ if test -f /session; then
  sed 's/^/STATE /' /run/snapshots
  sed 's/^/SINGLE /' /run/single
  echo SHELL_GONE
- sleep .6
+ for i in $(seq 1 60); do grep -qs 'WINDOW_APP org.example.Editor' /run/windows && break; sleep .1; done
+ grep -qx 'WINDOW_TITLE Zebra edited' /run/windows
+ grep -qx 'WINDOW_APP org.example.Editor' /run/windows
+ rcomp --snapshot | sed 's/^/RENAMED /'
+ echo WINDOW_RENAMED
+ for i in $(seq 1 60); do grep -qs WINDOW_CLOSED /run/windows && break; sleep .1; done
+ grep -qx WINDOW_CLOSED /run/windows
+ wait "$observer"
+ test "$(grep -c '^WINDOW_OPEN' /run/windows)" = 1
+ cat /run/windows
+ rcomp --snapshot | sed 's/^/CLOSED /'
+ echo WINDOWS_OK
  exit 0
 fi
 if test -x /bin/rshell-probe; then
@@ -656,12 +672,14 @@ echo "Guest diagnostics in $work"
 		-kernel "$kernel/bzImage" -initrd initrd -append 'console=ttyS0 quiet panic=-1' \
 		-monitor stdio < <(
 			if [[ -f root/session ]]; then
- for state in SHELL_BAR SHELL_LAUNCHER SHELL_LAUNCHED IPC_AWAY IPC_RETURN SHELL_GONE; do
+ for state in SHELL_BAR SHELL_LAUNCHER SHELL_LAUNCHED IPC_AWAY IPC_RETURN SHELL_GONE WINDOW_RENAMED; do
   for _ in {1..200}; do
    grep -qs 'Power down' console && exit 1
    if grep -qs "$state" console; then
     echo "screendump $state.ppm"
     case "$state" in
+     SHELL_GONE) sleep .3; echo 'sendkey r' ;;
+     WINDOW_RENAMED) echo 'sendkey meta_l-q' ;;
      SHELL_BAR) echo 'sendkey meta_l-spc' ;;
      SHELL_LAUNCHED) sleep .3; echo 'sendkey ctrl-alt-right'; ;;
      SHELL_LAUNCHER)
@@ -911,17 +929,25 @@ fi
 )
 cat "$work/console"
 if [[ -f "$root/session" ]]; then
- grep -q SHELL_GONE "$work/console"
+ grep -q WINDOWS_OK "$work/console"
  perl -MJSON::PP -e '
-  my (@states,$single);
+  my (@states,$single,$renamed,$closed,$id);
   while (<>) {
    push @states,decode_json($1) if /^STATE (.*)/;
    $single=decode_json($1) if /^SINGLE (.*)/;
+   $renamed=decode_json($1) if /^RENAMED (.*)/;
+   $closed=decode_json($1) if /^CLOSED (.*)/;
+   $id=$1 if /^WINDOW_ID (\S+)/;
   }
   my $scale=$ENV{RCOMP_SCALE_120};
   my $width=int(1280*120/$scale+.5);
   my $height=int(800*120/$scale+.5);
   die "headless" unless @states && !@{$states[0]{outputs}};
+  my $window=$single->{windows}[0];
+  die "window identity" unless $id && @{$single->{windows}}==1 && $window->{id} eq $id && $window->{focused} && $window->{visible} && $window->{title} eq "Zebra" && $window->{app_id} eq "org.example.Zebra";
+  my $edited=$renamed->{windows}[0];
+  die "window rename" unless $edited->{id} eq $id && $edited->{title} eq "Zebra edited" && $edited->{app_id} eq "org.example.Editor";
+  die "window removal" unless !@{$closed->{windows}} && !$closed->{workspaces}[0]{windows};
   my ($seen,$away,$back)=(0,0,0);
   for my $s (@states,$single) {
    die "session identity" unless $s->{version}==1 && $s->{generation} eq $single->{generation} && length($s->{generation})==36;
@@ -932,6 +958,8 @@ if [[ -f "$root/session" ]]; then
    die "workspace identity" unless $first->{id}==$states[0]{workspaces}[0]{id} && $first->{number}==1;
    if ($second) {
     die "workspace switch" unless $o->{workspace}==$second->{id} && $first->{id}!=$second->{id} && $first->{windows}==1 && $second->{windows}==0 && $second->{number}==2;
+    my $hidden=$s->{windows}[0];
+    die "parked window" unless $hidden->{id} eq $id && $hidden->{workspace}==$first->{id} && !$hidden->{visible} && !$hidden->{focused};
     $away=1;
    } else {
     die "active workspace" unless $o->{workspace}==$first->{id};
@@ -939,7 +967,8 @@ if [[ -f "$root/session" ]]; then
    }
    $seen++ if $o->{work_area}{h}==$height-36 && $s->{workspaces}[0]{windows}==1;
   }
-  die "workspace return" unless $back;
+  my $returned=$states[-1]{windows}[0];
+  die "workspace return" unless $back && $returned->{id} eq $id && $returned->{focused} && $returned->{visible};
   die "work area" unless $seen>=2 && $single->{outputs}[0]{work_area}{y}==36 && $states[-1]{outputs}[0]{work_area}{h}==$height;
  ' "$work/console"
  perl -e '
