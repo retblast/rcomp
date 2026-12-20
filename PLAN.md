@@ -172,8 +172,8 @@ an explicit card path when the primary GPU does not drive the display.
 
 Keep the previous session installed. To roll back, select it at login and
 disable `programs.rcomp.enable` in the next configuration. The module enables
-graphics, polkit, GTK and wlroots portals. Portal activation, screen sharing,
-a real display-manager login, and logout still require integration tests.
+graphics, polkit, GTK and wlroots portals. Portal activation and screen
+sharing still require integration tests.
 
 Run `nix-build --no-out-link tests/session.nix` for the module test. It
 evaluates NixOS with SDDM, validates the generated desktop entries and
@@ -203,8 +203,15 @@ before the VM run. The guest opens another terminal, logs out over IPC
 and signs in again on tty1. It checks that the previous RComp, RShell
 and RTerm processes exit. The new session must have a fresh generation,
 a bar, no application windows and a working command socket. It must
-reject the previous generation's logout request. This passed in the TTY
-VM. A display-manager login still needs a separate test.
+reject the previous generation's logout request.
+
+Add `--arg sddm true` to the same command to run the display-manager
+test. It uses an X11 greeter and the registered RComp Wayland session.
+The driver waits for the visible SDDM greeter, signs in with a VM-only
+account and checks the Wayland session type with logind. After logout it
+waits for the greeter again and repeats authentication. Both the TTY and
+SDDM tests passed with the local RShell adapter and packaged RTerm.
+The SDDM test does not exercise a Wayland greeter or a hardware GPU.
 
 ## 7. Traps to Avoid
 

@@ -3,9 +3,11 @@
   pkgs ? import <nixpkgs> { },
   shellPackage ? pkgs.rshell,
   terminalPackage ? pkgs.rterm,
+  sddm ? false,
 }:
 pkgs.testers.runNixOSTest {
-  name = "rcomp-login";
+  name = if sddm then "rcomp-sddm" else "rcomp-login";
+  enableOCR = sddm;
   nodes.machine =
     { config, lib, ... }:
     let
@@ -22,14 +24,20 @@ pkgs.testers.runNixOSTest {
       users.users.alice = {
         isNormalUser = true;
         uid = 1000;
+        password = lib.mkIf sddm "guest";
       };
-      services.getty.autologinUser = "alice";
+      services.getty.autologinUser = lib.mkIf (!sddm) "alice";
+      services.displayManager = lib.mkIf sddm {
+        sddm.enable = true;
+        defaultSession = "rcomp";
+      };
+      services.xserver.enable = sddm;
       virtualisation = {
         memorySize = 3072;
         cores = 4;
         qemu.options = [ "-vga none -device virtio-gpu-pci" ];
       };
-      programs.bash.loginShellInit = ''
+      programs.bash.loginShellInit = lib.mkIf (!sddm) ''
         if [ "$(tty)" = /dev/tty1 ] && [ "$USER" = alice ]; then
           entry=${desktop}/share/wayland-sessions/rcomp.desktop
           launcher=$(sed -n 's/^Exec=//p' "$entry")
@@ -45,11 +53,22 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("multi-user.target")
     user = "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=rcomp-0 "
     deadline = timedelta(seconds=45)
+    session_log = "/home/alice/${
+      if sddm then ".local/share/sddm/wayland-session.log" else "session.log"
+    }"
+
+    def login() -> None:
+        if ${if sddm then "True" else "False"}:
+            machine.wait_for_text("(?i)select your user", timeout=deadline)
+            machine.send_chars("guest\n")
+            machine.wait_until_succeeds("loginctl show-session $(loginctl show-user alice -p Display --value) -p Type --value | grep -x wayland", timeout=deadline)
+
     try:
+        login()
         machine.wait_until_succeeds(user + "rshell ping | grep -x pong", timeout=deadline)
         machine.succeed("pgrep -u alice -x rcomp")
         machine.succeed("test $(pgrep -u alice -x 'rshell|[.]rshell-wrapped' | wc -l) = 1")
-        machine.succeed("grep -E 'KMS selected /dev/dri/card[0-9]+ on seat0' /home/alice/session.log")
+        machine.succeed(f"grep -E 'KMS selected /dev/dri/card[0-9]+ on seat0' {session_log}")
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"work_area\":{\"x\":0,\"y\":36,'", timeout=deadline)
         state = json.loads(machine.succeed(user + "rcomp --snapshot"))
         assert len(state["outputs"]) == 1
@@ -70,6 +89,7 @@ pkgs.testers.runNixOSTest {
         assert json.loads(reply)["result"] == "applied"
         for pid in previous:
             machine.wait_until_succeeds(f"test ! -d /proc/{pid}", timeout=deadline)
+        login()
         machine.wait_until_succeeds(user + "rshell ping | grep -x pong", timeout=deadline)
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"work_area\":{\"x\":0,\"y\":36,'", timeout=deadline)
         fresh = json.loads(machine.succeed(user + "rcomp --snapshot"))
@@ -80,6 +100,6 @@ pkgs.testers.runNixOSTest {
     finally:
         print(machine.execute("ps -u alice -o pid,comm")[1])
         print(machine.execute(user + "rcomp --snapshot")[1])
-        print(machine.execute("tail -50 /home/alice/session.log")[1])
+        print(machine.execute(f"tail -50 {session_log}")[1])
   '';
 }
