@@ -1,4 +1,5 @@
-//! Read-only output and workspace snapshots for standalone shell clients.
+//! Standalone shell snapshots and workspace control.
+pub mod action;
 use crate::{Result, server::App, tiling::Rect, workspace::Id};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::Serialize;
@@ -95,11 +96,16 @@ const MAX_CLIENTS: usize = u32::BITS as usize;
 const SOURCES: usize = 6;
 const FIRST_CLIENT: usize = SOURCES + 1;
 
+struct Peer {
+	stream: UnixStream,
+	input: action::Input,
+	ready: bool,
+}
 pub struct Feed {
 	listener: ListeningSocket,
 	generation: String,
 	last: Option<State>,
-	clients: Vec<UnixStream>,
+	clients: Vec<Peer>,
 }
 impl Feed {
 	pub fn bind(display: &OsStr) -> Result<Self> {
@@ -117,31 +123,32 @@ impl Feed {
 		fds: &[PollFd<'_>; SOURCES],
 		timeout: Option<&Timespec>,
 	) -> rustix::io::Result<([PollFlags; SOURCES], bool)> {
-		// Monitor subscribers with the existing seat poll. Drop closed and write-side clients.
+		// Monitor subscribers with the existing seat poll. Read commands after seat events.
 		let count = self.clients.len();
 		let mut all: [PollFd<'_>; FIRST_CLIENT + MAX_CLIENTS] =
 			std::array::from_fn(|_| PollFd::new(&self.listener, PollFlags::IN));
 		all[..SOURCES].clone_from_slice(fds);
 		for (slot, client) in all[FIRST_CLIENT..].iter_mut().zip(&self.clients) {
-			*slot = PollFd::new(client, PollFlags::IN);
+			*slot = PollFd::new(&client.stream, PollFlags::IN);
 		}
 		poll(&mut all[..FIRST_CLIENT + count], timeout)?;
 		let ready = std::array::from_fn(|i| all[i].revents());
 		let incoming = all[SOURCES].revents().contains(PollFlags::IN);
-		let mut closed = 0u32;
-		for (i, fd) in all[FIRST_CLIENT..FIRST_CLIENT + count].iter().enumerate() {
-			if !fd.revents().is_empty() {
-				closed |= 1 << i;
-			}
-		}
-		if closed != 0 {
-			let mut i = 0;
-			self.clients.retain(|_| {
-				i += 1;
-				closed & (1 << (i - 1)) == 0
-			});
+		let readable: [bool; MAX_CLIENTS] =
+			std::array::from_fn(|i| !all[FIRST_CLIENT + i].revents().is_empty());
+		for (peer, ready) in self.clients.iter_mut().zip(readable) {
+			peer.ready = ready;
 		}
 		Ok((ready, incoming))
+	}
+	pub fn dispatch(&mut self, app: &mut App, active: bool) {
+		self.clients.retain_mut(|peer| {
+			!peer.ready
+				|| peer
+					.input
+					.dispatch(&mut peer.stream, &self.generation, active, app)
+					.is_ok()
+		});
 	}
 	pub fn publish(&mut self, app: &App, connected: usize, incoming: bool) -> Result<()> {
 		if !incoming && self.clients.is_empty() {
@@ -154,7 +161,11 @@ impl Feed {
 					break;
 				};
 				if self.clients.len() < MAX_CLIENTS && stream.set_nonblocking(true).is_ok() {
-					self.clients.push(stream);
+					self.clients.push(Peer {
+						stream,
+						input: Default::default(),
+						ready: false,
+					});
 				}
 			}
 		}
@@ -177,20 +188,23 @@ impl Feed {
 		})?;
 		line.push(b'\n');
 		let mut index = 0;
-		self.clients.retain_mut(|stream| {
+		self.clients.retain_mut(|peer| {
 			let send = changed || index >= old;
 			index += 1;
-			!send || stream.write_all(&line).is_ok()
+			!send || peer.stream.write_all(&line).is_ok()
 		});
 		self.last = Some(state);
 		Ok(())
 	}
 }
 
-pub fn read(watch: bool) -> Result<()> {
+fn connect() -> Result<UnixStream> {
 	let display = std::env::var_os("WAYLAND_DISPLAY").ok_or("missing WAYLAND_DISPLAY")?;
 	let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").ok_or("missing XDG_RUNTIME_DIR")?);
-	let socket = UnixStream::connect(dir.join(name(&display)))?;
+	Ok(UnixStream::connect(dir.join(name(&display)))?)
+}
+pub fn read(watch: bool) -> Result<()> {
+	let socket = connect()?;
 	let mut lines = BufReader::new(socket).lines();
 	loop {
 		let line = lines.next().ok_or("snapshot stream closed")??;

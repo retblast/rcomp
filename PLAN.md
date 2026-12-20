@@ -529,8 +529,29 @@ and dimensions, scale in units of 1/120, visible workspace ID and output-local
 work area. A headless session reports an empty output list.
 
 The compositor polls up to 32 subscribers with the seat and display. It does
-not start a periodic timer. This feed is read-only. RShell still needs a
-backend to consume it and route commands to RComp.
+not start a periodic timer. RShell still needs a backend to consume snapshots
+and send its workspace actions.
+
+Use `rcomp --focus-workspace GENERATION ID ACTION` with the generation and
+stable workspace ID from a snapshot. Choose an unsigned 64-bit action ID
+to match the reply. The CLI prints the reply and exits with a failure status
+if the compositor rejects the request.
+
+A subscriber can send a newline-terminated JSON object on the same stream.
+Replace the generation placeholder with the UUID from the first snapshot.
+
+```json
+{"version":1,"generation":"SESSION_UUID","action":43,"focus_workspace":0}
+```
+
+Only the sender receives the reply. It includes the live generation, version,
+action and result. An `applied` reply confirms the navigation decision.
+Observe the snapshot stream for changes. A request for the current workspace
+can succeed without a new snapshot. Other results are `stale_session`,
+`unsupported_version`, `inactive`, `unknown_workspace` and `unavailable`.
+Malformed requests and lines over 1024 bytes close the connection.
+A workspace already visible on another output stays there. An empty output
+without the pointer has no keyboard target and returns `unavailable`.
 
 Run `RCOMP_TEST_SESSION=1 scripts/test-kms` with `RCOMP_SCALE_120=160` and
 again with `RCOMP_SCALE_120=200`. The test checks the stream from headless

@@ -100,6 +100,14 @@ impl ApplicationHandler for Desktop {
 fn main() -> Result<()> {
 	let mut args = std::env::args_os().skip(1);
 	if let Some(option) = args.next() {
+		if option == "--focus-workspace" && args.len() == 3 {
+			let mut next = || {
+				args.next()
+					.and_then(|s| s.into_string().ok())
+					.ok_or("invalid workspace request")
+			};
+			return ipc::action::focus(next()?, next()?.parse()?, next()?.parse()?);
+		}
 		if (option == "--snapshot" || option == "--watch") && args.len() == 0 {
 			return ipc::read(option == "--watch");
 		}
@@ -121,7 +129,7 @@ fn main() -> Result<()> {
 			return kms::run(std::path::Path::new(&path), &inputs, rshell);
 		}
 		return Err(
-			"usage: rcomp [--snapshot | --watch | --drm DEVICE [--rshell] [--input DEVICE]...]"
+			"usage: rcomp [--snapshot | --watch | --focus-workspace GENERATION ID ACTION | --drm DEVICE [--rshell] [--input DEVICE]...]"
 				.into(),
 		);
 	}

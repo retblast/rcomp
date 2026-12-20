@@ -386,6 +386,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		} else {
 			animation = Default::default();
 		}
+		feed.dispatch(&mut app, active && !heads.is_empty());
 		display.flush_clients()?;
 		if let Err(error) = feed.publish(&app, heads.len(), incoming) {
 			eprintln!("Shell snapshot failed: {error}");

@@ -3,14 +3,24 @@ use crate::server::App;
 
 use std::collections::HashSet;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Id(u64);
+impl Id {
+	pub fn from_raw(value: u64) -> Self {
+		Self(value)
+	}
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Navigation {
 	Step(i32),
 	Number(usize),
 	Move(i32),
+}
+
+pub enum FocusError {
+	Unknown,
+	Unavailable,
 }
 
 pub struct Strip {
@@ -139,6 +149,45 @@ impl App {
 					.rposition(|s| x >= f64::from(s.output.current_location().x))
 					.unwrap_or_default()
 			})
+	}
+	pub fn focus_workspace(&mut self, id: Id) -> Result<(), FocusError> {
+		let index = self
+			.strip
+			.ids()
+			.position(|candidate| candidate == id)
+			.ok_or(FocusError::Unknown)?;
+		let output = self.navigation_output();
+		if self.strip.at(output) == id {
+			return Ok(());
+		}
+		// A workspace already on another display stays there. Empty outputs
+		// follow the pointer, so there may be no keyboard target to select.
+		if let Some(visible) = index
+			.checked_sub(self.strip.base)
+			.filter(|&i| i < self.scenes.len())
+		{
+			let next = self.scenes[visible].front_surface();
+			if next.is_none()
+				&& self.at_x(self.pointer_position().0).output != self.scenes[visible].output
+			{
+				return Err(FocusError::Unavailable);
+			}
+			self.swipe.cancel();
+			self.focus_window(next);
+			return Ok(());
+		}
+		let nav = Navigation::Number(index + 1);
+		let base = self.strip.target(&nav, output, &self.occupied());
+		let destination = index
+			.checked_sub(base)
+			.filter(|&i| i < self.scenes.len())
+			.ok_or(FocusError::Unavailable)?;
+		self.navigate(nav);
+		if destination != output {
+			let next = self.scenes[destination].front_surface();
+			self.focus_window(next);
+		}
+		Ok(())
 	}
 	pub fn navigate(&mut self, nav: Navigation) {
 		self.swipe.cancel();
