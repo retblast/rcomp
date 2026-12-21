@@ -153,6 +153,14 @@ device paths.
 
 The installed session must also pass the full-workday test on hardware.
 
+Both installed login tests passed on 0.2.0-dev.87 with the local RShell
+adapter and packaged RTerm. The TTY and SDDM guests verified that the
+session bus reports the RComp PID as the owner of `org.meniscus.Appearance1`.
+A user overlay enabled high contrast and advanced the snapshot generation.
+The snapshot survived an RShell crash unchanged. On the second login the
+new RComp process loaded high contrast at generation 1. This checks the
+provider lifecycle. App rendering with the upstream subscribers remains open.
+
 ### Build and verify the Nix package
 
 From the checkout, run `nix-build --no-out-link` to build the release binary.

@@ -108,6 +108,19 @@ pkgs.testers.runNixOSTest {
             machine.send_chars("guest\n")
             machine.wait_until_succeeds("loginctl show-session $(loginctl show-user alice -p Display --value) -p Type --value | grep -x wayland", timeout=deadline)
 
+    appearance = "org.meniscus.Appearance1"
+    snapshot = user + f"busctl --user --json=short call {appearance} /org/meniscus/Appearance1 {appearance} GetSnapshot"
+
+    def check_appearance() -> dict[str, Any]:
+        machine.wait_until_succeeds(snapshot, timeout=deadline)
+        owner = machine.succeed(user + "busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID s " + appearance)
+        compositor, = machine.succeed("pgrep -u alice -x rcomp").split()
+        assert json.loads(owner)["data"] == [int(compositor)]
+        payload, = json.loads(machine.succeed(snapshot))["data"]
+        settings = json.loads(payload)
+        assert settings["version"] == 1
+        return settings
+
     def check_portals() -> None:
         machine.wait_until_succeeds(user + "systemctl --user is-active graphical-session.target", timeout=deadline)
         for item in ["WAYLAND_DISPLAY=rcomp-0", "XDG_CURRENT_DESKTOP=rcomp", "XDG_SESSION_TYPE=wayland"]:
@@ -150,7 +163,13 @@ pkgs.testers.runNixOSTest {
         login()
         machine.wait_until_succeeds(user + "rshell ping | grep -x pong", timeout=deadline)
         check_portals()
-        machine.succeed("pgrep -u alice -x rcomp")
+        initial = check_appearance()
+        assert initial["highContrast"] is False
+        machine.succeed(user + "mkdir -p /home/alice/.config/meniscus")
+        machine.succeed("""echo '{"highContrast":true}' | """ + user + "tee /home/alice/.config/meniscus/overlay.json")
+        machine.wait_until_succeeds(snapshot + " | grep -q 'highContrast[^,]*true'", timeout=deadline)
+        updated = check_appearance()
+        assert updated["highContrast"] is True and updated["generation"] > initial["generation"]
         machine.succeed("test $(pgrep -u alice -x 'rshell|[.]rshell-wrapped' | wc -l) = 1")
         machine.succeed(f"grep -E 'KMS selected /dev/dri/card[0-9]+ on seat0' {session_log}")
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"work_area\":{\"x\":0,\"y\":36,'", timeout=deadline)
@@ -196,6 +215,7 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"work_area\":{\"x\":0,\"y\":36,'", timeout=deadline)
         new_shell, = machine.succeed(shell_pid).split()
         assert new_shell != old_shell
+        assert check_appearance() == updated
         assert machine.succeed(terminal_pid).split() == [client]
         recovered = json.loads(machine.succeed(user + "rcomp --snapshot"))
         assert recovered["generation"] == state["generation"]
@@ -244,6 +264,8 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"work_area\":{\"x\":0,\"y\":36,'", timeout=deadline)
         fresh = json.loads(machine.succeed(user + "rcomp --snapshot"))
         assert fresh["generation"] != generation and not fresh["windows"]
+        reloaded = check_appearance()
+        assert reloaded["generation"] == 1 and reloaded["highContrast"] is True
         machine.succeed(user + "systemctl --user is-active rcomp-idle.service")
         ${pkgs.lib.optionalString screencast "check_stream(fresh[\"outputs\"][0], 'ac6824')"}
         status, reply = machine.execute(user + f"rcomp --logout {generation} confirm 81")
