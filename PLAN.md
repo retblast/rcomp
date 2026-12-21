@@ -161,9 +161,20 @@ The snapshot survived an RShell crash unchanged. On the second login the
 new RComp process loaded high contrast at generation 1. This checks the
 provider lifecycle. App rendering with the upstream subscribers remains open.
 
+### Development shell
+
+On x86_64 Linux, review `.envrc` and run `direnv allow` once per checkout.
+The direnv shell hook loads the pinned flake on entry. With nix-direnv,
+the cached environment lives in `.direnv/`. Changes to `shell.nix` also
+invalidate that cache. Run `scripts/check` inside the shell or use
+`direnv exec . scripts/check` from a noninteractive shell. Cargo keeps its
+incremental development artifacts in `target/`. Both `nix develop` and
+`nix-shell` use the same shell definition.
+
 ### Build and verify the Nix package
 
-From the checkout, run `nix-build --no-out-link` to build the release binary.
+Run `nix build --no-link` for the pinned release package on x86_64 Linux.
+Run `nix-build --no-out-link` to use the package set on the Nix search path.
 The package reads its version from Cargo.toml and vendors crates from
 Cargo.lock. To select a pinned package set, use
 `import ./default.nix { inherit pkgs; }` in the caller's Nix expression.
@@ -184,8 +195,8 @@ hardware acceptance checks remain separate.
 
 ### NixOS session module
 
-For a test configuration, add this repository as a source input with
-`flake = false`. Pass the flake inputs to the NixOS modules with `specialArgs`.
+For a test configuration, add this repository as a flake input named
+`rcomp`. Pass the flake inputs to the NixOS modules with `specialArgs`.
 With RShell and RTerm as separate flake inputs, use the following module.
 
 ```nix
@@ -193,7 +204,7 @@ With RShell and RTerm as separate flake inputs, use the following module.
 let
   system = pkgs.stdenv.hostPlatform.system;
 in {
-  imports = [ (inputs.rcomp + "/nixos-module.nix") ];
+  imports = [ inputs.rcomp.nixosModules.default ];
   programs.rcomp = {
     enable = true;
     shellPackage = inputs.rshell.packages.${system}.default;
