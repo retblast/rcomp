@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Floating window input regions</title>
+<!-- 02308ce, 1280x800, 200/120, no fonts. Both clients have 200x200
+     logical buffers. The upper client starts at (48,48). #pass keeps
+     only the last 20 logical pixels interactive. #restore resets it. -->
+<style>
+body { margin: 0; background: black }
+div { position: absolute; width: 333px; height: 333px }
+#lower { left: 27px; top: 27px; background: #123456 }
+#upper { left: 80px; top: 80px; background: #654321 }
+#pass:target ~ #upper { pointer-events: none }
+#strip { position: absolute; inset: 0 0 0 300px; pointer-events: auto }
+</style>
+<span id="pass"></span><span id="restore"></span>
+<div id="lower"></div><div id="upper"><span id="strip"></span></div>

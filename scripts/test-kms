@@ -933,6 +933,34 @@ if test -f /cross; then
  sleep .5
  exit 0
 fi
+if test -f /input-region; then
+ trap 'if [ "$?" != 0 ]; then tail -25 /run/lower /run/upper || true; fi; poweroff -f' EXIT
+ await_count() {
+  for i in $(seq 1 70); do [ "$(grep -c "$2" "$1")" -ge "$3" ] && return; sleep .1; done
+  exit 1
+ }
+ WAYLAND_DEBUG=client scanout_probe ff123456 --hide-cursor 2>/run/lower &
+ await_count /run/lower 'wl_keyboard.*enter(' 1
+ WAYLAND_DEBUG=client scanout_probe ff654321 --hide-cursor --input-region 2>/run/upper &
+ await_count /run/upper 'wl_keyboard.*enter(' 1
+ echo REGION_READY
+ await_count /run/upper 'wl_pointer.*enter(' 1
+ sleep .3
+ lower=$(grep -c 'wl_pointer.*enter(' /run/lower || true)
+ echo REGION_OVERLAP
+ await_count /run/lower 'wl_pointer.*enter(' $((lower+1))
+ echo REGION_PASS
+ await_count /run/upper 'wl_pointer.*enter(' 2
+ echo REGION_RESTORE
+ await_count /run/lower 'wl_pointer.*enter(' $((lower+2))
+ echo REGION_CLICK
+ await_count /run/lower 'wl_pointer.*button(.*, 272, 0)' 1
+ grep -q 'wl_pointer.*button(.*, 272, 1)' /run/lower
+ if grep -q 'wl_pointer.*button(' /run/upper; then exit 1; fi
+ echo REGION_OK
+ sleep .3
+ exit 0
+fi
 if test -f /tiles; then
  trap 'if [ "$?" != 0 ]; then tail -20 /run/log /run/a /run/b; fi; poweroff -f' EXIT
  drag=
@@ -1324,6 +1352,10 @@ if [[ ${RCOMP_TEST_CROSS:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
  touch "$root/tiles" "$root/cross"
 fi
+if [[ ${RCOMP_TEST_INPUT_REGION:-0} == 1 ]]; then
+ test "$RCOMP_SCALE_120" = 200
+ touch "$root/tiles" "$root/input-region"
+fi
 if [[ ${RCOMP_TEST_TILES:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
  touch "$root/tiles"
@@ -1547,6 +1579,25 @@ if [[ -f root/cross ]]; then
       for _ in {1..30}; do echo "mouse_move $delta $delta"; sleep .02; done
       if [[ $state == BACK ]]; then echo "mouse_button 0"; fi
       sleep .4; echo "sendkey $key" ;;
+    esac
+    break
+   fi
+   sleep .1
+  done
+ done
+ exit 0
+fi
+if [[ -f root/input-region ]]; then
+ for state in REGION_READY REGION_OVERLAP REGION_PASS REGION_RESTORE REGION_CLICK; do
+  for _ in {1..120}; do
+   grep -qs "Power down" console && exit 1
+   if grep -qs "$state" console; then
+    echo "screendump $state.ppm"
+    case "$state" in
+     REGION_READY) echo 'sendkey meta_l-shift-spc'; sleep .4; echo 'mouse_move 100 100' ;;
+     REGION_OVERLAP|REGION_RESTORE) echo 'sendkey h' ;;
+     REGION_PASS) echo 'sendkey j' ;;
+     REGION_CLICK) echo 'mouse_button 1'; sleep .15; echo 'mouse_button 0' ;;
     esac
     break
    fi
@@ -1996,6 +2047,11 @@ if [[ -f "$root/cross" ]]; then
   }
   die "crossing pixels $file" unless $expected eq $rgb;
  }' "$work"/{START,RIGHT,BACK,DROP}_{L,R}.ppm
+ exit 0
+fi
+if [[ -f "$root/input-region" ]]; then
+ grep -q REGION_OK "$work/console"
+ for state in PASS RESTORE CLICK; do cmp "$work/REGION_OVERLAP.ppm" "$work/REGION_$state.ppm"; done
  exit 0
 fi
 if [[ -f "$root/tiles" ]]; then

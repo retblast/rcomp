@@ -3,11 +3,49 @@ use crate::{outputs::Scene, server::App};
 use smithay::{
 	reexports::wayland_server::protocol::wl_surface::WlSurface,
 	wayland::{
-		compositor::with_states,
+		compositor::{SurfaceAttributes, with_states},
 		shell::xdg::{SurfaceCachedState, XDG_TOPLEVEL_ROLE},
 	},
 };
 use std::cell::Cell;
+
+#[derive(Default)]
+struct CustomInput(Cell<bool>);
+
+impl App {
+	// A region-only commit can change the target without physical motion.
+	// Check the first reset to the default region too.
+	pub fn refresh_window_input(&mut self, surface: &WlSurface) {
+		let custom = with_states(surface, |s| {
+			if s.role != Some(XDG_TOPLEVEL_ROLE) {
+				return false;
+			}
+			let explicit = s
+				.cached_state
+				.get::<SurfaceAttributes>()
+				.current()
+				.input_region
+				.is_some();
+			if explicit {
+				s.data_map.insert_if_missing(CustomInput::default);
+			}
+			s.data_map
+				.get::<CustomInput>()
+				.is_some_and(|v| v.0.replace(explicit) || explicit)
+		});
+		if !custom || self.is_locked() {
+			return;
+		}
+		let (x, y) = self.pointer_position();
+		let scene = self.at_x(x);
+		if scene.contains(surface)
+			&& let Some(p) = self.seat.get_pointer()
+			&& p.current_focus() != scene.hit(x, y).map(|(s, _)| s)
+		{
+			self.refresh_pointer();
+		}
+	}
+}
 
 #[derive(Default)]
 struct Minimum(Cell<[i32; 2]>);
@@ -302,12 +340,23 @@ impl Scene {
 					return None;
 				}
 			}
-			return Some((surface.clone(), (offset, 0.)));
+			let local = ((x - offset).floor() as i32, y.floor() as i32);
+			return crate::layers::popups::accepts(surface, local)
+				.then(|| (surface.clone(), (offset, 0.)));
 		}
 		self.tiles
 			.iter()
 			.rev()
-			.find(|(_, r)| r.contains(x - offset, y))
+			.find(|(s, r)| {
+				r.contains(x - offset, y)
+					&& crate::layers::popups::accepts(
+						s,
+						(
+							(x - offset - f64::from(r.x)).floor() as i32,
+							(y - f64::from(r.y)).floor() as i32,
+						),
+					)
+			})
 			.map(|(s, r)| (s.clone(), (offset + f64::from(r.x), f64::from(r.y))))
 	}
 }

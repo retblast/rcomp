@@ -672,6 +672,13 @@ fullscreen orders and closing a tile. The fixed-size clients keep their
 200 × 200 logical buffers. The test checks placement without stretching.
 The standard strip and stationary-click suite selects the stacked layout.
 
+Run `RCOMP_TEST_INPUT_REGION=1 scripts/test-kms` at 5/3 scale. A floating
+window restricts input to its right edge, resets the region, then restricts
+it again. Each commit retargets the stationary pointer without moving
+keyboard focus. Only the lower window receives the click. The four overlap
+captures were byte-identical. The pass-through frame matched
+`tests/input-region.html#pass` at 1280 × 800 with zero differing pixels.
+
 The Vulkan staging path retains the last tiled output. When one client
 updates, RComp clears its previous image and uploads only its new image.
 It clips both image rectangles to the tile. The next back buffer receives

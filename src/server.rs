@@ -172,6 +172,9 @@ impl CompositorHandler for App {
 		}
 		let changed = self.standalone && crate::tiling::minimum_changed(surface);
 		self.attach(surface);
+		if self.standalone && !self.scenes.is_empty() {
+			self.refresh_window_input(surface);
+		}
 		if changed
 			&& self
 				.scenes

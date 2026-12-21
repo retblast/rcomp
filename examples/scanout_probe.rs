@@ -53,6 +53,7 @@ impl Device for Card {}
 
 #[derive(Default)]
 struct State {
+	input_pass: Option<bool>,
 	constraints: Option<constraints::Probe>,
 	pointer_releases: u32,
 	managed: Vec<management::Window>,
@@ -581,6 +582,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			}
 			return Ok(());
 		}
+		let regions = std::env::args().any(|a| a == "--input-region");
 		let resize = std::env::args().any(|a| a == "--resize");
 		if resize {
 			file.write_all(&0xff34cdefu32.to_ne_bytes().repeat(100 * 100))?;
@@ -598,6 +600,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		}
 		while !state.closed {
 			queue.blocking_dispatch(&mut state)?;
+			if regions && let Some(pass) = state.input_pass.take() {
+				if pass {
+					let region = compositor.create_region(q, ());
+					region.add(180, 0, 20, 200);
+					surface.set_input_region(Some(&region));
+					region.destroy();
+				} else {
+					surface.set_input_region(None);
+				}
+				surface.commit();
+			}
 			if resize && let Some(width) = state.minimum.take() {
 				top.set_min_size(width, 0);
 				surface.commit();
@@ -761,6 +774,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 		{
 			top.set_title("Zebra edited".into());
 			top.set_app_id("org.example.Editor".into());
+		}
+		if let wl_keyboard::Event::Key {
+			key: key @ (35 | 36),
+			state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),
+			..
+		} = event
+		{
+			s.input_pass = Some(key == 35);
 		}
 		if let wl_keyboard::Event::Key {
 			key: key @ (21 | 22 | 49 | 50),
