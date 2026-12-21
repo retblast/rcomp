@@ -983,6 +983,12 @@ rejects a stale generation and an unknown layout name.
 
 The installed NixOS session uses swaylock with PAM until RShell provides
 its own lock client. Super+L starts swaylock on the standalone backend.
+When the locker takes focus while Super+L is still down, RComp consumes
+the L release and clears the held shortcut. The lock VM holds the chord
+through the focus change. It checks that the locker receives the Super
+release alone and that the next plain L press and release reach the
+application after unlock.
+
 The RComp session target runs swayidle. It requests a lock before sleep,
 on a logind lock event, or after 300 seconds of inactivity. Set
 `programs.rcomp.idleLockSeconds` to change the timeout. The idle service

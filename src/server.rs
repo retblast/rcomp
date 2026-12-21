@@ -635,7 +635,9 @@ impl App {
 		use smithay::backend::input::KeyState;
 		if let Some(k) = self.seat.get_keyboard() {
 			let mods = k.modifier_state();
-			if !self.is_locked() {
+			// A shortcut can start the locker before its key is released.
+			// Drain held keys across that focus change without starting new actions.
+			if !pressed || !self.is_locked() {
 				let (handled, action) =
 					self.shortcuts
 						.intercept(code, pressed, mods, self.standalone);

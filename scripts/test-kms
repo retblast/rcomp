@@ -776,8 +776,12 @@ if test -f /lock; then
  dma_waiting=$!
  wait_damage /run/sc_wait
  wait_damage /run/dma_wait
- scanout_probe --lock ff00aa00 2>/run/lock &
- locker=$!
+ cat >/bin/swaylock <<'APP'
+#!/bin/sh
+exec scanout_probe --lock ff00aa00 2>/run/lock
+APP
+ chmod +x /bin/swaylock
+ echo LOCK_SHORTCUT_READY
  for i in $(seq 1 60); do grep -qs LOCK_FRAME_DONE /run/lock && break; sleep .1; done
  grep -q LOCK_LOCKED /run/lock
  grep -q LOCK_FRAME_DONE /run/lock
@@ -804,14 +808,22 @@ if test -f /lock; then
  test "$(grep -c 'cursor_light(' /run/app || true)" = "$lights"
  test "$(grep -c '^POINTER_UNLOCKED' /run/app)" = 2
  test "$(grep -c '^RELATIVE ' /run/app)" = 2
+ # The modifier release proves that the locker had focus before key-up.
+ grep -q '^LOCK_KEY 125 Released' /run/lock
+ if grep -q '^LOCK_KEY 38 ' /run/lock; then exit 1; fi
  touch /run/unlock
- wait "$locker"
+ for i in $(seq 1 60); do grep -qs LOCK_UNLOCKED /run/lock && break; sleep .1; done
  grep -q LOCK_UNLOCKED /run/lock
  if grep -E 'LOCK_(CLIPBOARD|PRIMARY)_OFFER' /run/lock; then exit 1; fi
  check_selections
  echo LOCK_SELECTIONS_OK
  sleep .5
  echo LOCK_RESTORED
+ for edge in 1 0; do
+  for i in $(seq 1 60); do grep -q "wl_keyboard.*key(.*, 38, $edge)" /run/app && break; sleep .1; done
+  test "$(grep -c "wl_keyboard.*key(.*, 38, $edge)" /run/app)" = 1
+ done
+ echo LOCK_SHORTCUT_OK
  for i in $(seq 1 60); do grep -q 'wl_keyboard.*key(.*, 48, 1)' /run/app && break; sleep .1; done
  grep -q 'wl_keyboard.*key(.*, 48, 1)' /run/app
  test "$(grep -c 'cursor_light(' /run/app)" -gt "$lights"
@@ -1394,7 +1406,7 @@ if [[ -f root/toplevel_popup ]]; then
  exit 0
 fi
 if [[ -f root/lock ]]; then
- for state in LOCK_APP POINTER_LOCK_OK CAPTURE_AWAY CAPTURE_BACK LOCK_ACTIVE LOCK_RESTORED CONFINE_READY LOCK_BLANK; do
+ for state in LOCK_APP POINTER_LOCK_OK CAPTURE_AWAY CAPTURE_BACK LOCK_SHORTCUT_READY LOCK_ACTIVE LOCK_RESTORED CONFINE_READY LOCK_BLANK; do
   for _ in {1..200}; do
    grep -qs "Power down" console && exit 1
    if grep -qs "$state" console; then
@@ -1405,8 +1417,10 @@ if [[ -f root/lock ]]; then
      CAPTURE_AWAY) sleep .3; echo 'mouse_move 20 10'; sleep .2; echo 'sendkey ctrl-alt-left' ;;
      CAPTURE_BACK) sleep .3; echo 'mouse_move 13 9' ;;
      CONFINE_READY) sleep .2; echo 'mouse_move 100 100' ;;
+     LOCK_SHORTCUT_READY) echo 'sendkey meta_l-l 1800'; sleep 2 ;;
      LOCK_ACTIVE) sleep .2; echo 'mouse_move 40 30'; sleep .3; echo "sendkey a" ;;
      LOCK_RESTORED)
+      echo 'sendkey l'; sleep .2
       for _ in {1..15}; do echo 'mouse_move -100 -100'; sleep .02; done
       sleep .2; echo 'mouse_move 24 16'; sleep .3; echo "sendkey b" ;;
     esac
