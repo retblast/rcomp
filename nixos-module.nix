@@ -71,6 +71,11 @@ in
     };
     shellPackage = lib.mkPackageOption pkgs "rshell" { };
     terminalPackage = lib.mkPackageOption pkgs "rterm" { };
+    enablePolkitAgent = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Start a graphical polkit agent with RComp. Disable this if the session provides another agent.";
+    };
     idleLockSeconds = lib.mkOption {
       type = lib.types.ints.positive;
       default = 300;
@@ -95,6 +100,17 @@ in
     hardware.graphics.enable = true;
     security.polkit.enable = true;
     security.pam.services.swaylock = { };
+    systemd.user.services.rcomp-polkit = lib.mkIf cfg.enablePolkitAgent {
+      description = "RComp session authentication agent";
+      wantedBy = [ "rcomp-session.target" ];
+      partOf = [ "rcomp-session.target" ];
+      serviceConfig = {
+        ExecStart = "${pkgs.kdePackages.polkit-kde-agent-1}/libexec/polkit-kde-authentication-agent-1";
+        Restart = "on-failure";
+        RestartSec = 2;
+        TimeoutStopSec = 5;
+      };
+    };
     systemd.user.services.rcomp-idle = {
       description = "Lock the RComp session on idle or before sleep";
       wantedBy = [ "rcomp-session.target" ];

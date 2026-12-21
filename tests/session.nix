@@ -61,7 +61,11 @@ let
   };
   disabled = evaluate { };
   enabled = evaluate settings;
-  custom = evaluate (settings // { drmDevice = "/dev/dri/by-path/test card"; displayOffSeconds = 0; });
+  custom = evaluate (settings // {
+    drmDevice = "/dev/dri/by-path/test card";
+    displayOffSeconds = 0;
+    enablePolkitAgent = false;
+  });
   session =
     config:
     "${config.services.displayManager.sessionData.desktops}/share/wayland-sessions/rcomp.desktop";
@@ -70,6 +74,9 @@ assert !(builtins.elem "rcomp" disabled.services.displayManager.sessionData.sess
 assert builtins.elem "rcomp" enabled.services.displayManager.sessionData.sessionNames;
 assert builtins.elem "existing" enabled.services.displayManager.sessionData.sessionNames;
 assert enabled.services.displayManager.defaultSession == "existing";
+assert !(disabled.systemd.user.services ? rcomp-polkit);
+assert !(custom.systemd.user.services ? rcomp-polkit);
+assert enabled.systemd.user.services.rcomp-polkit.partOf == [ "rcomp-session.target" ];
 assert enabled.security.pam.services ? swaylock;
 assert enabled.programs.rcomp.idleLockSeconds == 300;
 assert enabled.systemd.user.services.rcomp-idle.partOf == [ "rcomp-session.target" ];

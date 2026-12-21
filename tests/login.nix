@@ -66,6 +66,7 @@ pkgs.testers.runNixOSTest {
         idleLockSeconds = 20;
         displayOffSeconds = 25;
       };
+      security.polkit.adminIdentities = [ "unix-user:alice" ];
       users.users.alice = {
         isNormalUser = true;
         uid = 1000;
@@ -152,6 +153,25 @@ pkgs.testers.runNixOSTest {
               machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"windows\":[]'", timeout=deadline)
     ''}
 
+    def check_agent(approve: bool) -> None:
+        machine.succeed(user + "systemctl --user is-active rcomp-polkit.service")
+        pid = int(machine.succeed("pgrep -u alice -x rcomp"))
+        start = int(machine.succeed(f"awk '{{print $22}}' /proc/{pid}/stat"))
+        machine.succeed("rm -f /run/auth-result")
+        command = f"${pkgs.polkit}/bin/pkcheck --process {pid},{start},1000 --allow-user-interaction --action-id org.freedesktop.policykit.exec"
+        machine.succeed(f"({command} && echo 0 || echo $?) >/run/auth-result 2>/run/auth-log </dev/null &")
+        machine.wait_until_succeeds(user + "rcomp --snapshot | grep -i polkit", timeout=deadline)
+        prompt, = json.loads(machine.succeed(user + "rcomp --snapshot"))["windows"]
+        assert prompt["focused"] and prompt["visible"]
+        if approve:
+            machine.send_chars("guest\n")
+        else:
+            machine.send_key("esc")
+        machine.wait_until_succeeds("test -s /run/auth-result", timeout=deadline)
+        result = int(machine.succeed("cat /run/auth-result"))
+        assert result == (0 if approve else 1), machine.execute("cat /run/auth-log")
+        machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"windows\":[]'", timeout=deadline)
+
     def check_files() -> None:
         machine.send_key("meta_l-e")
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -i nautilus", timeout=deadline)
@@ -193,6 +213,7 @@ pkgs.testers.runNixOSTest {
         assert not state["windows"]
         ${pkgs.lib.optionalString screencast "check_stream(state[\"outputs\"][0], '2468ac')"}
         check_files()
+        check_agent(False)
         machine.send_key("meta_l-ret")
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -i rterm", timeout=deadline)
         terminal, = json.loads(machine.succeed(user + "rcomp --snapshot"))["windows"]
@@ -271,6 +292,9 @@ pkgs.testers.runNixOSTest {
         idle_pid = machine.succeed(user + "systemctl --user show rcomp-idle.service -p MainPID --value").strip()
         assert int(idle_pid) > 0
         previous.append(idle_pid)
+        agent_pid = int(machine.succeed(user + "systemctl --user show rcomp-polkit.service -p MainPID --value"))
+        assert agent_pid > 0
+        previous.append(str(agent_pid))
         generation = state["generation"]
         reply = machine.succeed(user + f"rcomp --logout {generation} confirm 80")
         assert json.loads(reply)["result"] == "applied"
@@ -290,9 +314,11 @@ pkgs.testers.runNixOSTest {
         assert status != 0 and json.loads(reply)["result"] == "stale_session"
         assert json.loads(machine.succeed(user + "rcomp --snapshot"))["generation"] == fresh["generation"]
         check_files()
+        check_agent(True)
         # Wait for the second session to lock itself without a shortcut.
         unlock(fresh["generation"], fresh["outputs"][0]["workspace"], deadline, check_power=True)
     finally:
+        print(machine.execute("cat /run/auth-log")[1])
         ${pkgs.lib.optionalString screencast "print(machine.execute('cat /tmp/portal-*-*')[1])"}
         print(machine.execute("ps -u alice -o pid,comm")[1])
         print(machine.execute(user + "rcomp --snapshot")[1])
