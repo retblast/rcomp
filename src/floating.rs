@@ -91,6 +91,9 @@ impl Rect {
 }
 
 impl Floating {
+	pub fn dragging(&self) -> bool {
+		self.drag.is_some()
+	}
 	pub fn forget(&mut self, surface: &WlSurface) {
 		self.windows.retain(|(s, _)| s != surface);
 	}

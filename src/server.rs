@@ -206,6 +206,16 @@ impl SeatHandler for App {
 	}
 
 	fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+		if self.captured.as_ref() != focused {
+			self.release_constraint();
+		}
+		if self.standalone
+			&& let Some(s) = focused
+			&& let Some(p) = seat.get_pointer()
+			&& p.current_focus().as_ref() == Some(s)
+		{
+			self.capture_focused(&p, s);
+		}
 		// A lock surface needs keyboard input without desktop selection offers.
 		let client = focused
 			.filter(|_| !self.is_locked())
@@ -249,6 +259,7 @@ pub struct App {
 	pub cursor: smithay::input::pointer::CursorImageStatus,
 	pub light: crate::material::Light,
 	shortcuts: crate::shortcuts::Shortcuts,
+	pub captured: Option<WlSurface>,
 	pub clipboard: crate::clipboard::Clipboard,
 	pub floating: crate::floating::Floating,
 	pub stacked: bool,
@@ -293,6 +304,7 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 
 	if standalone {
 		smithay::wayland::relative_pointer::RelativePointerManagerState::new::<App>(&dh);
+		smithay::wayland::pointer_constraints::PointerConstraintsState::new::<App>(&dh);
 	}
 	let primary_selection = PrimarySelectionState::new::<App>(&dh);
 	let mut state = {
@@ -316,6 +328,7 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 			shm_state,
 			seat_state,
 			data_device_state: DataDeviceState::new::<App>(&dh),
+			captured: None,
 			clipboard: crate::clipboard::Clipboard::new(&dh, &primary_selection),
 			primary_selection,
 			seat,
@@ -699,6 +712,17 @@ impl App {
 	) {
 		self.idle.activity(std::time::Instant::now());
 		let dragging = !self.is_locked() && position.is_some_and(|pos| self.float_motion(pos));
+		if dragging {
+			self.release_constraint();
+		}
+		let position = if !dragging && let Some(pos) = position {
+			let Some(pos) = self.constrain_motion(pos, delta.as_ref()) else {
+				return;
+			};
+			Some(pos)
+		} else {
+			position
+		};
 		self.route_pointer(position, time, !dragging, delta);
 	}
 
@@ -765,6 +789,12 @@ impl App {
 		} else {
 			p.current_focus()
 		};
+		if self.standalone
+			&& !self.floating.dragging()
+			&& let Some(s) = &recipient
+		{
+			self.activate_constraint(&p, s);
+		}
 		self.light.publish(recipient, location.x, location.y);
 	}
 	pub fn pointer_position(&self) -> (f64, f64) {

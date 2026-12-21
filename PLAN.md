@@ -429,7 +429,21 @@ edge. It preserves libinput's unaccelerated deltas and microsecond timestamp.
 Absolute devices and scene refreshes do not generate relative events.
 The lock VM checks that no relative motion reaches the application during
 lock. After unlock it checks all 15 movements toward the top left corner
-and one return movement. Pointer locking and confinement remain open.
+and one return movement.
+
+Standalone sessions also expose `zwp_pointer_constraints_v1`. A surface
+needs both keyboard and pointer focus to capture the pointer. A lock
+freezes the cursor while relative motion continues. Confinement keeps
+motion inside the surface and the requested region. RComp releases capture
+on keyboard focus loss, desktop lock or a compositor drag. It keeps the
+last cursor position on release and ignores optional position hints.
+
+The lock VM requests a one-shot pointer lock before the window maps.
+It checks that a 12 × 8 mouse movement sends relative motion without an
+absolute update. After desktop unlock the client confines the pointer to
+64 × 64 logical pixels. The test checks both coordinates at the lower
+right edge and requires release on the next desktop lock. Persistent
+capture across workspace changes still needs a client test.
 
 The VM uses seatd on VT1. Ctrl+Alt+F1 through F12 request a session change
 from the standalone backend. The test switches to VT2, sends a key while

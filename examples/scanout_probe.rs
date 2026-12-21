@@ -1,4 +1,6 @@
 //! VM-only test client. Export virtio dumb buffers to the Wayland server.
+#[path = "scanout_probe/constraints.rs"]
+mod constraints;
 #[path = "scanout_probe/idle.rs"]
 mod idle;
 #[path = "scanout_probe/lock.rs"]
@@ -51,6 +53,7 @@ impl Device for Card {}
 
 #[derive(Default)]
 struct State {
+	constraints: Option<constraints::Probe>,
 	managed: Vec<management::Window>,
 	rename: Option<xdg_toplevel::XdgToplevel>,
 	drag: Option<(wl_seat::WlSeat, xdg_toplevel::XdgToplevel)>,
@@ -378,6 +381,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		if std::env::args().any(|a| a == "--relative") {
 			let manager: RelativeManager = globals.bind(q, 1..=1, ())?;
 			manager.get_relative_pointer(&pointer, q, ());
+			let probe = constraints::Probe {
+				manager: globals.bind(q, 1..=1, ())?,
+				surface: surface.clone(),
+				pointer: pointer.clone(),
+				compositor: compositor.clone(),
+			};
+			probe.lock(q);
+			state.constraints = Some(probe);
 			manager.destroy();
 		}
 		for global in globals
@@ -721,8 +732,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 		event: wl_keyboard::Event,
 		_: &(),
 		_: &Connection,
-		_: &QueueHandle<Self>,
+		q: &QueueHandle<Self>,
 	) {
+		if let wl_keyboard::Event::Key {
+			key: 48,
+			state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),
+			..
+		} = event && let Some(probe) = &s.constraints
+		{
+			probe.confine(q);
+		}
 		if let wl_keyboard::Event::Key {
 			key: 19,
 			state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),

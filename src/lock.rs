@@ -178,6 +178,7 @@ impl SessionLockHandler for App {
 			return;
 		}
 		self.swipe.cancel();
+		self.release_constraint();
 		self.cancel_drag();
 		let roots: Vec<_> = self
 			.scenes
