@@ -19,14 +19,22 @@ let
           pkgs.stdenv.cc
           pkgs.pkg-config
         ];
-        buildInputs = [ pkgs.pipewire ];
+        buildInputs = [ pkgs.pipewire pkgs.gst_all_1.gst-plugins-base ];
       }
       ''
         mkdir -p $out
         cc -Wall -Wextra -Werror ${./stream.c} -o $out/read-stream $(pkg-config --cflags --libs libpipewire-0.3)
+        cc -Wall -Wextra -Werror ${./gst-stream.c} -o $out/gst-stream $(pkg-config --cflags --libs gstreamer-app-1.0 gstreamer-video-1.0)
       '';
   probe = pkgs.writeShellScript "portal-probe" ''
     export PATH=${reader}:$PATH
+    export GST_PLUGIN_SYSTEM_PATH_1_0=${
+      pkgs.lib.makeSearchPath "lib/gstreamer-1.0" [
+        pkgs.pipewire
+        pkgs.gst_all_1.gstreamer.out
+        pkgs.gst_all_1.gst-plugins-base
+      ]
+    }
     export GI_TYPELIB_PATH=${
       pkgs.lib.makeSearchPath "lib/girepository-1.0" [
         pkgs.gtk3
@@ -110,7 +118,7 @@ pkgs.testers.runNixOSTest {
 
     ${pkgs.lib.optionalString screencast ''
       def check_stream(output: dict, color: str) -> None:
-          for action in ["cancel", "accept"]:
+          for action in ["cancel", "accept", "gstreamer"]:
               log = f"/tmp/portal-{color}-{action}"
               machine.succeed(f"({user}timeout 30 ${probe} {output['width']} {output['height']} {color} {action} && echo DONE) >{log} 2>&1 &")
               machine.wait_until_succeeds("pgrep -u alice -x slurp", timeout=timedelta(seconds=8))

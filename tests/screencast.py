@@ -64,12 +64,13 @@ def capture(session):
     ((node, properties),) = request("Start", session, "")["streams"]
     width, height = map(int, sys.argv[1:3])
     assert tuple(properties["size"]) == (width, height), properties
+    reader = "gst-stream" if sys.argv[4] == "gstreamer" else "read-stream"
     fd = portal.OpenPipeWireRemote(session, {}).take()
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             result = pool.submit(
                 subprocess.check_output,
-                ["read-stream", str(fd), str(node), str(width), str(height)],
+                [reader, str(fd), str(node), str(width), str(height)],
                 pass_fds=(fd,),
                 timeout=12,
             )
@@ -99,7 +100,7 @@ def capture(session):
             marker = pixel
             changed = now
     assert previous - start >= 6000, previous - start
-    print(f"SCREENCAST_OK {width}x{height} frames={len(samples)} "
+    print(f"SCREENCAST_OK {reader} {width}x{height} frames={len(samples)} "
           f"duration_ms={previous - start} max_gap_ms={max_gap}")
 
 
@@ -135,7 +136,7 @@ session = dbus.ObjectPath(
 try:
     capture(session)
 finally:
-    if sys.argv[4] == "accept":
+    if sys.argv[4] != "cancel":
         bus.get_object(destination, session).Close(
             dbus_interface="org.freedesktop.portal.Session"
         )

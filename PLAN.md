@@ -214,19 +214,26 @@ and PipeWire on each login. The module sets Slurp as the default monitor
 chooser for the shared wlroots portal. Explicit NixOS chooser settings take
 precedence. Escape must cancel selection without a stream. The guest then
 requests a new session and clicks the monitor to approve capture.
-The native PipeWire probe checks the stream dimensions and skips one
-startup buffer. It then requires at least 30 valid frames over six seconds.
+The guest requests separate streams for native PipeWire and GStreamer.
+Each probe checks the dimensions and skips one startup sample. It then
+requires at least 30 valid frames over six seconds.
 Every frame must show three exact RGB samples from the test window and a
 fourth sample from a changing marker. A delivery gap or a stale marker
 longer than one second fails the test. The window color changes on relogin.
 
-At 1280×800 with software Vulkan and the local shell adapter, TTY logins
-delivered 66 and 67 checked frames. The longest gaps were 128 and 112 ms.
-SDDM logins delivered 67 and 66 frames with gaps up to 110 and 115 ms.
-These are guest callback intervals. They do not measure hardware latency.
-A separate GStreamer client intermittently returned a black startup buffer
-or stalled. Investigate that client and long recordings before the hardware
-gate.
+The default GStreamer pipeline stalled after one sample. The source trace
+showed a corrupt buffer with timestamp zero and valid frames timestamped
+against the guest monotonic clock. The corrupt buffer could arrive second.
+The test client uses the system clock with base time zero. It drops flagged
+corrupt buffers only in the first two positions and fails on later corruption.
+It reads BGRx samples directly and releases each sample before waiting again.
+
+At 1280×800 with software Vulkan and the local shell adapter, GStreamer
+delivered 66 and 67 checked frames on TTY and 67 on each SDDM login.
+The longest delivery gap was 123 ms. Native PipeWire delivered 65–67
+frames per login. These are guest measurements. The client workaround
+does not establish compatibility with default GStreamer pipelines.
+Long recordings and hardware capture still need verification.
 
 Run `nix-build --no-out-link tests/session.nix` for the module test. It
 evaluates NixOS with SDDM, validates the generated desktop entries and
