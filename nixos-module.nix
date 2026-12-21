@@ -115,6 +115,11 @@ in
     xdg.portal = {
       enable = lib.mkDefault true;
       wlr.enable = lib.mkDefault true;
+      # The backend's automatic chooser can fall back to an arbitrary output.
+      wlr.settings.screencast = {
+        chooser_type = lib.mkDefault "simple";
+        chooser_cmd = lib.mkDefault "${pkgs.slurp}/bin/slurp -f 'Monitor: %o' -or";
+      };
       extraPortals = [ pkgs.xdg-desktop-portal-gtk ];
       config.rcomp.default = lib.mkDefault [ "gtk" ];
       config.rcomp."org.freedesktop.impl.portal.ScreenCast" = lib.mkDefault [ "wlr" ];

@@ -44,6 +44,9 @@ def request(method, *args, **options):
             raise TimeoutError(method)
         GLib.source_remove(timer)
         status, results = response[0]
+        if method == "SelectSources" and sys.argv[4] == "cancel":
+            assert status == 1 and "streams" not in results, (method, status)
+            return None
         assert status == 0, (method, status)
         return results
     finally:
@@ -51,7 +54,13 @@ def request(method, *args, **options):
 
 
 def capture(session):
-    request("SelectSources", session, types=dbus.UInt32(1), cursor_mode=dbus.UInt32(1))
+    selected = request(
+        "SelectSources", session, types=dbus.UInt32(1), cursor_mode=dbus.UInt32(1)
+    )
+    if selected is None:
+        # The portal closes the session when source selection is cancelled.
+        print("SCREENCAST_CANCELLED")
+        return
     ((node, properties),) = request("Start", session, "")["streams"]
     width, height = map(int, sys.argv[1:3])
     assert tuple(properties["size"]) == (width, height), properties
@@ -113,7 +122,8 @@ session = dbus.ObjectPath(
 try:
     capture(session)
 finally:
-    bus.get_object(destination, session).Close(
-        dbus_interface="org.freedesktop.portal.Session"
-    )
+    if sys.argv[4] == "accept":
+        bus.get_object(destination, session).Close(
+            dbus_interface="org.freedesktop.portal.Session"
+        )
     window.destroy()

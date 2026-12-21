@@ -73,6 +73,9 @@ assert enabled.programs.rcomp.idleLockSeconds == 300;
 assert enabled.systemd.user.services.rcomp-idle.partOf == [ "rcomp-session.target" ];
 assert enabled.hardware.graphics.enable && enabled.security.polkit.enable;
 assert enabled.xdg.portal.enable && enabled.xdg.portal.wlr.enable;
+assert enabled.xdg.portal.wlr.settings.screencast.chooser_type == "simple";
+assert pkgs.lib.hasPrefix "${pkgs.slurp}/bin/slurp "
+  enabled.xdg.portal.wlr.settings.screencast.chooser_cmd;
 pkgs.runCommand "rcomp-session-test"
   {
     nativeBuildInputs = [ pkgs.desktop-file-utils ];

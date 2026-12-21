@@ -52,11 +52,6 @@ pkgs.testers.runNixOSTest {
     in
     {
       imports = [ ../nixos-module.nix ];
-      # Automatic selection is restricted to this disposable guest.
-      xdg.portal.wlr.settings.screencast = lib.mkIf screencast {
-        chooser_type = "none";
-        output_name = "Virtual-1";
-      };
       programs.rcomp = {
         enable = true;
         inherit shellPackage terminalPackage;
@@ -114,8 +109,24 @@ pkgs.testers.runNixOSTest {
 
     ${pkgs.lib.optionalString screencast ''
       def check_stream(output: dict, color: str) -> None:
-          print(machine.succeed(user + f"timeout 30 ${probe} {output['width']} {output['height']} {color}"))
-          machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"windows\":[]'", timeout=deadline)
+          for action in ["cancel", "accept"]:
+              log = f"/tmp/portal-{color}-{action}"
+              machine.succeed(f"({user}timeout 30 ${probe} {output['width']} {output['height']} {color} {action} && echo DONE) >{log} 2>&1 &")
+              machine.wait_until_succeeds("pgrep -u alice -x slurp", timeout=timedelta(seconds=8))
+              machine.sleep(duration=timedelta(milliseconds=500))
+              if action == "cancel":
+                  machine.send_key("esc")
+                  expected = "SCREENCAST_CANCELLED"
+              else:
+                  machine.send_monitor_command("mouse_move 120 100")
+                  machine.sleep(duration=timedelta(milliseconds=200))
+                  machine.send_monitor_command("mouse_button 1")
+                  machine.sleep(duration=timedelta(milliseconds=100))
+                  machine.send_monitor_command("mouse_button 0")
+                  expected = "SCREENCAST_OK"
+              machine.wait_until_succeeds(f"grep -q ^{expected} {log} && grep -qx DONE {log}", timeout=timedelta(seconds=18))
+              print(machine.succeed(f"cat {log}"))
+              machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"windows\":[]'", timeout=deadline)
     ''}
 
     def unlock(generation: str, workspace: int, wait: timedelta) -> None:
@@ -171,6 +182,7 @@ pkgs.testers.runNixOSTest {
         # Wait for the second session to lock itself without a shortcut.
         unlock(fresh["generation"], fresh["outputs"][0]["workspace"], deadline)
     finally:
+        ${pkgs.lib.optionalString screencast "print(machine.execute('cat /tmp/portal-*-*')[1])"}
         print(machine.execute("ps -u alice -o pid,comm")[1])
         print(machine.execute(user + "rcomp --snapshot")[1])
         print(machine.execute(f"tail -50 {session_log}")[1])
