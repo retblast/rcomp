@@ -656,8 +656,17 @@ updates upload 40,000 and 160,000 application bytes. The second readback
 covers 620 × 774 pixels instead of the full 1280 × 800 output. These counts
 describe the requested transfers. They do not measure latency or bandwidth.
 
-Damage within a tile, tiled minimum-size negotiation, borders and interactive
-split resizing remain open.
+RComp collects committed XDG minimum sizes for each tiled workspace.
+It keeps the split directions and gaps fixed. Each split stays as close to
+half as its two subtrees allow. If the minimums exceed the work area on
+one axis, that axis keeps its original splits. The other axis still honors
+its minimums. Workspace previews use the same layout.
+
+The VM changes the left minimum width to 480 logical pixels without a new
+buffer. Both clients receive new sizes (480 and 264) and return to 372
+each when the hint clears. All three captures matched the
+[reference](tests/tile-minimum.html) at 5/3 scale with no pixel differences.
+Damage within a tile, borders and interactive split resizing remain open.
 
 ### Floating workspaces
 

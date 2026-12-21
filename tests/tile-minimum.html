@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Tiled minimum width</title>
+<!-- 58ebf22, 1280x800, 200/120, no text or fonts. Two 200x200 logical
+     buffers in 372x464 slots. #minimum requests 480 logical pixels on
+     the left. The right slot starts at (496,8) and is 264 pixels wide. -->
+<style>
+body { margin: 0; background: black; overflow: hidden }
+div { position: absolute; top: 13px; width: 333px; height: 333px }
+#minimum { left: 13px; background: #123456 }
+#right { left: 647px; background: #654321 }
+#minimum:target + #right { left: 827px }
+</style>
+<div id="minimum"></div><div id="right"></div>

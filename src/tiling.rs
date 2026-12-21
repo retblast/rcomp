@@ -1,6 +1,48 @@
 //! Logical tile rectangles drive XDG configure, input and Vulkan clipping.
 use crate::{outputs::Scene, server::App};
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::{
+	reexports::wayland_server::protocol::wl_surface::WlSurface,
+	wayland::{
+		compositor::with_states,
+		shell::xdg::{SurfaceCachedState, XDG_TOPLEVEL_ROLE},
+	},
+};
+use std::cell::Cell;
+
+#[derive(Default)]
+struct Minimum(Cell<[i32; 2]>);
+
+pub fn minimum_changed(surface: &WlSurface) -> bool {
+	with_states(surface, |s| {
+		if s.role != Some(XDG_TOPLEVEL_ROLE) {
+			return false;
+		}
+		let min = s
+			.cached_state
+			.get::<SurfaceCachedState>()
+			.current()
+			.min_size;
+		let value = [min.w.max(0), min.h.max(0)];
+		if value != [0, 0] {
+			s.data_map.insert_if_missing(Minimum::default);
+		}
+		s.data_map
+			.get::<Minimum>()
+			.is_some_and(|m| m.0.replace(value) != value)
+	})
+}
+
+pub(crate) fn layout(size: (i32, i32), surfaces: &[WlSurface]) -> Vec<Rect> {
+	let minimums = surfaces
+		.iter()
+		.map(|surface| {
+			with_states(surface, |s| {
+				s.data_map.get::<Minimum>().map_or([0, 0], |m| m.0.get())
+			})
+		})
+		.collect();
+	slots(size, minimums)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct Rect {
@@ -14,21 +56,14 @@ impl Rect {
 		(self.x as f64..(self.x + self.w) as f64).contains(&x)
 			&& (self.y as f64..(self.y + self.h) as f64).contains(&y)
 	}
-	fn split(self) -> Option<(Self, Self)> {
-		let horizontal = self.w >= self.h;
-		let length = if horizontal { self.w } else { self.h };
-		if length < 2 {
-			return None;
-		}
-		let gap = 8.min(length - 2);
-		let start = (length - gap) / 2;
-		let end = length - gap - start;
-		Some(if horizontal {
+	fn divide(self, horizontal: bool, gap: i32, start: i32) -> (Self, Self) {
+		let offset = start + gap;
+		if horizontal {
 			(
 				Self { w: start, ..self },
 				Self {
-					x: self.x + start + gap,
-					w: end,
+					x: self.x + offset,
+					w: self.w - offset,
 					..self
 				},
 			)
@@ -36,40 +71,99 @@ impl Rect {
 			(
 				Self { h: start, ..self },
 				Self {
-					y: self.y + start + gap,
-					h: end,
+					y: self.y + offset,
+					h: self.h - offset,
 					..self
 				},
 			)
-		})
+		}
 	}
 }
 
-pub(crate) fn layout((w, h): (i32, i32), count: usize) -> Vec<Rect> {
-	let mut slots = Vec::new();
-	if count < 2 {
-		return slots;
+struct Split {
+	index: usize,
+	axis: usize,
+	gap: i32,
+	limits: [i32; 2],
+}
+
+fn slots((w, h): (i32, i32), mut minimums: Vec<[i32; 2]>) -> Vec<Rect> {
+	let count = minimums.len();
+	if count < 2 || w < 1 || h < 1 {
+		return Vec::new();
 	}
 	let gap = 8.min((w.min(h) - 1) / 2);
-	slots.push(Rect {
+	let root = Rect {
 		x: gap,
 		y: gap,
 		w: w - 2 * gap,
 		h: h - 2 * gap,
-	});
-	while slots.len() < count {
-		let Some((index, (a, b))) = slots
-			.iter()
-			.enumerate()
-			.rev()
-			.find_map(|(i, r)| r.split().map(|pair| (i, pair)))
-		else {
+	};
+	let mut tiles = Vec::with_capacity(count);
+	tiles.push(root);
+	let mut splits = Vec::with_capacity(count - 1);
+	// Choose axes from the original geometry so a hint cannot reorder the tree.
+	while tiles.len() < count {
+		let Some(index) = tiles.iter().rposition(|r| r.w.max(r.h) >= 2) else {
 			return Vec::new();
 		};
-		slots[index] = a;
-		slots.insert(index + 1, b);
+		let rect = tiles[index];
+		let axis = usize::from(rect.h > rect.w);
+		let length = rect.w.max(rect.h);
+		let gap = 8.min(length - 2);
+		let (a, b) = rect.divide(axis == 0, gap, (length - gap) / 2);
+		tiles[index] = a;
+		tiles.insert(index + 1, b);
+		splits.push(Split {
+			index,
+			axis,
+			gap,
+			limits: [0; 2],
+		});
 	}
-	slots
+	if tiles
+		.iter()
+		.zip(&minimums)
+		.all(|(r, m)| r.w >= m[0] && r.h >= m[1])
+	{
+		return tiles;
+	}
+	// Fold sibling requirements into their parent, including the original gap.
+	for m in &mut minimums {
+		*m = m.map(|n| n.max(1));
+	}
+	for split in splits.iter_mut().rev() {
+		let i = split.index;
+		let axis = split.axis;
+		let right = minimums.remove(i + 1);
+		let left = &mut minimums[i];
+		split.limits = [left[axis], right[axis]];
+		left[axis] = left[axis]
+			.saturating_add(split.gap)
+			.saturating_add(right[axis]);
+		left[1 - axis] = left[1 - axis].max(right[1 - axis]);
+	}
+	let fits = [minimums[0][0] <= root.w, minimums[0][1] <= root.h];
+	tiles.truncate(1);
+	tiles[0] = root;
+	for Split {
+		index,
+		axis,
+		gap,
+		limits,
+	} in splits
+	{
+		let r = tiles[index];
+		let available = [r.w, r.h][axis] - gap;
+		let mut start = available / 2;
+		if fits[axis] {
+			start = start.clamp(limits[0], available - limits[1]);
+		}
+		let (a, b) = r.divide(axis == 0, gap, start);
+		tiles[index] = a;
+		tiles.insert(index + 1, b);
+	}
+	tiles
 }
 
 impl Scene {
@@ -185,7 +279,7 @@ impl App {
 						h: area.h,
 					}]
 				} else {
-					layout(available, surfaces.len())
+					layout(available, &surfaces)
 				};
 				surfaces.into_iter().zip(slots).collect()
 			};
@@ -234,9 +328,9 @@ impl App {
 
 #[test]
 fn test_tiling_fractional_output_and_odd_splits() {
-	let slots = layout((768, 480), 3);
+	let initial = slots((768, 480), vec![[0, 0]; 3]);
 	assert_eq!(
-		slots,
+		initial,
 		[
 			Rect {
 				x: 8,
@@ -260,7 +354,7 @@ fn test_tiling_fractional_output_and_odd_splits() {
 	);
 	for (w, h) in [(769, 481), (481, 769), (1920, 1080)] {
 		for n in 2..=9 {
-			let slots = layout((w, h), n);
+			let slots = slots((w, h), vec![[0, 0]; n]);
 			assert_eq!(slots.len(), n);
 			for (i, a) in slots.iter().enumerate() {
 				assert!(
@@ -276,4 +370,33 @@ fn test_tiling_fractional_output_and_odd_splits() {
 			}
 		}
 	}
+}
+
+#[test]
+fn test_tiling_nested_minimum_and_impossible_axis() {
+	let tiles = slots((768, 480), vec![[0, 0], [480, 300], [0, 0]]);
+	assert_eq!(tiles[0].w, 264);
+	assert_eq!(
+		tiles[1],
+		Rect {
+			x: 280,
+			y: 8,
+			w: 480,
+			h: 300
+		}
+	);
+	assert_eq!(
+		tiles[2],
+		Rect {
+			x: 280,
+			y: 316,
+			w: 480,
+			h: 156
+		}
+	);
+	let fallback = slots((768, 480), vec![[i32::MAX, 0], [480, 300], [0, 0]]);
+	assert_eq!(
+		(fallback[0].w, fallback[1].w, fallback[1].h),
+		(372, 372, 300)
+	);
 }

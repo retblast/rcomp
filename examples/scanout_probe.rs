@@ -56,6 +56,7 @@ struct State {
 	drag: Option<(wl_seat::WlSeat, xdg_toplevel::XdgToplevel)>,
 	resizing: bool,
 	resize: Option<bool>,
+	minimum: Option<i32>,
 	cursor: Option<wl_surface::WlSurface>,
 	closed: bool,
 	scale: u32,
@@ -367,7 +368,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		}
 		let seat: wl_seat::WlSeat = globals.bind(q, 5..=5, ())?;
 		if std::env::args().any(|a| a == "--drag") {
-			state.drag = Some((seat.clone(), top));
+			state.drag = Some((seat.clone(), top.clone()));
 		}
 		let _keyboard = seat.get_keyboard(q, ());
 		let _pointer = seat.get_pointer(
@@ -570,6 +571,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		surface.commit();
 		while !state.closed {
 			queue.blocking_dispatch(&mut state)?;
+			if resize && let Some(width) = state.minimum.take() {
+				top.set_min_size(width, 0);
+				surface.commit();
+			}
 			if let (Some(small), Some(shrink)) = (&small, state.resize.take()) {
 				surface.attach(Some(if shrink { small } else { &buffer }), 0, 0);
 				surface.damage_buffer(0, 0, 200, 200);
@@ -723,12 +728,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 			top.set_app_id("org.example.Editor".into());
 		}
 		if let wl_keyboard::Event::Key {
-			key: key @ (21 | 22),
+			key: key @ (21 | 22 | 49 | 50),
 			state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),
 			..
 		} = event
 		{
-			s.resize = Some(key == 22);
+			match key {
+				49 => s.minimum = Some(0),
+				50 => s.minimum = Some(480),
+				_ => s.resize = Some(key == 22),
+			}
 		}
 	}
 }

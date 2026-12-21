@@ -170,7 +170,17 @@ impl CompositorHandler for App {
 		if self.lock_commit(surface) || self.popup_commit(surface) || self.panel_commit(surface) {
 			return;
 		}
+		let changed = self.standalone && crate::tiling::minimum_changed(surface);
 		self.attach(surface);
+		if changed
+			&& self
+				.scenes
+				.iter()
+				.any(|scene| !scene.floating && scene.tiles.iter().any(|(s, _)| s == surface))
+		{
+			self.configure_windows();
+			self.refresh_pointer();
+		}
 		if self.swipe.progress() != 0. {
 			for scene in &mut self.scenes {
 				scene.invalidate();

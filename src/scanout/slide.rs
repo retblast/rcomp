@@ -106,7 +106,7 @@ impl App {
 				.iter()
 				.position(|t| t.wl_surface() == s)
 		});
-		let slots = layout(size, windows.len());
+		let slots = layout(size, &windows);
 		windows.into_iter().zip(slots).collect()
 	}
 }
