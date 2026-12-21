@@ -624,14 +624,39 @@ RComp reads the first setting available in this order.
 
 1. Meniscus policy `reducedMotion` in `/etc/meniscus/policy.json`.
 2. The session override `RCOMP_REDUCED_MOTION` (`1` or `0`).
-3. RShell's `appearance.reduced_motion` in `$XDG_CONFIG_HOME/rshell/shell.json`
+3. Meniscus `reducedMotion` in `$XDG_CONFIG_HOME/meniscus/overlay.json`.
+4. RShell's `appearance.reduced_motion` in `$XDG_CONFIG_HOME/rshell/shell.json`
    or `$HOME/.config/rshell/shell.json`.
-4. The default allows animation.
+5. The default allows animation.
 
 After startup a worker watches directory entries with inotify. It reads
 regular files up to 1 MiB and retains the last valid value on a parse error.
 Removing a file clears its setting. Each swipe release reads the latest
 value without waiting for disk access. Shell drag events remain open.
+
+Standalone RComp publishes the Meniscus appearance contract on the session
+bus without RShell. The service and interface are `org.meniscus.Appearance1`.
+The object path is `/org/meniscus/Appearance1`. Meniscus core at `4819e55`
+defines the schema. RComp defines the following D-Bus transport.
+
+- `GetSnapshot() → s` returns a JSON string containing the complete
+  `AppearanceSnapshot` with schema version 1.
+- `Changed(s)` carries the same JSON format. Subscribe before the initial
+  read. Apply replies and signals from the current owner through
+  `AppearanceState::apply`. On an owner change, discard pending replies
+  from the old owner, call `mark_disconnected`, and read again.
+- Generation starts at 1. Only effective changes advance it. A slow bus
+  can skip intermediate generations. The worker retains one pending snapshot.
+  It retries with backoff up to 30 seconds while the bus or name is unavailable.
+
+High contrast and reduced transparency follow policy, overlay, then shell
+settings. Power saver uses policy then shell settings. The optional accent
+comes from the saved shell color. Live wallpaper extraction remains open.
+Nested sessions leave the desktop bus name alone.
+
+Run `RCOMP_TEST_APPEARANCE=1 scripts/test-kms` to check the initial
+snapshot, two live overlay changes and recovery after a private bus restart.
+The VM runs without RShell.
 
 Three-finger swipes use 400 libinput units per workspace. Release commits at
 40% travel. A flick at or above 0.6 units per millisecond projects the

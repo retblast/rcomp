@@ -60,6 +60,13 @@ if [[ ${RCOMP_TEST_SHELL_START:-0} == 1 ]]; then
 fi
 if [[ ${RCOMP_TEST_SESSION:-0} == 1 || -f "$root/shell-start" ]]; then
  touch "$root/session"
+fi
+if [[ ${RCOMP_TEST_APPEARANCE:-0} == 1 ]]; then
+ touch "$root/appearance"
+ cp -L "$(command -v dbus-monitor)" "$root/bin/dbus-monitor"
+ extra_libs+=("$root/bin/dbus-monitor")
+fi
+if [[ -f "$root/session" || -f "$root/appearance" ]]; then
  cp -L "$(command -v dbus-daemon)" "$root/bin/dbus-daemon"
  cp -L "$(command -v dbus-send)" "$root/bin/dbus-send"
  extra_libs+=("$root/bin/dbus-daemon" "$root/bin/dbus-send")
@@ -139,7 +146,7 @@ cat >/bin/rshell <<'APP'
 #!/bin/sh
 echo "$WAYLAND_DISPLAY $*" > /run/launcher-request
 APP
-if test -f /session; then
+if test -f /session || test -f /appearance; then
  chown 0:0 /run
  echo root:x:0:0:root:/tmp:/bin/sh >/etc/passwd
  tr -d - </proc/sys/kernel/random/uuid >/etc/machine-id
@@ -156,8 +163,10 @@ if test -f /session; then
  </policy>
 </busconfig>
 BUS
- dbus-daemon --config-file=/run/session.conf --fork
+ dbus-daemon --config-file=/run/session.conf --fork --print-pid=1 >/run/bus-pid
  test -S /run/bus
+fi
+if test -f /session; then
  export FONTCONFIG_FILE=/etc/fonts/fonts.conf WGPU_BACKEND=vulkan XDG_DATA_HOME=/tmp/data
  mkdir -p /dev/shm /tmp/data/applications
  cat >/tmp/data/applications/probe.desktop <<'ENTRY'
@@ -193,6 +202,41 @@ rcomp --drm "$device" "$@" >/run/log 2>&1 &
 server=$!
 for i in $(seq 1 100); do test -S /run/rcomp-0 && grep -q 'KMS waiting' /run/log && break; sleep .1; done
 test -S /run/rcomp-0 && grep -q 'KMS waiting' /run/log || { cat /run/log; exit 1; }
+if test -f /appearance; then
+ trap 'if [ "$?" != 0 ]; then cat /run/log /run/snapshot /run/signals; fi; poweroff -f' EXIT
+ snapshot() {
+  dbus-send --session --print-reply=literal --dest=org.meniscus.Appearance1 \
+   /org/meniscus/Appearance1 org.meniscus.Appearance1.GetSnapshot >/run/snapshot
+ }
+ for i in $(seq 1 50); do snapshot 2>/dev/null && break; sleep .1; done
+ grep -q '"version":1,"generation":1,' /run/snapshot
+ grep -q '"highContrast":false' /run/snapshot
+ dbus-monitor --session "type='signal',interface='org.meniscus.Appearance1',member='Changed'" >/run/signals &
+ for i in $(seq 1 50); do grep -qs NameAcquired /run/signals && break; sleep .1; done
+ grep -q NameAcquired /run/signals
+ mkdir -p /tmp/.config/meniscus
+ echo '{"highContrast":true,"reducedMotion":true}' >/tmp/new
+ mv /tmp/new /tmp/.config/meniscus/overlay.json
+ for i in $(seq 1 50); do grep -q 'highContrast.*true' /run/signals && break; sleep .1; done
+ grep -q 'generation.*2.*reducedMotion.*true.*highContrast.*true' /run/signals
+ snapshot
+ grep -q '"generation":2,.*"highContrast":true' /run/snapshot
+ echo '{}' >/tmp/new
+ mv /tmp/new /tmp/.config/meniscus/overlay.json
+ for i in $(seq 1 50); do grep -q 'generation.*3' /run/signals && break; sleep .1; done
+ grep -q 'generation.*3.*highContrast.*false' /run/signals
+ test "$(grep -c 'member=Changed' /run/signals)" = 2
+ # A redundant update must not advance the generation. Restart the bus
+ # and verify that a new owner serves the latest preferences.
+ touch /tmp/.config/meniscus/overlay.json
+ kill "$(cat /run/bus-pid)"
+ for i in $(seq 1 50); do test ! -S /run/bus && break; sleep .1; done
+ dbus-daemon --config-file=/run/session.conf --fork
+ for i in $(seq 1 80); do snapshot 2>/dev/null && break; sleep .1; done
+ grep -q '"generation":3,.*"highContrast":false' /run/snapshot
+ echo APPEARANCE_OK
+ exit 0
+fi
 if test -f /session; then
  rcomp --watch >/run/snapshots &
  watcher=$!
@@ -1768,6 +1812,10 @@ fi
 		) >monitor 2>&1
 )
 cat "$work/console"
+if [[ -f "$root/appearance" ]]; then
+ grep -q APPEARANCE_OK "$work/console"
+ exit 0
+fi
 if [[ -f "$root/session" ]]; then
  grep -q SHELL_START_OK "$work/console"
  if [[ -f "$root/shell-start" ]]; then exit 0; fi
