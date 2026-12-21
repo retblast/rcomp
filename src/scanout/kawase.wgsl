@@ -3,11 +3,13 @@
 
 struct Vertex {
     @builtin(position) position: vec4f,
+    @location(0) @interpolate(flat) origin: vec2f,
 }
 @vertex
-fn vertex(@builtin(vertex_index) index: u32) -> Vertex {
+fn vertex(@builtin(vertex_index) index: u32, @builtin(instance_index) tile: u32) -> Vertex {
     let uv = array(vec2f(0,0), vec2f(2,0), vec2f(0,2))[index];
-    return Vertex(vec4f(uv * vec2f(2,-2) + vec2f(-1,1),0,1));
+    let origin = vec2f(f32(tile & 65535u), f32(tile >> 16u)) * 4;
+    return Vertex(vec4f(uv * vec2f(2,-2) + vec2f(-1,1),0,1),origin);
 }
 fn tap(uv: vec2f, offset: vec2f) -> vec4f {
     return textureSampleLevel(image,linear_filter,uv + offset / vec2f(textureDimensions(image)),0);
@@ -21,12 +23,12 @@ fn diagonals(uv: vec2f) -> vec4f {
     return tap(uv,vec2f(1,1)) + tap(uv,vec2f(1,-1))
          + tap(uv,vec2f(-1,1)) + tap(uv,vec2f(-1,-1));
 }
-fn reduce(v: Vertex) -> vec4f {
-    let uv = v.position.xy * 2 / vec2f(textureDimensions(image));
+fn reduce(pos: vec2f) -> vec4f {
+    let uv = pos * 2 / vec2f(textureDimensions(image));
     return (4 * tap(uv,vec2f(0)) + diagonals(uv)) / 8;
 }
-fn expand(v: Vertex) -> vec4f {
-    let uv = v.position.xy * 0.5 / vec2f(textureDimensions(image));
+fn expand(pos: vec2f) -> vec4f {
+    let uv = pos * 0.5 / vec2f(textureDimensions(image));
     let axial = tap(uv,vec2f(2,0)) + tap(uv,vec2f(-2,0))
               + tap(uv,vec2f(0,2)) + tap(uv,vec2f(0,-2));
     // Bilinear weights at quarter texels are multiples of 1/16.
@@ -36,17 +38,17 @@ fn expand(v: Vertex) -> vec4f {
 }
 @fragment
 fn start(v: Vertex) -> @location(0) vec4f {
-    return quantize(round(reduce(v) * 255 * 32) / 32);
+    return quantize(round(reduce(v.position.xy + v.origin * 0.5) * 255 * 32) / 32);
 }
 @fragment
 fn down(v: Vertex) -> @location(0) vec4f {
-    return quantize(reduce(v));
+    return quantize(reduce(v.position.xy));
 }
 @fragment
 fn up(v: Vertex) -> @location(0) vec4f {
-    return expand(v);
+    return expand(v.position.xy);
 }
 @fragment
 fn finish(v: Vertex) -> @location(0) vec4f {
-    return expand(v) / 255;
+    return expand(v.position.xy - v.origin) / 255;
 }

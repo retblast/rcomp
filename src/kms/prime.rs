@@ -59,6 +59,7 @@ impl DisplayHead {
 		sliding: bool,
 	) -> Result<()> {
 		if let Some(entry) = lock {
+			self.renderer.release_blur();
 			let frame = entry.and_then(|e| e.frame.as_ref());
 			let blit = entry.and_then(|e| {
 				e.frame
@@ -82,6 +83,9 @@ impl DisplayHead {
 		}
 		if !sliding {
 			self.renderer.prune_panels(app);
+			if !app.has_panels() && !app.has_window_popups() {
+				self.renderer.release_blur();
+			}
 		}
 		let refresh = app.dirty || app.direct.is_some();
 		if !sliding && let Some(frame) = &app.direct {

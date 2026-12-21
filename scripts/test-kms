@@ -397,6 +397,9 @@ if test -f /material; then
   sleep .7
  done
  kill -0 "$server"
+ grep "KMS blur_scratch_bytes=" /run/log
+ test "$(grep -c "^KMS blur_scratch_bytes=81920$" /run/log)" = 3
+ test "$(grep -c "^KMS blur_scratch_bytes=0$" /run/log)" = 2
  echo MATERIAL_DONE
  exit 0
 fi

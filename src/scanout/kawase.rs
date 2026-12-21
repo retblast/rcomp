@@ -10,6 +10,10 @@ pub(super) struct Pyramid {
 	down: RenderPipeline,
 	up: RenderPipeline,
 	finish: RenderPipeline,
+	scratch: Option<Scratch>,
+}
+struct Scratch {
+	extent: [u32; 2],
 	views: [TextureView; 3],
 	sources: [BindGroup; 4],
 }
@@ -44,6 +48,16 @@ impl Pyramid {
 		let down = pipeline("down", intermediate);
 		let up = pipeline("up", intermediate);
 		let finish = pipeline("finish", output.format());
+		Self {
+			start,
+			down,
+			up,
+			finish,
+			scratch: None,
+		}
+	}
+	fn allocate(&self, device: &Device, output: &Texture, extent: [u32; 2]) -> Scratch {
+		let intermediate = TextureFormat::Rgba16Float;
 		let sampler = device.create_sampler(&SamplerDescriptor {
 			mag_filter: FilterMode::Linear,
 			min_filter: FilterMode::Linear,
@@ -54,8 +68,8 @@ impl Pyramid {
 				.create_texture(&TextureDescriptor {
 					label: Some("Meniscus backdrop level"),
 					size: Extent3d {
-						width: output.width().div_ceil(divisor),
-						height: output.height().div_ceil(divisor),
+						width: extent[0].div_ceil(divisor),
+						height: extent[1].div_ceil(divisor),
 						depth_or_array_layers: 1,
 					},
 					mip_level_count: 1,
@@ -85,21 +99,37 @@ impl Pyramid {
 			})
 		};
 		let sources = [
-			bind(&start, 0),
-			bind(&down, 1),
-			bind(&up, 2),
-			bind(&finish, 1),
+			bind(&self.start, 0),
+			bind(&self.down, 1),
+			bind(&self.up, 2),
+			bind(&self.finish, 1),
 		];
-		Self {
-			start,
-			down,
-			up,
-			finish,
+		Scratch {
+			extent,
 			views,
 			sources,
 		}
 	}
 }
+
+// Keep the half and quarter grids aligned with the output, even at the far
+// edge of an odd-sized display. Grow in buckets to absorb small resizes.
+fn span(start: u32, end: u32, limit: u32, previous: u32) -> (u32, u32) {
+	let first = start.saturating_sub(20) & !3;
+	let needed = (end + 20).min(limit) - first;
+	let extent = (needed.next_multiple_of(128) + limit % 4)
+		.min(limit)
+		.max(previous);
+	(first.min(limit - extent), extent)
+}
+
+fn bytes([w, h]: [u32; 2]) -> u64 {
+	[2, 4]
+		.into_iter()
+		.map(|d| u64::from(w.div_ceil(d)) * u64::from(h.div_ceil(d)) * 8)
+		.sum()
+}
+
 impl Scanout {
 	pub(super) fn backdrop(&mut self, surface: &WlSurface, blit: crate::scale::Blit, scale: f64) {
 		let Some((rect, tag)) = crate::material::region(surface, blit, scale, self.preferences)
@@ -115,6 +145,20 @@ impl Scanout {
 		let pyramid = self
 			.pyramid
 			.get_or_insert_with(|| Pyramid::new(&self.device, &self.image));
+		let old = pyramid.scratch.as_ref().map_or([0; 2], |s| s.extent);
+		let (ox, w) = span(l, r, size.width, old[0]);
+		let (oy, h) = span(t, b, size.height, old[1]);
+		if old != [w, h] {
+			pyramid.scratch = Some(pyramid.allocate(&self.device, &self.image, [w, h]));
+			if self.stats {
+				eprintln!("KMS blur_scratch_bytes={}", bytes([w, h]));
+			}
+		}
+		let Some(scratch) = &pyramid.scratch else {
+			return;
+		};
+		// The instance index carries the aligned origin in quarter pixels.
+		let origin = (ox / 4) | ((oy / 4) << 16);
 		let mut encoder = self.device.create_command_encoder(&Default::default());
 		let glass = tag == SurfaceTag::Glass;
 		// A linear sample extends half a texel past the outermost tap.
@@ -130,7 +174,7 @@ impl Scanout {
 			let bottom = (b + pad).min(size.height).div_ceil(div);
 			let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
 				color_attachments: &[Some(RenderPassColorAttachment {
-					view: &pyramid.views[target],
+					view: &scratch.views[target],
 					depth_slice: None,
 					resolve_target: None,
 					ops: Operations {
@@ -146,16 +190,52 @@ impl Scanout {
 				2 => &pyramid.up,
 				_ => &pyramid.finish,
 			});
-			pass.set_bind_group(0, &pyramid.sources[i], &[]);
-			pass.set_scissor_rect(x, y, right - x, bottom - y);
-			pass.draw(0..3, 0..1);
+			pass.set_bind_group(0, &scratch.sources[i], &[]);
+			let (dx, dy) = if target == 0 {
+				(0, 0)
+			} else {
+				(ox / div, oy / div)
+			};
+			pass.set_scissor_rect(x - dx, y - dy, right - x, bottom - y);
+			pass.draw(0..3, origin..origin + 1);
 		}
 		self.queue.submit([encoder.finish()]);
 		if self.stats {
 			eprintln!("KMS material={} bounds={l},{t},{r},{b}", tag.as_str());
 		}
 	}
+	pub fn release_blur(&mut self) {
+		if let Some(pyramid) = &mut self.pyramid
+			&& pyramid.scratch.take().is_some()
+			&& self.stats
+		{
+			eprintln!("KMS blur_scratch_bytes=0");
+		}
+	}
 	pub fn set_preferences(&mut self, prefs: Preferences) {
+		if prefs.power_saver || prefs.reduced_transparency {
+			self.release_blur();
+		}
 		self.preferences = prefs;
 	}
+}
+
+#[test]
+fn test_kawase_span_preserves_filter_grid_and_padding() {
+	for limit in [1, 127, 128, 129, 130, 131, 799, 1280, 3841] {
+		let mut previous = 0;
+		for start in 0..limit {
+			let end = (start + 37).min(limit);
+			let (origin, extent) = span(start, end, limit, previous);
+			assert_eq!(origin % 4, 0);
+			assert!(origin <= start.saturating_sub(20));
+			assert!(origin + extent >= (end + 20).min(limit));
+			assert!(origin + extent <= limit);
+			assert!(extent >= previous);
+			previous = extent;
+		}
+	}
+	assert_eq!(span(267, 400, 1280, 0), (244, 256));
+	assert_eq!(span(10, 50, 800, 0), (0, 128));
+	assert_eq!(bytes([256, 128]), 81920);
 }

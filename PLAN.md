@@ -658,8 +658,13 @@ formats bypass blur. RShell's `appearance.reduced_transparency` and
 keys `reducedTransparency` and `powerSaver` take precedence.
 
 The Vulkan passes sample the current output before drawing each tagged
-surface. They share two lazy RGBA16F textures per output. At 3840×2160 these
-levels use about 19.8 MiB together. Scissors bound
+surface. They share two RGBA16F textures per output. Grow the scratch area in
+128-pixel steps around the filter footprint. Keep the sampling grid
+aligned to four output pixels. Drop the textures on lock, when both
+panels and popups are absent, or when preferences disable blur.
+The VM fixture requests 81,920 bytes of texture data instead of 2,560,000
+for full-output intermediates. This excludes driver overhead and padding.
+A full 3840×2160 effect still needs about 19.8 MiB. Scissors bound
 the filter footprint and the final write. Cursor-only updates reuse the
 composed image. The compositor does not receive app-internal drawing
 layers. It cannot blur content hidden inside a flattened client buffer.
