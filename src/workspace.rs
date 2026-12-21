@@ -24,6 +24,8 @@ pub enum FocusError {
 }
 
 pub struct Strip {
+	gaming: Option<Id>,
+	gaming_visible: bool,
 	pub floating: HashSet<Id>,
 	pub splits: HashMap<Id, Vec<i32>>,
 	slots: Vec<Id>,
@@ -34,6 +36,8 @@ pub struct Strip {
 impl Default for Strip {
 	fn default() -> Self {
 		Self {
+			gaming: None,
+			gaming_visible: false,
 			slots: vec![Id(0)],
 			floating: HashSet::new(),
 			splits: HashMap::new(),
@@ -45,14 +49,30 @@ impl Default for Strip {
 }
 impl Strip {
 	pub fn ids(&self) -> impl Iterator<Item = Id> + '_ {
-		self.slots.iter().copied()
+		self.slots.iter().copied().chain(self.gaming)
 	}
 	pub fn relative(&self, output: usize, delta: isize) -> Option<Id> {
 		self.slots
 			.get((self.base + output).checked_add_signed(delta)?)
 			.copied()
 	}
+	pub fn gaming(&self) -> Option<Id> {
+		self.gaming
+	}
+	fn set_gaming(&mut self, visible: bool) {
+		if visible && self.gaming.is_none() {
+			self.gaming = Some(Id(self.next));
+			self.next += 1;
+		}
+		self.gaming_visible = visible;
+	}
 	pub fn at(&self, output: usize) -> Id {
+		if output == 0
+			&& self.gaming_visible
+			&& let Some(id) = self.gaming
+		{
+			return id;
+		}
 		self.slots[self.base + output]
 	}
 	pub fn fit(&mut self, count: usize) {
@@ -68,12 +88,13 @@ impl Strip {
 			.map_or(0, |i| i + 1)
 	}
 	fn compact(&mut self, count: usize, occupied: &HashSet<Id>) {
-		let first = self.at(0);
+		let first = self.slots[self.base];
 		let visible = &self.slots[self.base..self.base + count];
 		let keep: HashSet<_> = visible
 			.iter()
 			.copied()
 			.chain(occupied.iter().copied())
+			.chain(self.gaming)
 			.collect();
 		self.slots.retain(|id| keep.contains(id));
 		self.floating.retain(|id| keep.contains(id));
@@ -101,7 +122,35 @@ impl Strip {
 }
 
 impl App {
+	pub fn toggle_gaming(&mut self, move_focused: bool) {
+		let focus = self.window_focus();
+		if move_focused && focus.is_none() {
+			return;
+		}
+		let visible = !self.strip.gaming_visible || (move_focused && self.navigation_output() != 0);
+		self.swipe.cancel();
+		self.park_visible();
+		self.strip.set_gaming(visible);
+		if move_focused
+			&& let Some(index) = self
+				.parked
+				.iter()
+				.position(|p| Some(&p.surface) == focus.as_ref())
+		{
+			let mut window = self.parked.remove(index);
+			window.workspace = self.strip.at(0);
+			self.parked.push(window);
+		}
+		self.restore_windows();
+		self.compact_strip();
+		self.configure_windows();
+		self.refresh_pointer();
+		self.focus_window(self.scenes[0].front_surface());
+	}
 	pub fn slide_progress(&self) -> f64 {
+		if self.strip.gaming_visible {
+			return 0.;
+		}
 		let progress = self.swipe.progress();
 		if progress > 0. && self.strip.base == 0
 			|| progress < 0. && self.strip.base >= self.strip.limit(&self.occupied())
@@ -154,11 +203,23 @@ impl App {
 			})
 	}
 	pub fn focus_workspace(&mut self, id: Id) -> Result<(), FocusError> {
+		if self.strip.gaming == Some(id) {
+			if !self.strip.gaming_visible {
+				self.toggle_gaming(false);
+			} else {
+				self.focus_window(self.scenes[0].front_surface());
+			}
+			return Ok(());
+		}
 		let index = self
 			.strip
 			.ids()
 			.position(|candidate| candidate == id)
 			.ok_or(FocusError::Unknown)?;
+		if self.strip.gaming_visible && index == self.strip.base {
+			self.toggle_gaming(false);
+			return Ok(());
+		}
 		let output = self.navigation_output();
 		if self.strip.at(output) == id {
 			return Ok(());
@@ -193,6 +254,10 @@ impl App {
 		Ok(())
 	}
 	pub fn navigate(&mut self, nav: Navigation) {
+		if self.strip.gaming_visible && matches!(nav, Navigation::Step(_)) {
+			self.toggle_gaming(false);
+			return;
+		}
 		self.swipe.cancel();
 		let focus = self.window_focus();
 		let output = self.navigation_output();
@@ -221,12 +286,14 @@ impl App {
 				self.scenes[output].park(self.strip.at(output))
 			}
 		} else {
-			if base == self.strip.base {
+			if base == self.strip.base && !self.strip.gaming_visible {
 				return;
 			}
 			None
 		};
 		self.park_visible();
+		// Park under the old identity before restoring the numbered strip.
+		self.strip.set_gaming(false);
 		self.strip.base = base;
 		self.strip.fit(self.scenes.len());
 		if let Some(mut window) = moving {
@@ -268,4 +335,26 @@ fn test_workspace_compaction_preserves_identity() {
 	assert_eq!(strip.wheel_steps(60), 0);
 	assert_eq!(strip.wheel_steps(60), 1);
 	assert_eq!(strip.wheel_steps(-240), -2);
+}
+
+#[test]
+fn test_workspace_gaming_survives_compaction_and_hotplug() {
+	let mut strip = Strip::default();
+	strip.fit(3);
+	strip.base = 1;
+	let desktop = strip.at(0);
+	let right = strip.at(1);
+	strip.set_gaming(true);
+	let game = strip.at(0);
+	assert_ne!(game, desktop);
+	assert_eq!(strip.at(1), right);
+	let occupied = HashSet::from([desktop, right, game]);
+	strip.compact(1, &occupied);
+	assert_eq!(strip.at(0), game);
+	strip.fit(2);
+	strip.set_gaming(false);
+	assert_eq!([strip.at(0), strip.at(1)], [desktop, right]);
+	strip.set_gaming(true);
+	assert_eq!(strip.at(0), game);
+	assert_eq!(strip.ids().filter(|id| *id == game).count(), 1);
 }

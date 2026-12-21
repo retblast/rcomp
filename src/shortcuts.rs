@@ -10,6 +10,7 @@ use std::{
 #[derive(Debug, PartialEq)]
 pub enum Action {
 	ToggleFloating,
+	Gaming { move_focused: bool },
 	Workspace(crate::workspace::Navigation),
 	Close,
 	Fullscreen,
@@ -41,6 +42,7 @@ fn binding(code: u32, mods: ModifiersState, standalone: bool) -> Option<Action> 
 		(true, false, false, 33) => Some(Fullscreen),
 		(false, true, false, 15) if standalone => Some(Cycle),
 		_ if !standalone => None,
+		(true, false, move_focused, 34) => Some(Gaming { move_focused }),
 		(true, false, false, 2..=11) => Some(Workspace(crate::workspace::Navigation::Number(
 			code as usize - 1,
 		))),

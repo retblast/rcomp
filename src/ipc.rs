@@ -25,6 +25,8 @@ struct Output {
 }
 #[derive(Serialize, PartialEq)]
 struct Workspace {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	special: Option<&'static str>,
 	id: Id,
 	number: usize,
 	windows: usize,
@@ -113,6 +115,7 @@ impl State {
 			.ids()
 			.enumerate()
 			.map(|(i, id)| Workspace {
+				special: (app.strip.gaming() == Some(id)).then_some("gaming"),
 				id,
 				number: i + 1,
 				windows: counts.get(&id).copied().unwrap_or_default(),

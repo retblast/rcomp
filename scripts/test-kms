@@ -946,6 +946,54 @@ APP
  sleep .4
  exit 0
 fi
+if test -f /gaming; then
+ trap 'if [ "$?" != 0 ]; then tail -20 /run/log /run/game; fi; poweroff -f' EXIT
+ WAYLAND_DEBUG=client scanout_probe ff123456 --hide-cursor 2>/run/desk &
+ sleep .8
+ WAYLAND_DEBUG=client scanout_probe ff654321 --hide-cursor 2>/run/game &
+ sleep 1
+ for stage in READY MOVED HIDDEN SHOWN FALLBACK RETURN OUT; do
+  case "$stage" in
+   FALLBACK)
+    sleep .6
+    echo on > "$second"
+    echo change > /sys/class/drm/card0/uevent
+    sleep 1
+    echo off > "$connector"
+    echo change > /sys/class/drm/card0/uevent
+    sleep 1 ;;
+   RETURN)
+    sleep .6
+    echo detect > "$connector"
+    echo change > /sys/class/drm/card0/uevent
+    sleep 1 ;;
+  esac
+  sleep .4
+  echo "GAME_STATE $(rcomp --snapshot)"
+  echo "GAME_$stage"
+  case "$stage" in
+   READY|MOVED|HIDDEN|RETURN)
+    count=$((${count:-0}+1))
+    for i in $(seq 1 60); do
+     presses=$(grep -h 'wl_keyboard.*key(.*, 30, 1)' /run/desk /run/game | wc -l)
+     test "$presses" -ge "$count" && break
+     sleep .1
+    done
+    test "$presses" = "$count" ;;
+  esac
+ done
+ sleep .5
+ rcomp --snapshot >/run/status
+ generation=$(sed -n 's/.*"generation":"\([^"]*\)".*/\1/p' /run/status)
+ special=$(sed -n 's/.*"special":"gaming","id":\([0-9]*\).*/\1/p' /run/status)
+ desktop=$(sed -n 's/.*"workspaces":\[{"id":\([0-9]*\).*/\1/p' /run/status)
+ for id in "$special" "$desktop"; do
+  rcomp --focus-workspace "$generation" "$id" 45 >/run/reply
+  rcomp --snapshot | grep -q "Virtual-1[^}]*\"workspace\":$id,"
+ done
+ echo GAME_IPC_OK
+ exit 0
+fi
 if test -f /cross; then
  trap 'if [ "$?" != 0 ]; then tail -40 /run/a; tail -15 /run/log; fi; poweroff -f' EXIT
  echo on > "$second"
@@ -1398,6 +1446,10 @@ if [[ ${RCOMP_TEST_TOPLEVEL_POPUP:-0} == 1 ]]; then
   test "$RCOMP_SCALE_120" = 200
   touch "$root/tiles" "$root/toplevel_popup"
 fi
+if [[ ${RCOMP_TEST_GAMING:-0} == 1 ]]; then
+ test "$RCOMP_SCALE_120" = 200
+ touch "$root/gaming"
+fi
 if [[ ${RCOMP_TEST_CROSS:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
  touch "$root/tiles" "$root/cross"
@@ -1594,6 +1646,28 @@ if [[ -f root/layer ]]; then
     if [[ $state == BAR_VISIBLE ]]; then
      echo "mouse_move 20 -100"; sleep .2; echo "mouse_button 1"; sleep .1; echo "mouse_button 0"; sleep .2; echo "sendkey a"
     fi
+    break
+   fi
+   sleep .1
+  done
+ done
+ exit 0
+fi
+if [[ -f root/gaming ]]; then
+ for stage in READY MOVED HIDDEN SHOWN FALLBACK RETURN OUT; do
+  for _ in {1..150}; do
+   grep -qs 'Power down' console && exit 1
+   if grep -qs "GAME_$stage" console; then
+    head=0
+    if [[ $stage == FALLBACK ]]; then head=1; fi
+    echo "screendump GAME_$stage.ppm gpu $head"
+    case "$stage" in
+     READY|RETURN) echo 'sendkey meta_l-shift-g' ;;
+     MOVED|HIDDEN) echo 'sendkey meta_l-g' ;;
+     *) break ;;
+    esac
+    sleep .25
+    echo 'sendkey a'
     break
    fi
    sleep .1
@@ -2082,6 +2156,39 @@ if [[ -f "$root/lock" ]]; then
   check($ARGV[0], "\x00\xaa\x00");
   check($ARGV[1], "\x00\x00\x00");
  ' "$work/LOCK_ACTIVE.ppm" "$work/LOCK_BLANK.ppm"
+ exit 0
+fi
+if [[ -f "$root/gaming" ]]; then
+ grep -q GAME_IPC_OK "$work/console"
+ perl -MJSON::PP -e '
+  my @s=map {decode_json($_)} grep {s/^GAME_STATE //} <>;
+  die "missing stages" unless @s==7;
+  my $desktop=$s[0]{outputs}[0]{workspace};
+  my $game=$s[1]{outputs}[0]{workspace};
+  die "same workspace" if $game==$desktop;
+  my $id=$s[0]{windows}[1]{id};
+  for my $i (0..6) {
+   my $w=$s[$i]{windows}[1];
+   my $o=$s[$i]{outputs}[0];
+   my $active=$i==1 || ($i>=3 && $i<=5);
+   die "output $i" unless $o->{name} eq ($i==4?"Virtual-2":"Virtual-1") && $o->{workspace}==($active?$game:$desktop);
+   die "window $i" unless $w->{id} eq $id && $w->{workspace}==($i==0 || $i==6?$desktop:$game) && !!$w->{visible}==($i!=2) && !!$w->{focused}==($i!=2);
+   die "label $i" if $i && !grep {$_->{id}==$game && $_->{special} eq "gaming"} @{$s[$i]{workspaces}};
+  }
+ ' "$work/console"
+ for stage in MOVED SHOWN RETURN OUT; do cmp "$work/GAME_READY.ppm" "$work/GAME_$stage.ppm"; done
+ perl -e '
+  for my $file (@ARGV) {
+   open my $fh, "<", $file or die "$!";
+   my ($w,$h,$n)=$file =~ /FALLBACK/ ? (1024,768,267) : (1280,800,333);
+   die "gaming header" unless <$fh> eq "P6\n" && <$fh> eq "$w $h\n" && <$fh> eq "255\n";
+   my $color=$file =~ /HIDDEN/ ? "\x12\x34\x56" : "\x65\x43\x21";
+   my $line=$color x $n . "\0" x (($w-$n)*3);
+   local $/;
+   die "gaming pixels $file" unless <$fh> eq ($line x $n . "\0" x ($w*($h-$n)*3));
+  }
+ ' "$work"/GAME_{READY,HIDDEN,FALLBACK}.ppm
+ echo GAMING_OK
  exit 0
 fi
 if [[ -f "$root/cross" ]]; then

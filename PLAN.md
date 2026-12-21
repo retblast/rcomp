@@ -404,7 +404,18 @@ ordering outputs. A scale override does not change the profile. Run
 `RCOMP_SCALE_120=160 RCOMP_TEST_OUTPUT_ORDER=1 scripts/test-kms` to put
 200/120 on the second virtual display. The VM checked its logical origin
 at x=960, size of 614 × 461, cursor hotspot, workspace moves and reconnect.
-Routing a dedicated gaming workspace to that profile remains open.
+The gaming workspace uses the first routed output. When CRT HDMI leaves,
+the first remaining output takes over. Reconnecting CRT HDMI restores
+priority. The ordinary workspace stays underneath. The gaming ID survives
+strip compaction and appears after the numbered workspaces in IPC with
+`"special":"gaming"` after first use. The first strip step hides gaming.
+Numbered shortcuts select the regular strip. Swipe previews pause while
+gaming is visible.
+
+Run `RCOMP_TEST_GAMING=1 scripts/test-kms` to check window identity, focus,
+workspace selection, fallback and return. Seven VM captures matched
+`tests/gaming.html` with zero differing pixels at 200/120 and 160/120.
+The VM uses virtual connectors. The physical CRT HDMI test remains open.
 
 Run `RCOMP_SCALE_120=160 scripts/test-kms` for the laptop fraction. Repeat
 with 200 (the test default) and 120. The test overrides connector detection
@@ -502,6 +513,8 @@ The following bindings apply in standalone sessions.
 | Alt+Tab | Cycle through windows on the focused workspace, then focus another visible output if there are no other windows on this workspace. |
 | Ctrl+Alt+Left or Right | Slide the whole workspace strip by one position. |
 | Ctrl+Alt+Shift+Left or Right | Move the focused window to the adjacent workspace and follow it. |
+| Super+G | Show or hide the gaming workspace on the preferred output. |
+| Super+Shift+G | Move the focused window into gaming or back to the ordinary workspace underneath it. |
 | Super+1 through Super+0 | Align workspace 1 through 10 with the focused output, within the strip limits. |
 | Three-finger horizontal swipe | Move the strip one step on release. Swipe left to advance. |
 | Super+wheel | Slide the strip one step per wheel detent. |

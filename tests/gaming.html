@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Gaming workspace on the preferred output</title>
+<!-- 4bfe494. Stacked 200x200 logical clients, no text or cursor.
+     1280x800 at 200/120, fallback 1024x768 at 160/120.
+     Super+Shift+G moves the front client. Super+G toggles it. -->
+<style>
+body { margin: 0; background: black }
+main { width: 333px; height: 333px; background: #654321 }
+#hidden:target ~ main { background: #123456 }
+#fallback:target ~ main { width: 267px; height: 267px }
+</style>
+<span id="hidden"></span><span id="fallback"></span><main id="game"></main>

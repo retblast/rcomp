@@ -993,6 +993,7 @@ impl App {
 				None => self.shortcuts.launch("ptyxis".into(), &["--standalone"]),
 			},
 			Action::Run(program, args) => self.shortcuts.launch(program.into(), args),
+			Action::Gaming { move_focused } => self.toggle_gaming(move_focused),
 			Action::Workspace(nav) => self.navigate(nav),
 			Action::Cycle => self.cycle_window(),
 			Action::ToggleFloating => self.toggle_floating(),
