@@ -1503,7 +1503,7 @@ dependencies = [
 
 [[package]]
 name = "rcomp"
-version = "0.2.0-dev.75"
+version = "0.2.0-dev.76"
 dependencies = [
  "drm",
  "input",

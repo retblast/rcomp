@@ -1,5 +1,8 @@
 //! Probe client for `ext-session-lock-v1` inside the disposable KMS VM.
 use std::{io::Write, os::fd::AsFd, time::Duration};
+use wayland_client::protocol::{
+	wl_data_device as data, wl_data_device_manager::WlDataDeviceManager, wl_data_offer::WlDataOffer,
+};
 use wayland_client::{
 	Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
 	globals::{GlobalListContents, registry_queue_init},
@@ -13,6 +16,11 @@ use wayland_protocols::ext::session_lock::v1::client::{
 	ext_session_lock_surface_v1::{self, ExtSessionLockSurfaceV1},
 	ext_session_lock_v1::{self, ExtSessionLockV1},
 };
+use wayland_protocols::wp::primary_selection::zv1::client::{
+	zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 as PrimaryManager,
+	zwp_primary_selection_device_v1 as primary,
+	zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1 as PrimaryOffer,
+};
 
 #[derive(Default)]
 struct State {
@@ -22,6 +30,41 @@ struct State {
 	frame_done: bool,
 }
 
+delegate_noop!(State: ignore WlDataDeviceManager);
+delegate_noop!(State: ignore WlDataOffer);
+delegate_noop!(State: ignore PrimaryManager);
+delegate_noop!(State: ignore PrimaryOffer);
+
+impl Dispatch<data::WlDataDevice, ()> for State {
+	wayland_client::event_created_child!(State, data::WlDataDevice, [data::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ())]);
+	fn event(
+		_: &mut Self,
+		_: &data::WlDataDevice,
+		event: data::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		if matches!(event, data::Event::DataOffer { .. }) {
+			eprintln!("LOCK_CLIPBOARD_OFFER");
+		}
+	}
+}
+impl Dispatch<primary::ZwpPrimarySelectionDeviceV1, ()> for State {
+	wayland_client::event_created_child!(State, primary::ZwpPrimarySelectionDeviceV1, [primary::EVT_DATA_OFFER_OPCODE => (PrimaryOffer, ())]);
+	fn event(
+		_: &mut Self,
+		_: &primary::ZwpPrimarySelectionDeviceV1,
+		event: primary::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		if matches!(event, primary::Event::DataOffer { .. }) {
+			eprintln!("LOCK_PRIMARY_OFFER");
+		}
+	}
+}
 delegate_noop!(State: ignore ExtSessionLockManagerV1);
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore wl_output::WlOutput);
@@ -175,7 +218,7 @@ pub fn run(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
 	let manager = globals.bind::<ExtSessionLockManagerV1, _, _>(&qh, 1..=1, ())?;
 	let compositor = globals.bind::<wl_compositor::WlCompositor, _, _>(&qh, 1..=6, ())?;
 	let shm = globals.bind::<wl_shm::WlShm, _, _>(&qh, 1..=1, ())?;
-	let _seat = globals.bind::<wl_seat::WlSeat, _, _>(&qh, 1..=8, ())?;
+	let seat = globals.bind::<wl_seat::WlSeat, _, _>(&qh, 1..=8, ())?;
 	let mut state = State::default();
 
 	let lock = manager.lock(&qh, ());
@@ -207,6 +250,10 @@ pub fn run(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
 		return Ok(());
 	}
 	let color = u32::from_str_radix(mode, 16)?;
+	let clipboard = globals.bind::<WlDataDeviceManager, _, _>(&qh, 1..=3, ())?;
+	let primary = globals.bind::<PrimaryManager, _, _>(&qh, 1..=1, ())?;
+	clipboard.get_data_device(&seat, &qh, ());
+	primary.get_device(&seat, &qh, ());
 	let output = globals.bind::<wl_output::WlOutput, _, _>(&qh, 1..=4, ())?;
 	let surface = compositor.create_surface(&qh, ());
 	let role = lock.get_lock_surface(&surface, &output, &qh, ());

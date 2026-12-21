@@ -205,7 +205,10 @@ impl SeatHandler for App {
 	}
 
 	fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
-		let client = focused.and_then(Resource::client);
+		// A lock surface needs keyboard input without desktop selection offers.
+		let client = focused
+			.filter(|_| !self.is_locked())
+			.and_then(Resource::client);
 		set_data_device_focus(&self.dh, seat, client.clone());
 		set_primary_focus(&self.dh, seat, client);
 		// A popup keeps its window active.

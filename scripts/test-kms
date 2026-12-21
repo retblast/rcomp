@@ -47,6 +47,13 @@ driver=$(sed -n 's/.*"library_path": "\([^"]*\)".*/\1/p' "$icd")
 cp -L "$driver" "$root/lib/libvulkan_lvp.so"
 sed "s|$driver|/lib/libvulkan_lvp.so|" "$icd" > "$root/lvp.json"
 extra_libs=()
+if [[ ${RCOMP_TEST_LOCK:-0} == 1 ]]; then
+ tools=$(nix-build '<nixpkgs>' --no-out-link -A wl-clipboard)
+ # The guest supplies an explicit MIME type and does not need xdg-utils.
+ cp "$tools/bin/.wl-copy-wrapped" "$root/bin/wl-copy"
+ cp "$tools/bin/wl-paste" "$root/bin/wl-paste"
+ extra_libs+=("$root/bin/wl-copy" "$root/bin/wl-paste")
+fi
 if [[ ${RCOMP_TEST_SHELL_START:-0} == 1 ]]; then
  test "${RCOMP_TEST_SESSION:-0}" != 1
  touch "$root/shell-start"
@@ -105,6 +112,7 @@ set -e
 export XDG_RUNTIME_DIR=/run HOME=/tmp XKB_CONFIG_ROOT=/xkb LD_LIBRARY_PATH=/lib
 export VK_DRIVER_FILES=/lvp.json RCOMP_FRAME_STATS=1 WAYLAND_DISPLAY=rcomp-0
 export RCOMP_SCALE_120=$(cat /test-scale)
+if test -f /lock; then export RCOMP_CLIPBOARD_CLIENTS=/bin/wl-copy:/bin/wl-paste; fi
 if test -f /dpms; then export RCOMP_DPMS_MS=1500; fi
 if test -f /reduced; then export RCOMP_REDUCED_MOTION=1; fi
 if test -f /software; then export RCOMP_SOFTWARE_CURSOR=1; fi
@@ -714,6 +722,13 @@ wait_damage() {
 }
 if test -f /lock; then
  trap 'if [ "$?" != 0 ]; then tail -30 /run/log /run/app /run/lock /run/second_lock; fi; poweroff -f' EXIT
+ printf clipboard | wl-copy --type text/plain
+ printf primary | wl-copy --primary --type text/plain
+ check_selections() {
+  test "$(timeout 3 wl-paste --no-newline --type text/plain)" = clipboard
+  test "$(timeout 3 wl-paste --primary --no-newline --type text/plain)" = primary
+ }
+ check_selections
  WAYLAND_DEBUG=client scanout_probe ff123456 --hide-cursor --light 2>/run/app &
  app=$!
  for i in $(seq 1 60); do grep -qs 'wl_keyboard.*enter(' /run/app && break; sleep .1; done
@@ -758,6 +773,9 @@ if test -f /lock; then
  touch /run/unlock
  wait "$locker"
  grep -q LOCK_UNLOCKED /run/lock
+ if grep -E 'LOCK_(CLIPBOARD|PRIMARY)_OFFER' /run/lock; then exit 1; fi
+ check_selections
+ echo LOCK_SELECTIONS_OK
  sleep .5
  echo LOCK_RESTORED
  for i in $(seq 1 60); do grep -q 'wl_keyboard.*key(.*, 48, 1)' /run/app && break; sleep .1; done

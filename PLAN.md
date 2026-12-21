@@ -306,8 +306,9 @@ host key translation. It also starts a separate `wl-copy` process, checks
 that keyboard focus returns to the terminal, sends Ctrl+Shift+V and verifies
 the pasted UTF-8 text in the PTY.
 
-The clipboard and primary selection follow keyboard focus. RComp passes
-transfer descriptors between clients and keeps no history. Background
+The clipboard and primary selection follow keyboard focus while unlocked.
+Lock surfaces receive keyboard input without either selection offer.
+RComp passes transfer descriptors between clients and keeps no history. Background
 selection access through `ext-data-control-v1` (used by RShell) and
 `wlr-data-control` is off by default. Set `RCOMP_CLIPBOARD_CLIENTS` before
 launch to a colon-separated list of absolute executable paths that should
@@ -986,7 +987,11 @@ render solid black until unlocked by a new session state.
 Run `RCOMP_TEST_LOCK=1 scripts/test-kms` to verify headless and active lock confirmation, second
 lock rejection, isolated keyboard routing, exact `#00aa00` lock pixels, exact
 pixel and focus restoration after unlock, and pure-black output after killing
-the locking client.
+the locking client. The VM sets distinct clipboard and primary selections
+before locking. The locker binds both selection devices and must receive
+no offers. After unlock, the VM reads both original values. Only the guest
+fixture tools have background access. Locking does not revoke explicit
+data-control access or cancel transfers already in progress.
 
 ### Screencopy
 
