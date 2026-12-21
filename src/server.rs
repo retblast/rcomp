@@ -721,7 +721,13 @@ impl App {
 			},
 		);
 		p.frame(self);
-		self.light.publish(location.x, location.y);
+		// Use the actual pointer focus after grabs. Never expose lock input.
+		let recipient = if self.is_locked() || position.is_none() {
+			None
+		} else {
+			p.current_focus()
+		};
+		self.light.publish(recipient, location.x, location.y);
 	}
 	pub fn pointer_position(&self) -> (f64, f64) {
 		self.seat

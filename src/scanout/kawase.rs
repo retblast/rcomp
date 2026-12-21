@@ -205,7 +205,8 @@ fn optics_bytes(values: [f32; 12]) -> [u8; 48] {
 
 impl Scanout {
 	pub(super) fn backdrop(&mut self, surface: &WlSurface, blit: crate::scale::Blit, scale: f64) {
-		let Some((rect, tag)) = crate::material::region(surface, blit, scale, self.preferences)
+		let Some(crate::material::Material { rect, tag, optics }) =
+			crate::material::region(surface, blit, scale, self.preferences)
 		else {
 			return;
 		};
@@ -231,7 +232,7 @@ impl Scanout {
 			return;
 		};
 		let params = optics_params(
-			tag,
+			if optics { tag } else { SurfaceTag::None },
 			[l, t, r, b],
 			scale,
 			self.preferences,

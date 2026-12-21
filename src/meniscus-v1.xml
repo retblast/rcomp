@@ -14,6 +14,7 @@
         Use glass, frost or dark-frost to request backdrop blur. Use none or
         paper to clear it. Unknown roles and nonpositive extents clear the hint.
         Coordinates are logical pixels clipped to the surface and output.
+        Version 1 requests plain blur. Version 2 also requests bevel optics.
       </description>
       <arg name="surface" type="object" interface="wl_surface"/>
       <arg name="role" type="string"/>
@@ -24,9 +25,9 @@
     </request>
     <event name="cursor_light" since="2">
       <description summary="compositor-owned cursor light position">
-        Broadcast the global cursor light position in compositor logical
-        coordinates so glass and clear toolbar rims catch light seamlessly
-        across window boundaries.
+        The pointer-focused client receives the global light position in
+        compositor logical coordinates. Events stop on focus loss and during
+        session lock. Binding does not replay earlier pointer positions.
       </description>
       <arg name="x" type="fixed"/>
       <arg name="y" type="fixed"/>

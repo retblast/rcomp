@@ -379,6 +379,7 @@ if test -f /material; then
  scanout_probe ffffffff --hide-cursor 2>/run/app &
  sleep .6
  scanout_probe --bar frost 2>/run/panel &
+ frost_pid=$!
  for i in $(seq 1 100); do grep -qs BAR_FRAME_DONE /run/panel && break; sleep .1; done
  grep -q BAR_FRAME_DONE /run/panel
  grep -q 'KMS material=frost bounds=267,10,400,50' /run/log
@@ -400,6 +401,14 @@ if test -f /material; then
  grep "KMS blur_scratch_bytes=" /run/log
  test "$(grep -c "^KMS blur_scratch_bytes=81920$" /run/log)" = 3
  test "$(grep -c "^KMS blur_scratch_bytes=0$" /run/log)" = 2
+ kill "$frost_pid"
+ wait "$frost_pid" || true
+ scanout_probe --bar optics 2>/run/optics &
+ for i in $(seq 1 100); do grep -qs BAR_FRAME_DONE /run/optics && break; sleep .1; done
+ grep -q BAR_FRAME_DONE /run/optics
+ sleep .4
+ echo MATERIAL_OPTICS
+ sleep .8
  echo MATERIAL_DONE
  exit 0
 fi
@@ -632,7 +641,7 @@ wait_damage() {
 }
 if test -f /lock; then
  trap 'if [ "$?" != 0 ]; then tail -30 /run/log /run/app /run/lock /run/second_lock; fi; poweroff -f' EXIT
- WAYLAND_DEBUG=client scanout_probe ff123456 2>/run/app &
+ WAYLAND_DEBUG=client scanout_probe ff123456 --hide-cursor --light 2>/run/app &
  app=$!
  for i in $(seq 1 60); do grep -qs 'wl_keyboard.*enter(' /run/app && break; sleep .1; done
  grep -q 'wl_keyboard.*enter(' /run/app
@@ -667,10 +676,12 @@ if test -f /lock; then
  scanout_probe --lock second 2>/run/second_lock
  grep -q LOCK_FINISHED /run/second_lock
  sleep .5
+ lights=$(grep -c 'cursor_light(' /run/app || true)
  echo LOCK_ACTIVE
  for i in $(seq 1 60); do grep -qs 'LOCK_KEY 30 Pressed' /run/lock && break; sleep .1; done
  grep -q 'LOCK_KEY 30 Pressed' /run/lock
  if grep -q 'wl_keyboard.*key(.*, 30, ' /run/app; then exit 1; fi
+ test "$(grep -c 'cursor_light(' /run/app || true)" = "$lights"
  touch /run/unlock
  wait "$locker"
  grep -q LOCK_UNLOCKED /run/lock
@@ -678,6 +689,8 @@ if test -f /lock; then
  echo LOCK_RESTORED
  for i in $(seq 1 60); do grep -q 'wl_keyboard.*key(.*, 48, 1)' /run/app && break; sleep .1; done
  grep -q 'wl_keyboard.*key(.*, 48, 1)' /run/app
+ test "$(grep -c 'cursor_light(' /run/app)" -gt "$lights"
+ echo CURSOR_LIGHT_LOCK_OK
  rm -f /run/unlock
  scanout_probe --lock ff00aa00 2>/run/lock2 &
  locker2=$!
@@ -1209,8 +1222,10 @@ if [[ -f root/lock ]]; then
    if grep -qs "$state" console; then
     echo "screendump $state.ppm"
     case "$state" in
-     LOCK_ACTIVE) sleep .2; echo "sendkey a" ;;
-     LOCK_RESTORED) sleep .2; echo "sendkey b" ;;
+     LOCK_ACTIVE) sleep .2; echo 'mouse_move 40 30'; sleep .3; echo "sendkey a" ;;
+     LOCK_RESTORED)
+      for _ in {1..15}; do echo 'mouse_move -100 -100'; sleep .02; done
+      sleep .2; echo 'mouse_move 24 16'; sleep .3; echo "sendkey b" ;;
     esac
     break
    fi
@@ -1220,7 +1235,7 @@ if [[ -f root/lock ]]; then
  exit 0
 fi
 if [[ -f root/material ]]; then
- for state in MATERIAL_FROST MATERIAL_reduced_transparency RESTORE_reduced_transparency MATERIAL_power_saver RESTORE_power_saver; do
+ for state in MATERIAL_FROST MATERIAL_reduced_transparency RESTORE_reduced_transparency MATERIAL_power_saver RESTORE_power_saver MATERIAL_OPTICS; do
   for _ in {1..200}; do
    grep -qs 'Power down' console && exit 1
    if grep -qs "$state" console; then echo "screendump $state.ppm"; break; fi
@@ -1540,7 +1555,24 @@ if [[ -f "$root/material" ]]; then
    $image =~ s/\AP6\n1280 800\n255\n// or die "header";
    return $image;
   }
-  my ($plain,$blur)=map {frame($_)} @ARGV;
+  my ($plain,$blur,$optics)=map {frame($_)} @ARGV;
+  # The v2 rounded box has a 20px radius and a 10px bevel at scale 200.
+  my $changed=0;
+  for my $y (10..49) {
+   for my $x (267..399) {
+    my $offset=($y*1280+$x)*3;
+    my $base=substr($blur,$offset,3);
+    next if substr($optics,$offset,3,$base) eq $base;
+    my $dx=abs($x+.5-333.5)-46.5;
+    my $dy=abs($y+.5-30);
+    my $d2=($dx>0 ? $dx*$dx : 0)+$dy*$dy;
+    die "optics outside bevel at $x,$y" unless $d2>100 && $d2<400;
+    $changed++;
+   }
+  }
+  die "missing bevel" unless $changed;
+  die "optics outside material" unless $optics eq $blur;
+  print "MATERIAL_OPTICS_OK changed=$changed\n";
   my $row="\xff" x (333*3) . "\0" x ((1280-333)*3);
   die "plain" unless $plain eq $row x 333 . "\0" x (1280*(800-333)*3);
   # Exact RGB row from tests/material.html at 200/120.
@@ -1553,7 +1585,7 @@ if [[ -f "$root/material" ]]; then
    die "incorrect frost gradient at row $y" unless $edge eq $expected;
   }
   die "blur escaped region" unless $blur eq $plain;
- ' "$work/MATERIAL_reduced_transparency.ppm" "$work/MATERIAL_FROST.ppm"
+ ' "$work/MATERIAL_reduced_transparency.ppm" "$work/MATERIAL_FROST.ppm" "$work/MATERIAL_OPTICS.ppm"
  exit 0
 fi
 if [[ -f "$root/layer" ]]; then
@@ -1645,6 +1677,7 @@ if [[ -f "$root/lock" ]]; then
  grep -q LOCK_HEADLESS_OK "$work/console"
  grep -q LOCK_OK "$work/console"
  grep -q LOCK_LOGOUT_REJECTED "$work/console"
+ grep -q CURSOR_LIGHT_LOCK_OK "$work/console"
  cmp "$work/LOCK_APP.ppm" "$work/LOCK_RESTORED.ppm"
  perl -e '
   sub check {

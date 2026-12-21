@@ -710,6 +710,13 @@ It persists across commits and belongs to the surface. Omit shadows and
 clear margins from the rectangle. Keep the client tint and text in the
 premultiplied client buffer. If the global is absent, use a legible fallback.
 
+Bind version 1 for plain blur. Version 2 also requests bevel optics on each
+tagged rectangle. The hint keeps the version used at set time, including
+after the manager is destroyed. RComp uses one cursor light across outputs.
+Only the pointer-focused client receives `cursor_light` events. Binding
+does not replay coordinates. Session lock suppresses delivery. The lock VM
+moves the pointer while locked and checks delivery resumes after unlock.
+
 The compositor uses Meniscus core's `SurfaceTag` wire names and policy.
 `glass` uses half resolution. `frost` and `dark-frost` use half and quarter
 resolution. The client chooses the light or dark tint. `none`, `paper`,
@@ -734,7 +741,10 @@ Run `RCOMP_TEST_MATERIAL=1 scripts/test-kms` for the fractional-scale
 fixture in [the reference](tests/material.html). The VM checks a tagged
 region, the sharp pixels outside it and live preference changes. The
 1280×800 llvmpipe capture matched the browser reference byte for byte. Use
-`#none` for the unfiltered reference. Toolkit adoption, rounded masks,
+`#none` for the unfiltered reference. The version 2 probe also requires
+changed pixels within the rounded bevel and byte-identical pixels outside
+that band. The 200/120 fixture changed 266 pixels on llvmpipe.
+Toolkit adoption, rounded masks,
 projective tilt, and reuse of unchanged backdrop regions between scene
 updates remain open. Measure GPU time and copies before claiming a speedup.
 

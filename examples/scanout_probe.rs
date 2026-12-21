@@ -203,7 +203,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	if std::env::args().nth(1).as_deref() == Some("--bar") {
 		let layers: layer::ZwlrLayerShellV1 = globals.bind(q, 4..=4, ())?;
 		let mode = std::env::args().nth(2);
-		let frost = mode.as_deref() == Some("frost");
+		let optics = mode.as_deref() == Some("optics");
+		let frost = optics || mode.as_deref() == Some("frost");
 		let exclusive = mode.as_deref() == Some("exclusive");
 		let (width, height, color) = if exclusive {
 			(200, 100, 0x00654321u32)
@@ -225,7 +226,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			bar.set_anchor(panel::Anchor::Top | panel::Anchor::Left | panel::Anchor::Right);
 			bar.set_size(0, height);
 			if frost {
-				let manager: material::Manager = globals.bind(q, 1..=1, ())?;
+				let version = if optics { 2 } else { 1 };
+				let manager: material::Manager = globals.bind(q, version..=version, ())?;
 				manager.set_material(
 					&surface,
 					meniscus_core::theme::SurfaceTag::Frost.as_str().into(),
@@ -327,6 +329,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		queue.blocking_dispatch(&mut state)?;
 	}
 	if let Some(color) = std::env::args().nth(1) {
+		if std::env::args().any(|arg| arg == "--light") {
+			let _: material::Manager = globals.bind(q, 2..=2, ())?;
+		}
 		let seat: wl_seat::WlSeat = globals.bind(q, 5..=5, ())?;
 		if std::env::args().any(|a| a == "--drag") {
 			state.drag = Some((seat.clone(), top));

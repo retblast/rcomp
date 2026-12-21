@@ -4,6 +4,7 @@ use meniscus_core::theme::{Preferences, SurfaceTag};
 use smithay::{
 	reexports::wayland_server::{
 		Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+		backend::{ClientId, ObjectId},
 		protocol::wl_surface::WlSurface,
 	},
 	wayland::compositor::{Cacheable, with_states},
@@ -22,32 +23,25 @@ use wire::meniscus_material_manager_v1::{MeniscusMaterialManagerV1 as Manager, R
 
 #[derive(Default)]
 pub struct Light {
-	managers: Vec<Manager>,
-	last: Option<(f64, f64)>,
+	managers: std::collections::HashMap<ObjectId, Manager>,
+	last: Option<(ObjectId, f64, f64)>,
 }
 impl Light {
-	fn push(&mut self, manager: Manager) {
-		if manager.version() < 2 {
+	pub fn publish(&mut self, focus: Option<WlSurface>, x: f64, y: f64) {
+		let Some(surface) = focus else {
+			self.last = None;
+			return;
+		};
+		let current = (surface.id(), x, y);
+		if self.last.as_ref() == Some(&current) {
 			return;
 		}
-		if let Some((x, y)) = self.last {
-			manager.cursor_light(x, y);
-		}
-		self.managers.push(manager);
-	}
-	pub fn publish(&mut self, x: f64, y: f64) {
-		if self.last == Some((x, y)) {
-			return;
-		}
-		self.last = Some((x, y));
-		self.managers.retain(|m| {
-			if m.is_alive() {
-				m.cursor_light(x, y);
-				true
-			} else {
-				false
+		for manager in self.managers.values() {
+			if manager.id().same_client_as(&current.0) {
+				manager.cursor_light(x, y);
 			}
-		});
+		}
+		self.last = Some(current);
 	}
 }
 
@@ -64,11 +58,19 @@ impl GlobalDispatch<Manager, ()> for App {
 		init: &mut DataInit<'_, Self>,
 	) {
 		let manager = init.init(resource, ());
-		app.light.push(manager);
+		if manager.version() >= 2 {
+			app.light.managers.insert(manager.id(), manager);
+		}
 	}
 }
 #[derive(Clone, Copy, Default)]
-struct Hint(Option<(SurfaceTag, [i32; 4])>);
+struct Hint(Option<Material>);
+#[derive(Clone, Copy)]
+pub struct Material {
+	pub tag: SurfaceTag,
+	pub rect: [i32; 4],
+	pub optics: bool,
+}
 impl Cacheable for Hint {
 	fn commit(&mut self, _: &DisplayHandle) -> Self {
 		*self
@@ -78,10 +80,14 @@ impl Cacheable for Hint {
 	}
 }
 impl Dispatch<Manager, ()> for App {
+	fn destroyed(app: &mut Self, _: ClientId, manager: &Manager, _: &()) {
+		app.light.managers.remove(&manager.id());
+	}
+
 	fn request(
 		_: &mut Self,
 		_: &Client,
-		_: &Manager,
+		manager: &Manager,
 		request: Request,
 		_: &(),
 		_: &DisplayHandle,
@@ -100,9 +106,12 @@ impl Dispatch<Manager, ()> for App {
 				.into_iter()
 				.find(|t| t.as_str() == role);
 			with_states(&surface, |s| {
-				s.cached_state.get::<Hint>().pending().0 = tag
-					.filter(|_| width > 0 && height > 0)
-					.map(|t| (t, [x, y, width, height]));
+				s.cached_state.get::<Hint>().pending().0 =
+					tag.filter(|_| width > 0 && height > 0).map(|tag| Material {
+						tag,
+						rect: [x, y, width, height],
+						optics: manager.version() >= 2,
+					});
 			});
 		}
 	}
@@ -113,13 +122,14 @@ pub fn region(
 	blit: Blit,
 	scale: f64,
 	preferences: Preferences,
-) -> Option<([i32; 4], SurfaceTag)> {
-	let (tag, rect) = with_states(surface, |s| s.cached_state.get::<Hint>().current().0)?;
-	let tag = tag.effective(preferences);
-	if !tag.wants_blur() || blit.opaque {
+) -> Option<Material> {
+	let mut material = with_states(surface, |s| s.cached_state.get::<Hint>().current().0)?;
+	material.tag = material.tag.effective(preferences);
+	if !material.tag.wants_blur() || blit.opaque {
 		return None;
 	}
-	clip(rect, blit, scale).map(|r| (r, tag))
+	material.rect = clip(material.rect, blit, scale)?;
+	Some(material)
 }
 
 fn clip([x, y, w, h]: [i32; 4], blit: Blit, scale: f64) -> Option<[i32; 4]> {
