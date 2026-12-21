@@ -391,6 +391,7 @@ fi
 if test -f /material; then
  trap 'if [ "$?" != 0 ]; then tail -40 /run/log /run/panel; fi; poweroff -f' EXIT
  scanout_probe ffffffff --hide-cursor 2>/run/app &
+ base_pid=$!
  sleep .6
  scanout_probe --bar frost 2>/run/panel &
  frost_pid=$!
@@ -431,6 +432,7 @@ if test -f /material; then
  grep -q 'KMS material=glass bounds=100,10,233,50' /run/log
  grep -q 'KMS material=frost bounds=317,10,450,50' /run/log
  scanout_probe --bar region 2>/run/region &
+ region_pid=$!
  for i in $(seq 1 100); do grep -qs REGION_SET /run/region && break; sleep .1; done
  grep -q REGION_SET /run/region
  sleep .4
@@ -442,6 +444,21 @@ if test -f /material; then
  sleep .4
  echo MATERIAL_clear
  sleep .8
+ kill "$base_pid" "$region_pid"
+ wait "$base_pid" || true
+ wait "$region_pid" || true
+ scanout_probe --bar background 2>/run/background &
+ for i in $(seq 1 100); do grep -qs BAR_FRAME_DONE /run/background && break; sleep .1; done
+ grep -q BAR_FRAME_DONE /run/background
+ scanout_probe 00000000 --hide-cursor --window-frost 2>/run/window &
+ for state in WINDOW_FROST WINDOW_CLEAR; do
+  for i in $(seq 1 100); do grep -qs "$state" /run/window && break; sleep .1; done
+  grep -q "$state" /run/window
+  sleep .4
+  echo "MATERIAL_$state"
+  sleep .8
+  touch /run/clear-window
+ done
  echo MATERIAL_DONE
  exit 0
 fi
@@ -1268,7 +1285,7 @@ if [[ -f root/lock ]]; then
  exit 0
 fi
 if [[ -f root/material ]]; then
- for state in MATERIAL_FROST MATERIAL_reduced_transparency RESTORE_reduced_transparency MATERIAL_power_saver RESTORE_power_saver MATERIAL_optics MATERIAL_corner MATERIAL_glass MATERIAL_region MATERIAL_clear; do
+ for state in MATERIAL_FROST MATERIAL_reduced_transparency RESTORE_reduced_transparency MATERIAL_power_saver RESTORE_power_saver MATERIAL_optics MATERIAL_corner MATERIAL_glass MATERIAL_region MATERIAL_clear MATERIAL_WINDOW_FROST MATERIAL_WINDOW_CLEAR; do
   for _ in {1..200}; do
    grep -qs 'Power down' console && exit 1
    if grep -qs "$state" console; then echo "screendump $state.ppm"; break; fi
@@ -1576,6 +1593,9 @@ if [[ -x "$root/bin/rshell-probe" ]]; then
 fi
 if [[ -f "$root/material" ]]; then
  grep -q MATERIAL_DONE "$work/console"
+ cmp "$work/MATERIAL_WINDOW_FROST.ppm" "$work/MATERIAL_FROST.ppm"
+ cmp "$work/MATERIAL_WINDOW_CLEAR.ppm" "$work/MATERIAL_clear.ppm"
+ echo MATERIAL_WINDOW_OK
  # The straight rim refracts parallel to the vertical edge. It must not
  # change the original gradient. The curved rim below crosses that edge.
  cmp "$work/MATERIAL_FROST.ppm" "$work/MATERIAL_optics.ppm"

@@ -335,6 +335,11 @@ impl Scanout {
 			self.upload(None, None);
 		}
 		self.paint_panels(scene, false);
+		// Non-overlapping tiles without a lower layer only cover the clear color.
+		let lower_layer = scene
+			.panels
+			.iter()
+			.any(|p| !p.above() && scene.visible_panel(p));
 		let mut uploads = 0;
 		let mut bytes = 0usize;
 		let physical = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
@@ -389,6 +394,9 @@ impl Scanout {
 				});
 			blit.origin = [x, y];
 			blit.clip = [bounds.size().width, bounds.size().height];
+			if lower_layer || (scene.floating && uploads > 0) {
+				self.backdrop(surface, blit, scene.scale.factor());
+			}
 			uploads += 1;
 			bytes += frame.2.len();
 			self.overlay

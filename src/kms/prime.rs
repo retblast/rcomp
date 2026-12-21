@@ -83,7 +83,10 @@ impl DisplayHead {
 		}
 		if !sliding {
 			self.renderer.prune_panels(app);
-			if !app.has_panels() && !app.has_window_popups() {
+			if !app.has_panels()
+				&& !app.has_window_popups()
+				&& (!app.floating || app.tiles.len() < 2)
+			{
 				self.renderer.release_blur();
 			}
 		}

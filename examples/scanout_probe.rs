@@ -208,19 +208,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		let optics = glass || corner || mode.as_deref() == Some("optics");
 		let standard = mode.as_deref() == Some("region");
 		let material_panel = standard || optics || mode.as_deref() == Some("frost");
+		let background = mode.as_deref() == Some("background");
 		let exclusive = mode.as_deref() == Some("exclusive");
-		let (width, height, color) = if exclusive {
+		let (width, height, color) = if background {
+			(200, 200, 0xffffffffu32)
+		} else if exclusive {
 			(200, 100, 0x00654321u32)
 		} else {
 			(768, 36, if material_panel { 0 } else { 0xff34cdefu32 })
 		};
-		let level = if exclusive {
+		let level = if background {
+			layer::Layer::Background
+		} else if exclusive {
 			layer::Layer::Overlay
 		} else {
 			layer::Layer::Top
 		};
 		let bar = layers.get_layer_surface(&surface, None, level, "probe-bar".into(), q, ());
-		if exclusive {
+		if background {
+			bar.set_anchor(panel::Anchor::Top | panel::Anchor::Left);
+			bar.set_size(width, height);
+		} else if exclusive {
 			bar.set_anchor(panel::Anchor::Top | panel::Anchor::Left);
 			bar.set_margin(8, 0, 0, 12);
 			bar.set_size(width, height);
@@ -427,6 +435,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			surface.attach(Some(&buffer), 0, 0);
 			surface.damage_buffer(0, 0, 1280, 800);
 			surface.commit();
+			while !state.closed {
+				queue.blocking_dispatch(&mut state)?;
+			}
+			return Ok(());
+		}
+		if std::env::args().any(|arg| arg == "--window-frost") {
+			let manager: material::Manager = globals.bind(q, 1..=1, ())?;
+			manager.set_material(&surface, "frost".into(), 160, 6, 80, 24);
+			file.write_all(&pixel.repeat(300 * 200))?;
+			let pool = shm.create_pool(file.as_fd(), 240000, q, ());
+			let buffer = pool.create_buffer(0, 300, 200, 1200, wl_shm::Format::Argb8888, q, 0);
+			surface.attach(Some(&buffer), 0, 0);
+			surface.damage_buffer(0, 0, 300, 200);
+			surface.frame(q, ());
+			surface.commit();
+			while !state.presented {
+				queue.blocking_dispatch(&mut state)?;
+			}
+			eprintln!("WINDOW_FROST");
+			while !std::path::Path::new("/run/clear-window").exists() {
+				std::thread::sleep(std::time::Duration::from_millis(20));
+			}
+			manager.set_material(&surface, "none".into(), 0, 0, 0, 0);
+			surface.commit();
+			queue.roundtrip(&mut state)?;
+			eprintln!("WINDOW_CLEAR");
 			while !state.closed {
 				queue.blocking_dispatch(&mut state)?;
 			}

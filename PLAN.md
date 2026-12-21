@@ -112,12 +112,12 @@ compositor-managed material and lighting pass instead of hand-rolling blur:
   menus, popovers, toolbars, and windows. Apply Kawase blur and frosting in
   the compositor pass for blur-enabled roles (`glass`, `frost`, `dark-frost`)
   and skip blur for `none` and `paper`.
-- Standalone layers and popups also accept `ext-background-effect-v1`.
+- Standalone layers, popups and windows accept `ext-background-effect-v1`.
   Explicit Meniscus tags take priority. Each committed region uses one blur
   pyramid. Skip masks above 512 operations or rectangles. The material VM
   probe matched `tests/material.html#region` at scale 200 with zero differing
-  pixels. Destroying the effect restored the original frame. Regular window
-  backgrounds and the evolving shell layout still need separate verification.
+  pixels. Destroying the effect restored the original frame. Overlapping floating
+  windows and the evolving shell layout still need separate verification.
 - **Optics parameters (`meniscus_core::theme::SurfaceOptics`):** Apply
   single-pass SDF bevel edge refraction (`refraction_px`) and subtle
   per-channel RGB chromatic fringe (`chromatic_fringe`) only in a thin bevel
@@ -711,7 +711,7 @@ cache with separate keys so they do not clip to the panel rectangle.
 
 Standalone RComp advertises [meniscus_material_manager_v1](src/meniscus-v1.xml).
 Clients can call `set_material(surface, role, x, y, width, height)` before
-`wl_surface.commit` on a layer surface or XDG popup. The rectangle uses
+`wl_surface.commit` on a layer surface, XDG popup or XDG toplevel. The rectangle uses
 surface-local logical pixels. The last request replaces the previous hint.
 It persists across commits and belongs to the surface. Omit shadows and
 clear margins from the rectangle. Keep the client tint and text in the
@@ -739,8 +739,8 @@ aligned to four output pixels. Expand each source pass by the maximum
 refracted offset, including the outer color channel. At scale 200/120
 glass needs 39 pixels of padding and frost needs 31 pixels at the first
 pass. Keep the final write inside the tagged rectangle.
-Drop the textures on lock, when both
-panels and popups are absent, or when preferences disable blur.
+Drop the textures on lock or when preferences disable blur. Also drop them
+when there are no panels, popups or stacked floating windows.
 The VM fixture requests 81,920 bytes of texture data instead of 2,560,000
 for full-output intermediates. This excludes driver overhead and padding.
 A full 3840×2160 effect still needs about 19.8 MiB. Scissors bound
@@ -750,7 +750,9 @@ layers. It cannot blur content hidden inside a flattened client buffer.
 
 Run `RCOMP_TEST_MATERIAL=1 scripts/test-kms` for the fractional-scale
 fixture in [the reference](tests/material.html). The VM checks a tagged
-region, the sharp pixels outside it and live preference changes. The
+region, the sharp pixels outside it and live preference changes. A transparent
+XDG toplevel above a background layer matched `#window` with zero differing
+pixels. Clearing its hint without a new buffer restored the sharp frame. The
 1280×800 llvmpipe capture matched the browser reference byte for byte. Use
 `#none` for the unfiltered reference. At scale 200/120 on llvmpipe the
 straight rim must preserve the gradient. The 266 previously changed pixels

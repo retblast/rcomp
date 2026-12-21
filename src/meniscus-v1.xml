@@ -2,7 +2,7 @@
 <protocol name="meniscus_v1">
   <interface name="meniscus_material_manager_v1" version="2">
     <description summary="optional backdrop material for a surface">
-      Set one surface-local material rectangle on a layer surface or xdg_popup.
+      Set one surface-local material rectangle on a layer surface, xdg_popup or xdg_toplevel.
       The last request takes effect with the next wl_surface.commit and persists
       until replaced. The client draws its premultiplied tint and content.
       The compositor may omit blur for accessibility, power or resource limits.
