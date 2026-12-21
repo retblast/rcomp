@@ -83,6 +83,7 @@ pkgs.testers.runNixOSTest {
     };
   testScript = ''
     import json
+    from typing import Any
     from datetime import timedelta
 
     machine.start()
@@ -159,9 +160,43 @@ pkgs.testers.runNixOSTest {
         assert json.loads(machine.succeed(user + "rcomp --snapshot"))["windows"] == [terminal]
         machine.send_key("meta_l-q")
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"windows\":[]'", timeout=deadline)
-        # Leave a client open to check teardown when the session ends.
-        machine.send_key("meta_l-ret")
+        # Launch the installed desktop entry through RShell's search worker.
+        machine.succeed(user + "rshell launcher | grep -x opened")
+        machine.send_chars("rterm")
+        machine.sleep(duration=timedelta(milliseconds=500))
+        machine.send_key("ret")
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -i rterm", timeout=deadline)
+        launched, = json.loads(machine.succeed(user + "rcomp --snapshot"))["windows"]
+        assert launched["app_id"] == "rterm" and launched["focused"] and launched["visible"]
+        assert launched["id"] != terminal["id"]
+
+        # Navigate from the compositor, then return through the first bar button.
+        machine.send_key("ctrl-alt-right")
+        machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"number\":2'", timeout=deadline)
+        away = json.loads(machine.succeed(user + "rcomp --snapshot"))
+        assert away["outputs"][0]["workspace"] != state["outputs"][0]["workspace"]
+        assert not away["windows"][0]["visible"]
+        machine.sleep(duration=timedelta(milliseconds=500))
+        tablet, = [line for line in machine.send_monitor_command("info mice").splitlines() if "QEMU HID Tablet" in line]
+        mouse_id = tablet.split("#")[1].split(":")[0]
+        machine.send_monitor_command(f"mouse_set {mouse_id}")
+        # The QEMU tablet uses a 15-bit coordinate range.
+        output = state["outputs"][0]
+        assert machine.qmp_client is not None
+        motion: dict[str, Any] = {"events": [
+            {"type": "abs", "data": {"axis": axis, "value": position * 32767 // length}}
+            for axis, position, length in [("x", 24, output["width"]), ("y", 16, output["height"])]
+        ]}
+        machine.qmp_client.send("input-send-event", motion)
+        machine.sleep(duration=timedelta(milliseconds=200))
+        machine.send_monitor_command("mouse_button 1")
+        machine.sleep(duration=timedelta(milliseconds=100))
+        machine.send_monitor_command("mouse_button 0")
+        machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"visible\":true'", timeout=timedelta(seconds=8))
+        returned = json.loads(machine.succeed(user + "rcomp --snapshot"))
+        assert returned["outputs"][0]["workspace"] == state["outputs"][0]["workspace"]
+        assert returned["windows"] == [launched]
+        # Leave the launched client open to check teardown on logout.
         previous = machine.succeed("pgrep -u alice -x 'rcomp|rshell|[.]rshell-wrapped|rterm|[.]rterm-wrapped'").split()
         assert len(previous) == 3
         generation = state["generation"]

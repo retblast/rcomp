@@ -217,7 +217,11 @@ The guest has no checkout or development shell. This passed on virtio-gpu
 with software Vulkan, a locally packaged RShell adapter and a Wayland-capable
 RTerm build. Another RTerm 0.1.0 package started a process without mapping
 a window. Check the exact package with `scripts/test-terminal "$RTERM_PACKAGE/bin/rterm"`
-before the VM run. The guest opens another terminal, logs out over IPC
+before the VM run. The guest opens the RShell launcher, searches for rterm
+and activates its installed desktop entry. It checks that the new window
+has a different ID. Ctrl+Alt+Right must hide it on another workspace.
+Clicking the first RShell workspace button must restore the original
+workspace and the same focused window. The guest then logs out over IPC
 and signs in again on tty1. It checks that the previous RComp, RShell
 and RTerm processes exit. The new session must have a fresh generation,
 a bar, no application windows and a working command socket. It must
