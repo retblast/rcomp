@@ -172,8 +172,14 @@ an explicit card path when the primary GPU does not drive the display.
 
 Keep the previous session installed. To roll back, select it at login and
 disable `programs.rcomp.enable` in the next configuration. The module enables
-graphics, polkit, GTK and wlroots portals. Portal activation and screen
-sharing still require integration tests.
+graphics, polkit, GTK and wlroots portals. After the first output is ready,
+the startup helper publishes the Wayland socket, desktop and session type
+to D-Bus and the user service manager. It starts the RComp graphical
+session target and requests the wlroots backend before starting RShell.
+The launcher stops the session target on exit.
+The login test checks the activation environment, the Screenshot interface
+and the wlroots ScreenCast interface on both logins. These checks do not prove
+an end-to-end PipeWire screen share.
 
 Run `nix-build --no-out-link tests/session.nix` for the module test. It
 evaluates NixOS with SDDM, validates the generated desktop entries and
@@ -305,8 +311,11 @@ XRGB staging buffers and an independent page flip queue. A flip completes the
 callbacks for that output. The Vulkan staging path reads back pixels and copies
 rows into the display buffer. It prioritizes compatibility during bring-up.
 
-The standalone backend advertises linear XRGB8888 DMA-BUFs. It accepts a
-single readable plane at offset zero. An untransformed unit-scale buffer
+The standalone backend advertises linear XRGB8888 DMA-BUFs. Version 4
+feedback reports the device number of the open KMS card so clients can
+find the corresponding render node. Version 3 clients still receive the
+format and modifier. RComp accepts a single readable plane at offset zero.
+An untransformed unit-scale buffer
 that covers the output goes through DRM PRIME and a KMS page flip. RComp
 keeps the previous framebuffer and client buffer until the next flip
 completes. This path uses implicit synchronization. Smaller buffers and
@@ -419,8 +428,9 @@ Hardware controls still require a complete session.
 ### Standalone shell startup
 
 Pass `--rshell` after the DRM device to launch `rshell` from PATH once
-the first display is active. This also works if the session starts without
-a connected display. The shell uses RComp's Wayland socket. A shell exit
+the first display is active. Set `RCOMP_SHELL` to override the initial
+executable. Launcher shortcuts still use `rshell` from PATH. This also
+works if the session starts without a connected display. The shell uses RComp's Wayland socket. A shell exit
 leaves the compositor and application clients running. RComp does not
 restart the shell automatically.
 

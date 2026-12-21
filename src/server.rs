@@ -899,7 +899,8 @@ impl App {
 		self.sync_focus();
 	}
 	pub fn start_rshell(&self) {
-		self.shortcuts.launch("rshell".into(), &[]);
+		let shell = std::env::var_os("RCOMP_SHELL").unwrap_or_else(|| "rshell".into());
+		self.shortcuts.launch(shell, &[]);
 	}
 
 	fn perform(&mut self, action: crate::shortcuts::Action) {

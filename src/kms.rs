@@ -272,8 +272,14 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 	smithay::wayland::viewporter::ViewporterState::new::<server::App>(&app.dh);
 	crate::material::init(&app.dh);
 	crate::screencopy::Screencopy::init(&app.dh, true);
+	// Report the device actually opened by the seat, including explicit card paths.
+	let feedback = smithay::wayland::dmabuf::DmabufFeedbackBuilder::new(
+		rustix::fs::fstat(&card)?.st_rdev,
+		[crate::direct::FORMAT],
+	)
+	.build()?;
 	app.dmabuf
-		.create_global::<server::App>(&app.dh, [crate::direct::FORMAT]);
+		.create_global_with_default_feedback::<server::App>(&app.dh, &feedback);
 	let mut heads = enable(&card, card.outputs()?, &mut app)?;
 	let mut size = app.output_size();
 	println!(

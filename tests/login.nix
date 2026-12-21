@@ -63,9 +63,18 @@ pkgs.testers.runNixOSTest {
             machine.send_chars("guest\n")
             machine.wait_until_succeeds("loginctl show-session $(loginctl show-user alice -p Display --value) -p Type --value | grep -x wayland", timeout=deadline)
 
+    def check_portals() -> None:
+        machine.wait_until_succeeds(user + "systemctl --user is-active graphical-session.target", timeout=deadline)
+        for item in ["WAYLAND_DISPLAY=rcomp-0", "XDG_CURRENT_DESKTOP=rcomp", "XDG_SESSION_TYPE=wayland"]:
+            machine.succeed(user + f"systemctl --user show-environment | grep -Fx {item}")
+        machine.wait_until_succeeds(user + "busctl --user get-property org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop org.freedesktop.portal.Screenshot version", timeout=deadline)
+        machine.wait_until_succeeds(user + "systemctl --user is-active xdg-desktop-portal-wlr.service", timeout=deadline)
+        machine.succeed(user + "busctl --user get-property org.freedesktop.impl.portal.desktop.wlr /org/freedesktop/portal/desktop org.freedesktop.impl.portal.ScreenCast version")
+
     try:
         login()
         machine.wait_until_succeeds(user + "rshell ping | grep -x pong", timeout=deadline)
+        check_portals()
         machine.succeed("pgrep -u alice -x rcomp")
         machine.succeed("test $(pgrep -u alice -x 'rshell|[.]rshell-wrapped' | wc -l) = 1")
         machine.succeed(f"grep -E 'KMS selected /dev/dri/card[0-9]+ on seat0' {session_log}")
@@ -91,6 +100,7 @@ pkgs.testers.runNixOSTest {
             machine.wait_until_succeeds(f"test ! -d /proc/{pid}", timeout=deadline)
         login()
         machine.wait_until_succeeds(user + "rshell ping | grep -x pong", timeout=deadline)
+        check_portals()
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"work_area\":{\"x\":0,\"y\":36,'", timeout=deadline)
         fresh = json.loads(machine.succeed(user + "rcomp --snapshot"))
         assert fresh["generation"] != generation and not fresh["windows"]

@@ -18,12 +18,29 @@ let
     cfg.terminalPackage
   ]
   ++ helpers;
+  sessionShell = pkgs.writeShellScript "rcomp-start-shell" ''
+    if ${pkgs.dbus}/bin/dbus-update-activation-environment --systemd \
+      WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE; then
+      ${pkgs.systemd}/bin/systemctl --user start rcomp-session.target
+      # The portal frontend can outlive the previous compositor on fast relogin.
+      ${lib.optionalString config.xdg.portal.wlr.enable ''
+        ${pkgs.systemd}/bin/systemctl --user --no-block start xdg-desktop-portal-wlr.service
+      ''}
+    fi
+    exec "${cfg.shellPackage}/bin/rshell"
+  '';
   launcher = pkgs.writeShellScriptBin "rcomp-session" ''
     export PATH="${lib.makeBinPath programs}:$PATH"
+    export RCOMP_SHELL="${sessionShell}"
     export RCOMP_TERMINAL="${cfg.terminalPackage}/bin/rterm"
     export XDG_CURRENT_DESKTOP=rcomp
     export XDG_SESSION_TYPE=wayland
-    exec "${cfg.package}/bin/rcomp" --drm ${lib.escapeShellArg cfg.drmDevice} --rshell
+    status=0
+    "${cfg.package}/bin/rcomp" --drm ${lib.escapeShellArg cfg.drmDevice} --rshell || status=$?
+    if [[ -n "''${XDG_RUNTIME_DIR:-}" ]]; then
+      ${pkgs.systemd}/bin/systemctl --user stop rcomp-session.target
+    fi
+    exit "$status"
   '';
   desktop = pkgs.writeTextFile {
     name = "rcomp-wayland-session";
@@ -62,6 +79,11 @@ in
     services.graphical-desktop.enable = true;
     hardware.graphics.enable = true;
     security.polkit.enable = true;
+    systemd.user.targets.rcomp-session = {
+      description = "RComp graphical session";
+      bindsTo = [ "graphical-session.target" ];
+      before = [ "graphical-session.target" ];
+    };
     xdg.portal = {
       enable = lib.mkDefault true;
       wlr.enable = lib.mkDefault true;

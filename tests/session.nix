@@ -38,6 +38,7 @@ let
     set -eu
     test "$XDG_CURRENT_DESKTOP" = rcomp
     test "$XDG_SESSION_TYPE" = wayland
+    test -x "$RCOMP_SHELL"
     test "$RCOMP_TERMINAL" = ${terminal}/bin/rterm
     test "$(command -v rshell)" = ${shell}/bin/rshell
     test "$(command -v rterm)" = ${terminal}/bin/rterm
