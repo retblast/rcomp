@@ -373,19 +373,20 @@ XRGB staging buffers and an independent page flip queue. A flip completes the
 callbacks for that output. The Vulkan staging path reads back pixels and copies
 rows into the display buffer. It prioritizes compatibility during bring-up.
 
-The standalone backend advertises linear XRGB8888 DMA-BUFs. Version 4
+The standalone backend advertises linear XRGB8888 and ARGB8888 DMA-BUFs. Version 4
 feedback reports the device number of the open KMS card so clients can
 find the corresponding render node. Version 3 clients still receive the
 format and modifier. RComp accepts a single readable plane at offset zero.
-An untransformed unit-scale buffer
+An untransformed unit-scale XRGB buffer
 that covers the output goes through DRM PRIME and a KMS page flip. RComp
 keeps the previous framebuffer and client buffer until the next flip
 completes. This path uses implicit synchronization. Smaller buffers and
 rejected direct flips use a synchronized CPU copy and Vulkan staging.
 
-The VM's `scanout_probe` exports two full-size buffers and a smaller one.
+The VM's `scanout_probe` exports two full-size XRGB buffers, a full-size
+ARGB buffer and a smaller XRGB buffer.
 It checks release events after each presentation. The harness checks both
-direct flips, the transition to staging and every pixel in all three captures.
+direct flips, the transition to staging and every pixel in all four captures.
 This test uses virtio GPU buffers. It does not measure physical GPU latency
 or establish support for tiled modifiers or explicit fences.
 
@@ -530,7 +531,8 @@ The local adapter has not shipped in the default desktop profile.
 The legacy KMS backend uses a 64 × 64 ARGB hardware cursor on each active
 display. The default arrow scales from 24 logical pixels. Pointer motion
 updates the cursor position without submitting a primary frame. A client can
-hide the pointer or supply an ARGB8888 or XRGB8888 shared-memory surface.
+hide the pointer or supply an ARGB8888 or XRGB8888 image in shared memory
+or a linear DMA-BUF.
 The compositor saves images up to 256 × 256 pixels. It scales the image and
 hotspot for the active output. It reuses two buffers so motion alone does
 not upload the image again. Cursor frame callbacks use a refresh timer that
@@ -549,9 +551,15 @@ The backend retries the hardware cursor after session resume.
 Run `RCOMP_SOFTWARE_CURSOR=1 scripts/test-kms` to force the fallback at 5/3
 scale. The test compares both corner captures with the expected pixels and
 checks that pointer motion skips the application upload. Large images can
-clip at 64 pixels. DMA-BUF cursor images remain open.
+clip at 64 pixels.
 
-The SHM cursor path applies the committed buffer transform and scale before
+Run `RCOMP_TEST_DMA_CURSOR=1 scripts/test-kms` with and without
+`RCOMP_SOFTWARE_CURSOR=1`. The client waits for release, clears the ARGB
+allocation and destroys its buffer before setting the cursor. RComp caches
+a synchronized CPU copy at commit time. Motion reuses that copy. This path
+does not import the cursor directly into Vulkan.
+
+The cursor path applies the committed buffer transform and scale before
 the viewport crop and destination size. The hotspot stays in surface units.
 The hardware cursor, Vulkan overlay and screencopy use the same sampling
 code. The capture and software cursor tests use a rotated 32 × 40 image

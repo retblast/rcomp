@@ -280,7 +280,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 	// Report the device actually opened by the seat, including explicit card paths.
 	let feedback = smithay::wayland::dmabuf::DmabufFeedbackBuilder::new(
 		rustix::fs::fstat(&card)?.st_rdev,
-		[crate::direct::FORMAT],
+		[crate::direct::FORMAT, crate::direct::ALPHA_FORMAT],
 	)
 	.build()?;
 	app.dmabuf

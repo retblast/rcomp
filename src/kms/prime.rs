@@ -98,6 +98,7 @@ impl DisplayHead {
 				&& app.tiles.is_empty()
 				&& self.cursor.overlay.is_none()
 				&& frame.plain
+				&& frame.dma.format() == crate::direct::FORMAT
 				&& app.blit(frame.dma.width(), frame.dma.height()).is_none()
 				&& frame.dma.width() == u32::from(w)
 				&& frame.dma.height() == u32::from(h)

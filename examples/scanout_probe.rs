@@ -1,4 +1,4 @@
-//! VM-only test client. Export three virtio dumb buffers to the Wayland server.
+//! VM-only test client. Export virtio dumb buffers to the Wayland server.
 #[path = "scanout_probe/idle.rs"]
 mod idle;
 #[path = "scanout_probe/lock.rs"]
@@ -62,7 +62,7 @@ struct State {
 	logical: (i32, i32),
 	configured: bool,
 	presented: bool,
-	released: [bool; 3],
+	released: [bool; 4],
 	popup: Popup,
 }
 /// Pointer and popup bookkeeping for `--bar popup`.
@@ -411,13 +411,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 					pixels.extend_from_slice(&pixel.to_ne_bytes());
 				}
 			}
-			let mut image = File::from(rustix::fs::memfd_create(
-				"crosshair",
-				rustix::fs::MemfdFlags::CLOEXEC,
-			)?);
-			image.write_all(&pixels)?;
-			let pool = shm.create_pool(image.as_fd(), w * h * 4, q, ());
-			let bitmap = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Argb8888, q, 1);
+			let mut exported = None;
+			let bitmap = if std::env::args().any(|a| a == "--dma-cursor") {
+				let code = DrmFourcc::Argb8888;
+				let mut dumb = card.create_dumb_buffer((w as u32, h as u32), code, 32)?;
+				let pitch = dumb.pitch();
+				{
+					let mut map = card.map_dumb_buffer(&mut dumb)?;
+					for (dst, src) in map
+						.as_mut()
+						.chunks_exact_mut(pitch as usize)
+						.zip(pixels.chunks_exact(w as usize * 4))
+					{
+						dst[..src.len()].copy_from_slice(src);
+					}
+				}
+				let fd = card.buffer_to_prime_fd(dumb.handle(), 0)?;
+				let params = dma.create_params(q, ());
+				params.add(fd.as_fd(), 0, 0, pitch, 0, 0);
+				let image = params.create_immed(w, h, code as u32, params::Flags::empty(), q, 1);
+				params.destroy();
+				exported = Some(dumb);
+				image
+			} else {
+				let mut image = File::from(rustix::fs::memfd_create(
+					"crosshair",
+					rustix::fs::MemfdFlags::CLOEXEC,
+				)?);
+				image.write_all(&pixels)?;
+				let pool = shm.create_pool(image.as_fd(), w * h * 4, q, ());
+				pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Argb8888, q, 1)
+			};
 			cursor.set_buffer_scale(2);
 			if cropped {
 				cursor.set_buffer_transform(wl_output::Transform::_90);
@@ -429,6 +453,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			cursor.damage_buffer(0, 0, w, h);
 			cursor.frame(q, ());
 			cursor.commit();
+			if let Some(mut dumb) = exported {
+				queue.roundtrip(&mut state)?;
+				assert!(state.released[1]);
+				// Reuse the allocation before set_cursor. The compositor must have its own copy.
+				card.map_dumb_buffer(&mut dumb)?.as_mut().fill(0);
+				bitmap.destroy();
+				card.destroy_dumb_buffer(dumb)?;
+				eprintln!("DMA_CURSOR_RELEASED");
+			}
 			state.cursor = Some(cursor);
 		}
 		let pixel = u32::from_str_radix(&color, 16)?.to_ne_bytes();
@@ -560,19 +593,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	for (index, (w, h, color)) in [
 		(1280, 800, [0x56, 0x34, 0x12, 0xff]),
 		(1280, 800, [0xab, 0xcd, 0xef, 0xff]),
+		(1280, 800, [0x23, 0x45, 0x67, 0xff]),
 		(200, 100, [0x21, 0x43, 0x65, 0xff]),
 	]
 	.into_iter()
 	.enumerate()
 	{
-		let mut dumb = card.create_dumb_buffer((w, h), DrmFourcc::Xrgb8888, 32)?;
+		let code = if index == 2 {
+			DrmFourcc::Argb8888
+		} else {
+			DrmFourcc::Xrgb8888
+		};
+		let mut dumb = card.create_dumb_buffer((w, h), code, 32)?;
 		let pitch = dumb.pitch();
 		{
 			let mut map = card.map_dumb_buffer(&mut dumb)?;
 			for (y, row) in map.as_mut().chunks_exact_mut(pitch as usize).enumerate() {
 				for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
 					// The viewport must crop away this high-contrast border.
-					*pixel = if index == 2 && (!(5..195).contains(&x) || !(5..95).contains(&y)) {
+					*pixel = if index == 3 && (!(5..195).contains(&x) || !(5..95).contains(&y)) {
 						[255; 4]
 					} else {
 						color
@@ -586,13 +625,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		let buffer = p.create_immed(
 			w as i32,
 			h as i32,
-			DrmFourcc::Xrgb8888 as u32,
+			code as u32,
 			params::Flags::empty(),
 			q,
 			index,
 		);
 		p.destroy();
-		if index == 2 {
+		if index == 3 {
 			viewport.set_source(10., 10., 180., 80.);
 			viewport.set_destination(180, 90);
 		}
@@ -605,7 +644,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			queue.blocking_dispatch(&mut state)?;
 		}
 		queue.roundtrip(&mut state)?;
-		assert_eq!(state.released, [index >= 1, index == 2, index == 2]);
+		assert_eq!(
+			state.released,
+			[index >= 1, index >= 2, index >= 2, index == 3]
+		);
 		println!("PROBE_FRAME_{index}");
 		std::thread::sleep(Duration::from_secs(1));
 	}

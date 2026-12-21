@@ -1,5 +1,6 @@
-//! Cache small SHM images on their surface, including commits before set_cursor.
+//! Cache small cursor images on their surface, including commits before set_cursor.
 use smithay::{
+	backend::allocator::Buffer as _,
 	input::pointer::{CursorImageStatus, CursorImageSurfaceData},
 	reexports::wayland_server::{
 		Resource,
@@ -8,6 +9,7 @@ use smithay::{
 	utils::{Buffer, Logical, Rectangle, Size, Transform},
 	wayland::{
 		compositor::{SurfaceAttributes, with_states},
+		dmabuf::get_dmabuf,
 		shm::with_buffer_contents,
 		viewporter::{ViewportCachedState, ensure_viewport_valid},
 	},
@@ -23,15 +25,29 @@ type Cache = RefCell<Option<Rc<Bitmap>>>;
 
 pub fn commit(surface: &WlSurface, buffer: Option<&WlBuffer>) {
 	let bitmap = buffer.and_then(|buffer| {
-		let format = with_buffer_contents(buffer, |_, _, d| {
-			((1..=256).contains(&d.width)
-				&& (1..=256).contains(&d.height)
-				&& matches!(d.format, Format::Xrgb8888 | Format::Argb8888))
-			.then_some(d.format)
-		})
-		.ok()??;
-		let (w, h, mut pixels) = crate::server::copy_shm(buffer, None)?;
-		if format == Format::Xrgb8888 {
+		let (frame, opaque) = if let Ok(dma) = get_dmabuf(buffer) {
+			if dma.width() > 256 || dma.height() > 256 {
+				return None;
+			}
+			(
+				crate::direct::copy_pixels(dma).ok()?,
+				dma.format() == crate::direct::FORMAT,
+			)
+		} else {
+			let format = with_buffer_contents(buffer, |_, _, d| {
+				((1..=256).contains(&d.width)
+					&& (1..=256).contains(&d.height)
+					&& matches!(d.format, Format::Xrgb8888 | Format::Argb8888))
+				.then_some(d.format)
+			})
+			.ok()??;
+			(
+				crate::server::copy_shm(buffer, None)?,
+				format == Format::Xrgb8888,
+			)
+		};
+		let (w, h, mut pixels) = frame;
+		if opaque {
 			for pixel in pixels.as_chunks_mut::<4>().0 {
 				pixel[3] = 255;
 			}

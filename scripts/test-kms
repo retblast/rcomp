@@ -879,10 +879,13 @@ if test -f /tiles; then
  exit 0
 fi
 if test -f /software || test -f /capture; then
- WAYLAND_DEBUG=client scanout_probe ff123456 --crosshair --cursor-canvas --cursor-viewport 2>/run/base &
+ cursor_arg=
+ if test -f /dma-cursor; then cursor_arg=--dma-cursor; fi
+ WAYLAND_DEBUG=client scanout_probe ff123456 --crosshair --cursor-canvas --cursor-viewport $cursor_arg 2>/run/base &
  canvas=$!
  for i in $(seq 1 60); do grep -qs CURSOR_FRAME_DONE /run/base && break; sleep .1; done
  grep -q CURSOR_FRAME_DONE /run/base || { cat /run/log; exit 1; }
+ if test -f /dma-cursor; then grep DMA_CURSOR_RELEASED /run/base; fi
  sleep .4
  for mode in cursor plain cursor-crop plain-crop dma-cursor dma-plain dma-cursor-crop dma-plain-crop dma-invalid; do
   timeout 8 scanout_probe --screencopy "$mode"
@@ -1145,6 +1148,10 @@ if [[ ${RCOMP_TEST_MANAGEMENT:-0} == 1 ]]; then
 fi
 if [[ ${RCOMP_TEST_IDLE:-0} == 1 ]]; then
  touch "$root/idle"
+fi
+if [[ ${RCOMP_TEST_DMA_CURSOR:-0} == 1 ]]; then
+ touch "$root/dma-cursor" "$root/capture"
+ test "$RCOMP_SCALE_120" = 200
 fi
 if [[ ${RCOMP_TEST_CAPTURE:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
@@ -1436,7 +1443,7 @@ fi
 				done
 				exit 0
 			fi
-			for state in CLIENT_VISIBLE REMOVE_KEYBOARD REPLACE_KEYBOARD KEYBOARD_READY VT_REQUEST VT_INACTIVE VISIBLE_AGAIN DISPLAY_RESTORED BASE_WINDOW LAUNCH_WINDOW SECOND_WINDOW FIRST_AGAIN SECOND_AGAIN AFTER_CLOSE CLIENT_CLOSED PROBE_FRAME_0 PROBE_FRAME_1 PROBE_FRAME_2 BOTH_VISIBLE RETURN_LEFT CROSSING_OK STRIP_SHIFTED STRIP_TRAILING STRIP_RESTORED STRIP_MOVED STRIP_RETURNED STRIP_WHEEL STRIP_BACK LEFT_ONLY BOTH_RESTORED; do
+			for state in CLIENT_VISIBLE REMOVE_KEYBOARD REPLACE_KEYBOARD KEYBOARD_READY VT_REQUEST VT_INACTIVE VISIBLE_AGAIN DISPLAY_RESTORED BASE_WINDOW LAUNCH_WINDOW SECOND_WINDOW FIRST_AGAIN SECOND_AGAIN AFTER_CLOSE CLIENT_CLOSED PROBE_FRAME_0 PROBE_FRAME_1 PROBE_FRAME_2 PROBE_FRAME_3 BOTH_VISIBLE RETURN_LEFT CROSSING_OK STRIP_SHIFTED STRIP_TRAILING STRIP_RESTORED STRIP_MOVED STRIP_RETURNED STRIP_WHEEL STRIP_BACK LEFT_ONLY BOTH_RESTORED; do
 				for _ in {1..300}; do
 					if grep -qs "Power down" console; then exit 1; fi
 					if grep -qs "$state" console; then
@@ -1874,6 +1881,7 @@ if [[ -f "$root/tiles" ]]; then
  exit 0
 fi
 if [[ -f "$root/capture" || -f "$root/software" ]]; then
+ if [[ -f "$root/dma-cursor" ]]; then grep -q DMA_CURSOR_RELEASED "$work/console"; fi
  grep -q CAPTURE_OK "$work/console"
  grep -q "DAMAGE_OK damage-pointer" "$work/console"
  grep -q "DAMAGE_OK damage-scene" "$work/console"
@@ -2026,7 +2034,7 @@ test "$(grep -c 'KMS direct upload_bytes=0' "$work/console")" -eq 2
 grep -q 'KMS DMA-BUF staging' "$work/console"
 perl -e '
 my ($width,$height) = map { $_ * $ENV{RCOMP_SCALE_120} / 120 } (180,90);
-for my $index (0,1,2) {
+for my $index (0,1,2,3) {
 	open my $fh, "<", $ARGV[$index] or die "$!";
 	die "unexpected probe header" unless <$fh> eq "P6\n" && <$fh> eq "1280 800\n" && <$fh> eq "255\n";
 	local $/;
@@ -2034,6 +2042,7 @@ for my $index (0,1,2) {
 	my $expected = $index == 0
 		? "\x12\x34\x56" x (1280*800)
 		: $index == 1 ? "\xef\xcd\xab" x (1280*800)
+		: $index == 2 ? "\x67\x45\x23" x (1280*800)
 		: ("\x65\x43\x21" x $width . "\0" x ((1280-$width)*3)) x $height . "\0" x (1280*(800-$height)*3);
 	die "pixel mismatch on frame $index" unless $rgb eq $expected;
-}' "$work"/PROBE_FRAME_{0,1,2}.ppm
+}' "$work"/PROBE_FRAME_{0,1,2,3}.ppm

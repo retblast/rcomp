@@ -15,13 +15,23 @@ pub const FORMAT: Format = Format {
 	modifier: Modifier::Linear,
 };
 
+pub const ALPHA_FORMAT: Format = Format {
+	code: Fourcc::Argb8888,
+	modifier: Modifier::Linear,
+};
+
 pub fn supported(d: &Dmabuf) -> bool {
-	linear_layout(d) && d.map_plane(0, DmabufMappingMode::READ).is_ok()
+	(d.format() == FORMAT || d.format() == ALPHA_FORMAT)
+		&& packed_plane(d)
+		&& d.map_plane(0, DmabufMappingMode::READ).is_ok()
 }
 
 pub fn linear_layout(d: &Dmabuf) -> bool {
-	d.format() == FORMAT
-		&& !d.y_inverted()
+	d.format() == FORMAT && packed_plane(d)
+}
+
+fn packed_plane(d: &Dmabuf) -> bool {
+	!d.y_inverted()
 		&& d.num_planes() == 1
 		&& d.offsets().next() == Some(0)
 		&& valid_size(d.width(), d.height())
@@ -55,34 +65,38 @@ impl Frame {
 	}
 
 	pub fn copy(&self) -> Result<(u32, u32, Vec<u8>)> {
-		let d = &self.dma;
-		let (w, h) = (d.width(), d.height());
-		let row = w as usize * 4;
-		let pitch = d.strides().next().ok_or("missing DMA-BUF stride")? as usize;
-		let map = d.map_plane(0, DmabufMappingMode::READ)?;
-		if pitch
-			.checked_mul(h as usize - 1)
-			.and_then(|n| n.checked_add(row))
-			.is_none_or(|n| n > map.length())
-		{
-			return Err("short DMA-BUF".into());
-		}
-		let mut pixels = vec![0; row * h as usize];
-		d.sync_plane(0, Sync::START | Sync::READ)?;
-		for (i, dst) in pixels.chunks_exact_mut(row).enumerate() {
-			// SAFETY: The checked span covers every row. The mapping stays
-			// alive during the copy and the destination is a separate allocation.
-			unsafe {
-				std::ptr::copy_nonoverlapping(
-					map.ptr().cast::<u8>().add(i * pitch),
-					dst.as_mut_ptr(),
-					row,
-				);
-			}
-		}
-		d.sync_plane(0, Sync::END | Sync::READ)?;
-		Ok((w, h, pixels))
+		copy_pixels(&self.dma)
 	}
+}
+
+// The surface owner releases the buffer after this synchronized read.
+pub fn copy_pixels(d: &Dmabuf) -> Result<(u32, u32, Vec<u8>)> {
+	let (w, h) = (d.width(), d.height());
+	let row = w as usize * 4;
+	let pitch = d.strides().next().ok_or("missing DMA-BUF stride")? as usize;
+	let map = d.map_plane(0, DmabufMappingMode::READ)?;
+	if pitch
+		.checked_mul(h as usize - 1)
+		.and_then(|n| n.checked_add(row))
+		.is_none_or(|n| n > map.length())
+	{
+		return Err("short DMA-BUF".into());
+	}
+	let mut pixels = vec![0; row * h as usize];
+	d.sync_plane(0, Sync::START | Sync::READ)?;
+	for (i, dst) in pixels.chunks_exact_mut(row).enumerate() {
+		// SAFETY: The checked span covers every row. The mapping stays
+		// alive during the copy and the destination is a separate allocation.
+		unsafe {
+			std::ptr::copy_nonoverlapping(
+				map.ptr().cast::<u8>().add(i * pitch),
+				dst.as_mut_ptr(),
+				row,
+			);
+		}
+	}
+	d.sync_plane(0, Sync::END | Sync::READ)?;
+	Ok((w, h, pixels))
 }
 
 impl Drop for Frame {
