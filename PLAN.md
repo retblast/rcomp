@@ -116,8 +116,8 @@ compositor-managed material and lighting pass instead of hand-rolling blur:
   Explicit Meniscus tags take priority. Each committed region uses one blur
   pyramid. Skip masks above 512 operations or rectangles. The material VM
   probe matched `tests/material.html#region` at scale 200 with zero differing
-  pixels. Destroying the effect restored the original frame. Overlapping floating
-  windows and the evolving shell layout still need separate verification.
+  pixels. Destroying the effect restored the original frame. The evolving
+  shell layout still needs separate verification.
 - **Optics parameters (`meniscus_core::theme::SurfaceOptics`):** Apply
   single-pass SDF bevel edge refraction (`refraction_px`) and subtle
   per-channel RGB chromatic fringe (`chromatic_fringe`) only in a thin bevel
@@ -752,7 +752,10 @@ Run `RCOMP_TEST_MATERIAL=1 scripts/test-kms` for the fractional-scale
 fixture in [the reference](tests/material.html). The VM checks a tagged
 region, the sharp pixels outside it and live preference changes. A transparent
 XDG toplevel above a background layer matched `#window` with zero differing
-pixels. Clearing its hint without a new buffer restored the sharp frame. The
+pixels. Clearing its hint without a new buffer restored the sharp frame.
+In floating mode, the lower window changed from white to red while the
+transparent upper window kept its buffer and hint. Both frames matched
+`#stack` and `#stack-red` exactly, including the gradient at x=360. The
 1280×800 llvmpipe capture matched the browser reference byte for byte. Use
 `#none` for the unfiltered reference. At scale 200/120 on llvmpipe the
 straight rim must preserve the gradient. The 266 previously changed pixels

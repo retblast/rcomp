@@ -1,17 +1,21 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>RComp material reference</title>
-<!-- 4da40b8, KMS stack, 1280x800, scale 200/120, no text or fonts.
+<!-- 61a8a0f, KMS stack, 1280x800, scale 200/120, no text or fonts.
      A transparent top panel marks a frost region over a white 200x200
      logical window. #window swaps the roles with a transparent xdg_toplevel
      above a white background layer. Use #none for the unfiltered state or #region for a
-     wl_region with a sharp center strip and a restored blur island. -->
+     wl_region with a sharp center strip and a restored blur island. #stack and #stack-red place the transparent
+     window at (80,80) above a floating window at (27,27). -->
 <style>body{margin:0;background:black}canvas{display:block}</style>
 <canvas id="output" width="1280" height="800"></canvas>
 <script>
 const ctx = document.getElementById("output").getContext("2d");
-ctx.fillStyle = "white";
-ctx.fillRect(0,0,333,333);
+const red = location.hash === "#stack-red";
+const stack = red || location.hash === "#stack";
+const origin = stack ? 27 : 0;
+ctx.fillStyle = red ? "red" : "white";
+ctx.fillRect(origin,origin,333,333);
 // The edge is vertical throughout the kernel's support. Integrate along x.
 function level(source, down) {
     const sample = x => {
@@ -26,12 +30,15 @@ function level(source, down) {
             : (sample(x-2)+sample(x+2)+4*(sample(x-1)+sample(x+1))+2*sample(x))/12);
     });
 }
-let edge = Array.from({length:1280}, (_,i) => i<333 ? 255 : 0);
+let edge = Array.from({length:1280}, (_,i) => i<333+origin ? 255 : 0);
 if (location.hash !== "#none") {
     for(const down of [true,true,false,false]) edge = level(edge,down);
-    for(let x=267;x<400;x++){
+    const left = stack ? 293 : 267;
+    const right = stack ? 427 : 400;
+    for(let x=left;x<right;x++){
         ctx.fillStyle = "rgb("+Array(3).fill(edge[x]).join(",")+")";
-        ctx.fillRect(x,10,1,40);
+        if (red) ctx.fillStyle = "rgb("+edge[x]+",0,0)";
+        ctx.fillRect(x,stack ? 90 : 10,1,40);
         if (location.hash === "#region" && (x < 330 || x >= 337)) {
             ctx.fillStyle = x < 333 ? "white" : "black";
             ctx.fillRect(x,20,1,10);

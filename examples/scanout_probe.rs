@@ -442,7 +442,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		}
 		if std::env::args().any(|arg| arg == "--window-frost") {
 			let manager: material::Manager = globals.bind(q, 1..=1, ())?;
-			manager.set_material(&surface, "frost".into(), 160, 6, 80, 24);
+			let stacked = std::env::args().any(|a| a == "--stack");
+			let x = if stacked { 128 } else { 160 };
+			manager.set_material(&surface, "frost".into(), x, 6, 80, 24);
 			file.write_all(&pixel.repeat(300 * 200))?;
 			let pool = shm.create_pool(file.as_fd(), 240000, q, ());
 			let buffer = pool.create_buffer(0, 300, 200, 1200, wl_shm::Format::Argb8888, q, 0);
@@ -454,6 +456,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				queue.blocking_dispatch(&mut state)?;
 			}
 			eprintln!("WINDOW_FROST");
+			if stacked {
+				while !state.closed {
+					queue.blocking_dispatch(&mut state)?;
+				}
+				return Ok(());
+			}
 			while !std::path::Path::new("/run/clear-window").exists() {
 				std::thread::sleep(std::time::Duration::from_millis(20));
 			}
@@ -467,6 +475,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			return Ok(());
 		}
 		file.write_all(&pixel.repeat(200 * 200))?;
+		if std::env::args().any(|a| a == "--repaint") {
+			file.write_all(&0xffff0000u32.to_ne_bytes().repeat(200 * 200))?;
+			let pool = shm.create_pool(file.as_fd(), 320000, q, ());
+			for (index, marker) in ["WHITE", "RED"].into_iter().enumerate() {
+				if index == 1 {
+					while !std::path::Path::new("/run/repaint").exists() {
+						std::thread::sleep(Duration::from_millis(20));
+					}
+				}
+				let buffer = pool.create_buffer(
+					index as i32 * 160000,
+					200,
+					200,
+					800,
+					wl_shm::Format::Xrgb8888,
+					q,
+					0,
+				);
+				surface.attach(Some(&buffer), 0, 0);
+				surface.damage_buffer(0, 0, 200, 200);
+				state.presented = false;
+				surface.frame(q, ());
+				surface.commit();
+				while !state.presented {
+					queue.blocking_dispatch(&mut state)?;
+				}
+				eprintln!("LOWER_{marker}");
+			}
+			while !state.closed {
+				queue.blocking_dispatch(&mut state)?;
+			}
+			return Ok(());
+		}
 		let resize = std::env::args().any(|a| a == "--resize");
 		if resize {
 			file.write_all(&0xff34cdefu32.to_ne_bytes().repeat(100 * 100))?;

@@ -448,9 +448,11 @@ if test -f /material; then
  wait "$base_pid" || true
  wait "$region_pid" || true
  scanout_probe --bar background 2>/run/background &
+ background_pid=$!
  for i in $(seq 1 100); do grep -qs BAR_FRAME_DONE /run/background && break; sleep .1; done
  grep -q BAR_FRAME_DONE /run/background
  scanout_probe 00000000 --hide-cursor --window-frost 2>/run/window &
+ window_pid=$!
  for state in WINDOW_FROST WINDOW_CLEAR; do
   for i in $(seq 1 100); do grep -qs "$state" /run/window && break; sleep .1; done
   grep -q "$state" /run/window
@@ -459,6 +461,27 @@ if test -f /material; then
   sleep .8
   touch /run/clear-window
  done
+ kill "$window_pid" "$background_pid"
+ wait "$window_pid" || true
+ wait "$background_pid" || true
+ scanout_probe ffffffff --hide-cursor --repaint 2>/run/lower &
+ for i in $(seq 1 100); do grep -qs LOWER_WHITE /run/lower && break; sleep .1; done
+ grep -q LOWER_WHITE /run/lower
+ scanout_probe 00000000 --hide-cursor --window-frost --stack 2>/run/upper &
+ for i in $(seq 1 100); do grep -qs WINDOW_FROST /run/upper && break; sleep .1; done
+ grep -q WINDOW_FROST /run/upper
+ echo STACK_READY
+ for i in $(seq 1 100); do grep -qs 'KMS material=frost bounds=293,90,427,130' /run/log && break; sleep .1; done
+ grep -q 'KMS material=frost bounds=293,90,427,130' /run/log
+ sleep .4
+ echo STACK_WHITE
+ sleep .8
+ touch /run/repaint
+ for i in $(seq 1 100); do grep -qs LOWER_RED /run/lower && break; sleep .1; done
+ grep -q LOWER_RED /run/lower
+ sleep .4
+ echo STACK_RED
+ sleep .8
  echo MATERIAL_DONE
  exit 0
 fi
@@ -1133,7 +1156,7 @@ if [[ ${RCOMP_SOFTWARE_CURSOR:-0} == 1 ]]; then
 fi
 if [[ ${RCOMP_TEST_MATERIAL:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
- touch "$root/material"
+ touch "$root/tiles" "$root/material"
 fi
 if [[ ${RCOMP_TEST_LAYER:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
@@ -1285,10 +1308,13 @@ if [[ -f root/lock ]]; then
  exit 0
 fi
 if [[ -f root/material ]]; then
- for state in MATERIAL_FROST MATERIAL_reduced_transparency RESTORE_reduced_transparency MATERIAL_power_saver RESTORE_power_saver MATERIAL_optics MATERIAL_corner MATERIAL_glass MATERIAL_region MATERIAL_clear MATERIAL_WINDOW_FROST MATERIAL_WINDOW_CLEAR; do
+ for state in MATERIAL_FROST MATERIAL_reduced_transparency RESTORE_reduced_transparency MATERIAL_power_saver RESTORE_power_saver MATERIAL_optics MATERIAL_corner MATERIAL_glass MATERIAL_region MATERIAL_clear MATERIAL_WINDOW_FROST MATERIAL_WINDOW_CLEAR STACK_READY STACK_WHITE STACK_RED; do
   for _ in {1..200}; do
    grep -qs 'Power down' console && exit 1
-   if grep -qs "$state" console; then echo "screendump $state.ppm"; break; fi
+   if grep -qs "$state" console; then
+    if [[ $state == STACK_READY ]]; then echo "sendkey meta_l-shift-spc"; else echo "screendump $state.ppm"; fi
+    break
+   fi
    sleep .1
   done
  done
@@ -1613,7 +1639,21 @@ if [[ -f "$root/material" ]]; then
    $image =~ s/\AP6\n1280 800\n255\n// or die "header";
    return $image;
   }
-  my ($plain,$blur,$optics,$region,$clear)=map {frame($_)} @ARGV;
+  my ($plain,$blur,$optics,$region,$clear,$white,$red)=map {frame($_)} @ARGV;
+  # The edge at physical x=360 has a different filter phase than x=333.
+  my @stack=(254,254,252,250,247,243,237,229,219,207,194,181,166,151,136,
+             120,104,89,75,61,48,36,27,19,13,8,5,3,2,1);
+  my $expected_stack="\0" x (1280*800*3);
+  for my $y (27..359) {
+   substr($expected_stack,($y*1280+27)*3,333*3,"\xff" x (333*3));
+  }
+  for my $y (90..129) {
+   substr($expected_stack,($y*1280+345)*3,90,join("",map {chr($_) x 3} @stack));
+  }
+  die "floating backdrop mismatch" unless $white eq $expected_stack;
+  $expected_stack &= "\xff\0\0" x (1280*800);
+  die "stale floating backdrop" unless $red eq $expected_stack;
+  print "MATERIAL_STACK_OK\n";
   die "effect remained after destroy" unless $plain eq $clear;
   my $expected_mask=$blur;
   for my $y (20..29) {
@@ -1653,7 +1693,7 @@ if [[ -f "$root/material" ]]; then
    die "incorrect frost gradient at row $y" unless $edge eq $expected;
   }
   die "blur escaped region" unless $blur eq $plain;
- ' "$work/MATERIAL_reduced_transparency.ppm" "$work/MATERIAL_FROST.ppm" "$work/MATERIAL_corner.ppm" "$work/MATERIAL_region.ppm" "$work/MATERIAL_clear.ppm"
+ ' "$work/MATERIAL_reduced_transparency.ppm" "$work/MATERIAL_FROST.ppm" "$work/MATERIAL_corner.ppm" "$work/MATERIAL_region.ppm" "$work/MATERIAL_clear.ppm" "$work/STACK_WHITE.ppm" "$work/STACK_RED.ppm"
  exit 0
 fi
 if [[ -f "$root/layer" ]]; then
