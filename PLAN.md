@@ -961,11 +961,14 @@ on a logind lock event, or after 300 seconds of inactivity. Set
 `programs.rcomp.idleLockSeconds` to change the timeout. The idle service
 stops with the session. Locking does not request suspend.
 
-The installed login tests set a 20-second idle timeout. They lock with
-Super+L while RTerm has focus, verify workspace commands are blocked,
-unlock through PAM and check that the terminal regains focus. The second
-login checks automatic locking and another authenticated unlock. Hardware
-fingerprint authentication and suspend still need separate checks.
+The TTY and SDDM tests set a 20-second idle timeout. With RTerm focused,
+they lock first with Super+L and then with `loginctl lock-session` on
+the active seat0 session. Each request must start a locker within eight
+seconds. Both tests check that RComp rejects workspace commands while
+locked and restores terminal focus after PAM authentication. They check
+that the idle service process exits on logout. The second login needs an
+active idle service, an automatic lock and another authenticated unlock.
+Hardware fingerprint authentication and suspend still need separate checks.
 
 Standalone sessions advertise `ext-session-lock-v1`. When a client requests a
 lock, RComp cancels active gestures, drags, and popups, clears focus from

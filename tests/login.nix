@@ -166,6 +166,13 @@ pkgs.testers.runNixOSTest {
         machine.send_key("meta_l-l")
         unlock(state["generation"], state["outputs"][0]["workspace"], timedelta(seconds=8))
         assert json.loads(machine.succeed(user + "rcomp --snapshot"))["windows"] == [terminal]
+        # Target the foreground seat session. The test driver's shell has no seat.
+        seat_session = machine.succeed("loginctl show-seat seat0 -p ActiveSession --value").strip()
+        assert seat_session
+        machine.succeed(f"loginctl show-session {seat_session} -p Name --value | grep -x alice")
+        machine.succeed(f"loginctl lock-session {seat_session}")
+        unlock(state["generation"], state["outputs"][0]["workspace"], timedelta(seconds=8))
+        assert json.loads(machine.succeed(user + "rcomp --snapshot"))["windows"] == [terminal]
         machine.send_key("meta_l-q")
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"windows\":[]'", timeout=deadline)
         # Launch the installed desktop entry through RShell's search worker.
@@ -223,6 +230,9 @@ pkgs.testers.runNixOSTest {
         # Leave the launched client open to check teardown on logout.
         previous = machine.succeed("pgrep -u alice -x 'rcomp|rshell|[.]rshell-wrapped|rterm|[.]rterm-wrapped'").split()
         assert len(previous) == 3
+        idle_pid = machine.succeed(user + "systemctl --user show rcomp-idle.service -p MainPID --value").strip()
+        assert int(idle_pid) > 0
+        previous.append(idle_pid)
         generation = state["generation"]
         reply = machine.succeed(user + f"rcomp --logout {generation} confirm 80")
         assert json.loads(reply)["result"] == "applied"
@@ -234,6 +244,7 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"work_area\":{\"x\":0,\"y\":36,'", timeout=deadline)
         fresh = json.loads(machine.succeed(user + "rcomp --snapshot"))
         assert fresh["generation"] != generation and not fresh["windows"]
+        machine.succeed(user + "systemctl --user is-active rcomp-idle.service")
         ${pkgs.lib.optionalString screencast "check_stream(fresh[\"outputs\"][0], 'ac6824')"}
         status, reply = machine.execute(user + f"rcomp --logout {generation} confirm 81")
         assert status != 0 and json.loads(reply)["result"] == "stale_session"
