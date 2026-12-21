@@ -704,7 +704,7 @@ if test -f /management; then
  exit 0
 fi
 if test -f /idle; then
- trap 'if [ "$?" != 0 ]; then tail -30 /run/log /run/idle; fi; poweroff -f' EXIT
+ trap 'if [ "$?" != 0 ]; then tail -30 /run/log /run/idle /run/video /run/cover || true; fi; poweroff -f' EXIT
  sleep 1
  scanout_probe --idle 300 2>/run/idle &
  probe=$!
@@ -718,6 +718,34 @@ if test -f /idle; then
  timeout 8 scanout_probe --inhibit 2>>/run/idle
  grep -q INHIBIT_OK /run/idle
  echo INHIBIT_OK
+ # The second floating window fits entirely inside the first.
+ WAYLAND_DEBUG=client scanout_probe ff654321 --hide-cursor --resize 2>/run/cover &
+ cover=$!
+ for i in $(seq 1 60); do grep -qs 'wl_keyboard.*enter(' /run/cover && break; sleep .1; done
+ grep -q 'wl_keyboard.*enter(' /run/cover
+ scanout_probe --keep-awake --small-inhibitor 2>/run/video &
+ video=$!
+ for i in $(seq 1 60); do grep -qs VISIBLE_INHIBITOR /run/video && break; sleep .1; done
+ grep -q VISIBLE_INHIBITOR /run/video
+ echo VIDEO_READY
+ for i in $(seq 1 60); do grep -qs HIDDEN_IDLE /run/video && break; sleep .1; done
+ grep -q HIDDEN_IDLE /run/video
+ echo VIDEO_COVERED
+ for i in $(seq 1 60); do grep -qs HIDDEN_RESUMED /run/video && break; sleep .1; done
+ grep -q HIDDEN_RESUMED /run/video
+ sleep .6
+ test "$(grep -c '^IDLE_IDLED' /run/video)" = 1
+ echo VIDEO_PARTIAL
+ for i in $(seq 1 60); do [ "$(grep -c '^IDLE_IDLED' /run/video)" = 2 ] && break; sleep .1; done
+ test "$(grep -c '^IDLE_IDLED' /run/video)" = 2
+ echo VIDEO_HIDDEN_AGAIN
+ for i in $(seq 1 60); do [ "$(grep -c '^IDLE_RESUMED' /run/video)" = 2 ] && break; sleep .1; done
+ test "$(grep -c '^IDLE_RESUMED' /run/video)" = 2
+ sleep .6
+ test "$(grep -c '^IDLE_IDLED' /run/video)" = 2
+ kill -0 "$video"
+ kill -0 "$cover"
+ echo VIDEO_RESTORED
  kill -0 "$server"
  echo IDLE_OK
  sleep .4
@@ -1266,7 +1294,7 @@ if [[ ${RCOMP_TEST_MANAGEMENT:-0} == 1 ]]; then
  touch "$root/management"
 fi
 if [[ ${RCOMP_TEST_IDLE:-0} == 1 ]]; then
- touch "$root/idle"
+ touch "$root/idle" "$root/tiles"
 fi
 if [[ ${RCOMP_TEST_DMA_CURSOR:-0} == 1 ]]; then
  touch "$root/dma-cursor" "$root/capture"
@@ -1390,8 +1418,17 @@ if [[ -f root/idle ]]; then
  done
  for _ in {1..200}; do
   grep -qs "Power down" console && exit 0
-  grep -qs IDLE_OK console && exit 0
+  if grep -qs VIDEO_READY console; then
+   echo 'sendkey meta_l-shift-spc'; sleep .5; echo 'sendkey alt-tab'; break
+  fi
   sleep .1
+ done
+ for action in VIDEO_COVERED:u VIDEO_PARTIAL:y VIDEO_HIDDEN_AGAIN:alt-tab; do
+  for _ in {1..100}; do
+   grep -qs "Power down" console && exit 1
+   if grep -qs "${action%:*}" console; then echo "sendkey ${action#*:}"; break; fi
+   sleep .1
+  done
  done
  exit 0
 fi
@@ -1894,6 +1931,7 @@ if [[ -f "$root/management" ]]; then
 fi
 if [[ -f "$root/idle" ]]; then
  grep -q INHIBIT_OK "$work/console"
+ grep -q VIDEO_RESTORED "$work/console"
  grep -q IDLE_OK "$work/console"
  exit 0
 fi

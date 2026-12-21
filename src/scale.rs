@@ -13,6 +13,17 @@ use smithay::{
 pub struct Scale(pub u32);
 impl Scale {
 	pub const ONE: Self = Self(120);
+	pub fn tile_bounds(
+		self,
+		rect: crate::tiling::Rect,
+	) -> smithay::utils::Rectangle<i32, smithay::utils::Physical> {
+		let px = |n: i32| (f64::from(n) * self.factor()).round() as i32;
+		let (x, y) = (px(rect.x), px(rect.y));
+		smithay::utils::Rectangle::new(
+			(x, y).into(),
+			(px(rect.x + rect.w) - x, px(rect.y + rect.h) - y).into(),
+		)
+	}
 	pub fn factor(self) -> f64 {
 		f64::from(self.0) / 120.
 	}

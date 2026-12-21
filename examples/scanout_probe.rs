@@ -480,6 +480,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			state.cursor = Some(cursor);
 		}
 		let inhibit = matches!(color.as_str(), "--inhibit" | "--keep-awake");
+		if std::env::args().any(|arg| arg == "--small-inhibitor") {
+			viewport.set_destination(100, 100);
+		}
 		let pixel = if inhibit {
 			0xff123456u32
 		} else {

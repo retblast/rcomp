@@ -1089,9 +1089,16 @@ An inhibitor pauses `get_idle_notification` while its surface is in the
 active scene. RComp checks mapped windows, visible panels and their popups.
 During desktop lock only lock surfaces with a frame can inhibit idle.
 Requests on hidden workspaces remain registered and take effect again when
-the surface returns. RComp does not yet detect complete occlusion by
-overlapping floating windows. When the last effective inhibitor disappears,
-RComp restarts the ordinary idle window. Input-only deadlines stay unchanged.
+the surface returns. When the last effective inhibitor disappears, RComp
+restarts the ordinary idle window. Input-only deadlines stay unchanged.
+
+For floating windows RComp subtracts the opaque images above the client
+in paint order. It uses the same rounded physical bounds as Vulkan and
+clips each image to its scaled buffer size. A single exposed pixel keeps
+the inhibitor active. RComp treats buffers with an alpha channel as
+potentially transparent. If subtraction leaves more than 256 fragments,
+RComp keeps the inhibitor active to bound the work. This check covers
+floating toplevels. It does not subtract panels or popups.
 
 `RCOMP_TEST_IDLE=1 scripts/test-kms` binds a notifier, waits for `idled` after
 300 ms, sends a key, waits for `resumed`, and prints `IDLE_OK`.
@@ -1101,6 +1108,12 @@ The VM drops one inhibitor and waits past the ordinary
 deadline. After the last visible inhibitor is released, the ordinary
 notification must wait a full 300 ms and then fire despite the unmapped
 inhibitor. Success prints `INHIBIT_OK`.
+
+The VM also places a 100 × 100 logical window with an inhibitor under a
+200 × 200 opaque floating window. It checks that idle fires while covered,
+stays paused when the upper buffer shrinks, fires again when the buffer
+grows and stays paused after Alt+Tab raises the smaller window.
+Success prints `VIDEO_RESTORED`.
 
 ### Locked display power
 

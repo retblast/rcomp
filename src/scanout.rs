@@ -352,17 +352,17 @@ impl Scanout {
 			.any(|p| !p.above() && scene.visible_panel(p));
 		let mut uploads = 0;
 		let mut bytes = 0usize;
-		let physical = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
 		for (index, (surface, rect)) in scene.tiles.iter().enumerate() {
 			if partial && !scene.changed_tiles.contains(surface) {
 				continue;
 			}
-			let (x, y) = (physical(rect.x), physical(rect.y));
+			let area = scene.scale.tile_bounds(*rect);
+			let (x, y) = (area.loc.x, area.loc.y);
 			let bounds = region::Region {
 				x: x as u32,
 				y: y as u32,
-				right: (physical(rect.x + rect.w) as u32).min(self.image.width()),
-				bottom: (physical(rect.y + rect.h) as u32).min(self.image.height()),
+				right: ((x + area.size.w) as u32).min(self.image.width()),
+				bottom: ((y + area.size.h) as u32).min(self.image.height()),
 			};
 			if bounds.right <= bounds.x || bounds.bottom <= bounds.y {
 				continue;

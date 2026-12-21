@@ -1,6 +1,7 @@
 //! ext-idle-notify-v1 support for standalone sessions. The state has no
 //! timers. The event loop asks `timeout` for its poll deadline and calls
 //! `tick` after each wake.
+mod visibility;
 use crate::server::App;
 use smithay::reexports::{
 	wayland_protocols::{
@@ -171,7 +172,7 @@ impl App {
 							entry.surface == *surface && entry.frame.is_some()
 						});
 					}
-					scene.contains(surface)
+					visibility::window(scene, &self.parked, surface)
 						|| scene
 							.popups
 							.iter()
