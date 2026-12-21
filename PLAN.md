@@ -393,6 +393,21 @@ XRGB staging buffers and an independent page flip queue. A flip completes the
 callbacks for that output. The Vulkan staging path reads back pixels and copies
 rows into the display buffer. It prioritizes compatibility during bring-up.
 
+Standalone clients can request `wp_presentation` feedback. Each output
+keeps the submitted feedback until its page flip completes. A cancelled
+flip discards its feedback. The clock is `CLOCK_MONOTONIC`. RComp uses
+the DRM event timestamp when the driver reports a monotonic timestamp
+and supplies a nonzero value. Otherwise it samples the clock at completion.
+The fixed refresh interval comes from the pixel clock and scan totals.
+RComp extends the 32-bit DRM sequence across wrap on each active head.
+Only direct scanout sets the zero-copy flag.
+
+The standard KMS probe requires `PRESENTATION_OK`. It checks the clock,
+output event, increasing timestamps, refresh interval, two direct and two
+staged frames, and discarded feedback on a destroyed surface. Virtio reports
+zero for its sequence. Hardware timestamp accuracy and variable refresh
+remain unverified.
+
 The standalone backend advertises linear XRGB8888 and ARGB8888 DMA-BUFs. Version 4
 feedback reports the device number of the open KMS card so clients can
 find the corresponding render node. Version 3 clients still receive the

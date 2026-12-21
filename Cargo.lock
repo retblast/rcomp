@@ -1755,7 +1755,7 @@ dependencies = [
 
 [[package]]
 name = "rcomp"
-version = "0.2.0-dev.88"
+version = "0.2.0-dev.89"
 dependencies = [
  "async-channel",
  "async-io",

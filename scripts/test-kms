@@ -2325,6 +2325,7 @@ for my $file (@ARGV) {
 	die "unexpected image" unless $file =~ /VISIBLE/ ? $lit>1000 : $lit==0;
 }' "$work"/CLIENT_{VISIBLE,CLOSED}.ppm
 grep -q 'PROBE_DONE' "$work/console"
+grep -q PRESENTATION_OK "$work/console"
 grep -q 'CROSSING_OK' "$work/console"
 grep -q STATIONARY_CLICKS_OK "$work/console"
 grep -q 'LAUNCHER_OK' "$work/console"

@@ -9,6 +9,8 @@ mod lock;
 mod management;
 #[path = "scanout_probe/material.rs"]
 mod material;
+#[path = "scanout_probe/presentation.rs"]
+mod presentation;
 #[path = "scanout_probe/screencopy.rs"]
 mod screencopy;
 #[path = "scanout_probe/toplevel_popup.rs"]
@@ -53,6 +55,7 @@ impl Device for Card {}
 
 #[derive(Default)]
 struct State {
+	timing: presentation::Probe,
 	input_pass: Option<bool>,
 	constraints: Option<constraints::Probe>,
 	pointer_releases: u32,
@@ -634,6 +637,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		((1280 * 120 / units) as i32, (800 * 120 / units) as i32)
 	);
 	println!("PREFERRED_SCALE {units} {:?}", state.logical);
+	let timing: wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation =
+		globals.bind(q, 1..=2, ())?;
+	let _: wl_output::WlOutput = globals.bind(q, 1..=3, ())?;
+	let abandoned = compositor.create_surface(q, ());
+	timing.feedback(&abandoned, q, None);
+	abandoned.commit();
+	abandoned.destroy();
 	viewport.set_destination(state.logical.0, state.logical.1);
 	for (index, (w, h, color)) in [
 		(1280, 800, [0x56, 0x34, 0x12, 0xff]),
@@ -683,6 +693,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		state.presented = false;
 		surface.attach(Some(&buffer), 0, 0);
 		surface.damage_buffer(0, 0, w as i32, h as i32);
+		timing.feedback(&surface, q, Some(index));
 		surface.frame(q, ());
 		surface.commit();
 		while !state.presented {
@@ -693,9 +704,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			state.released,
 			[index >= 1, index >= 2, index >= 2, index == 3]
 		);
+		state.timing.check(index);
 		println!("PROBE_FRAME_{index}");
 		std::thread::sleep(Duration::from_secs(1));
 	}
+	println!("PRESENTATION_OK");
 	Ok(())
 }
 delegate_noop!(State: ignore manager::WpFractionalScaleManagerV1);

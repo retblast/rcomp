@@ -2,6 +2,7 @@
 mod capture;
 mod cursor;
 mod power;
+mod presentation;
 mod prime;
 mod routes;
 use crate::{
@@ -134,6 +135,7 @@ impl Card {
 }
 
 struct PendingFlip {
+	feedback: presentation::Feedback,
 	scene_changed: bool,
 	cursor_changed: bool,
 	callbacks: server::FrameCallbacks,
@@ -141,6 +143,8 @@ struct PendingFlip {
 }
 
 struct DisplayHead {
+	sequence: presentation::Sequence,
+	refresh: smithay::wayland::presentation::Refresh,
 	capture: capture::Revisions,
 	asleep: bool,
 	power_failed: bool,
@@ -180,6 +184,8 @@ impl DisplayHead {
 			true,
 		)?;
 		let head = Self {
+			sequence: Default::default(),
+			refresh: presentation::refresh(output.mode),
 			capture: Default::default(),
 			asleep: false,
 			power_failed: false,
@@ -283,6 +289,14 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		.listen()?;
 	let mut input = crate::devices::open(devices, session.clone())?;
 	let (mut display, mut app, listener) = server::init(true)?;
+	let monotonic =
+		drm::Device::get_driver_capability(&card, drm::DriverCapability::MonotonicTimestamp)
+			.unwrap_or(0)
+			!= 0;
+	smithay::wayland::presentation::PresentationState::new::<server::App>(
+		&app.dh,
+		rustix::time::ClockId::Monotonic as u32,
+	);
 	let mut feed = crate::ipc::Feed::bind(listener.socket_name().ok_or("missing socket")?)?;
 	let effects = std::sync::Arc::new(std::sync::atomic::AtomicU8::default());
 	let mut preferences = crate::preferences::start(app.reduced_motion.clone(), effects.clone());
@@ -472,6 +486,13 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				{
 					head.retire(&card)?;
 					head.capture.presented(&flip_data);
+					flip_data.feedback.complete(
+						&app.scenes[index],
+						monotonic.then_some(flip.duration),
+						head.sequence.advance(flip.frame),
+						head.refresh,
+						head.front.is_some(),
+					);
 					flip_data
 						.callbacks
 						.complete(start.elapsed().as_millis() as u32);
@@ -608,6 +629,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						callbacks.collect(&entry.surface);
 					}
 					head.pending = Some(PendingFlip {
+						feedback: presentation::Feedback::submitted(scene, lock_view),
 						scene_changed: scene.dirty,
 						cursor_changed: head.cursor.dirty,
 						callbacks,
