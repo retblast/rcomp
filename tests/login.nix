@@ -152,6 +152,14 @@ pkgs.testers.runNixOSTest {
               machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"windows\":[]'", timeout=deadline)
     ''}
 
+    def check_files() -> None:
+        machine.send_key("meta_l-e")
+        machine.wait_until_succeeds(user + "rcomp --snapshot | grep -i nautilus", timeout=deadline)
+        files, = json.loads(machine.succeed(user + "rcomp --snapshot"))["windows"]
+        assert files["app_id"] == "org.gnome.Nautilus" and files["focused"] and files["visible"]
+        machine.send_key("meta_l-q")
+        machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"windows\":[]'", timeout=deadline)
+
     def unlock(generation: str, workspace: int, wait: timedelta, check_power: bool = False) -> None:
         probe = user + f"rcomp --focus-workspace {generation} {workspace} 87"
         machine.wait_until_succeeds("pgrep -u alice -x 'swaylock|[.]swaylock-wrapp'", timeout=wait)
@@ -184,6 +192,7 @@ pkgs.testers.runNixOSTest {
         assert len(state["outputs"]) == 1
         assert not state["windows"]
         ${pkgs.lib.optionalString screencast "check_stream(state[\"outputs\"][0], '2468ac')"}
+        check_files()
         machine.send_key("meta_l-ret")
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -i rterm", timeout=deadline)
         terminal, = json.loads(machine.succeed(user + "rcomp --snapshot"))["windows"]
@@ -203,6 +212,8 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"windows\":[]'", timeout=deadline)
         # Launch the installed desktop entry through RShell's search worker.
         machine.succeed(user + "rshell launcher | grep -x opened")
+        # The shell acknowledges the request before its keyboard surface maps.
+        machine.sleep(duration=timedelta(milliseconds=500))
         machine.send_chars("rterm")
         machine.sleep(duration=timedelta(milliseconds=500))
         machine.send_key("ret")
@@ -278,6 +289,7 @@ pkgs.testers.runNixOSTest {
         status, reply = machine.execute(user + f"rcomp --logout {generation} confirm 81")
         assert status != 0 and json.loads(reply)["result"] == "stale_session"
         assert json.loads(machine.succeed(user + "rcomp --snapshot"))["generation"] == fresh["generation"]
+        check_files()
         # Wait for the second session to lock itself without a shortcut.
         unlock(fresh["generation"], fresh["outputs"][0]["workspace"], deadline, check_power=True)
     finally:

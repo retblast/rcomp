@@ -44,7 +44,7 @@ let
     test "$RCOMP_TERMINAL" = ${terminal}/bin/rterm
     test "$(command -v rshell)" = ${shell}/bin/rshell
     test "$(command -v rterm)" = ${terminal}/bin/rterm
-    for program in playerctl pamixer brightnessctl swaylock; do
+    for program in playerctl pamixer brightnessctl swaylock nautilus; do
       command -v "$program" >/dev/null
     done
     test "$#" = 3

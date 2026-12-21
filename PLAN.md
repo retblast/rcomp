@@ -567,6 +567,9 @@ as the F12 fixture and checks captures across two Alt+Tab switches and close.
 The VM clicks without moving the pointer after launch, both switches and close.
 It checks each client for two button presses and two releases.
 The default VM uses a stub to verify the RShell command and socket.
+The NixOS module includes Nautilus for Super+E. The TTY and SDDM guests
+open it on both logins, check that its window is visible and focused,
+and close it with Super+Q.
 Hardware controls still require a complete session.
 
 ### Standalone shell startup

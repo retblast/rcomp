@@ -12,6 +12,7 @@ let
     pamixer
     brightnessctl
     swaylock
+    nautilus
   ];
   programs = [
     cfg.package
