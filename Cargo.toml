@@ -1,6 +1,6 @@
 [package]
 name = "rcomp"
-version = "0.2.0-dev.90"
+version = "0.2.0-dev.91"
 edition = "2024"
 
 [dependencies]

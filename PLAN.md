@@ -968,15 +968,34 @@ Super+left drag and an accepted XDG move request use the same fields.
 
 - `phase: "begin"` identifies the window by its opaque `window` ID and
   the move by its session-local `serial`. These stay fixed across outputs.
-- `phase: "end"` adds `position: [x, y]` in global logical coordinates.
+- `phase: "end"` adds `position: [x, y]` in global logical coordinates
+  and `source`, the window's workspace ID at release.
   Process a drop once, only after observing the matching begin in this
   session. Ignore an end in the first snapshot after reconnecting.
-- The last result stays in subsequent snapshots until another move,
+- The last result stays in subsequent snapshots until an applied drop, another move,
   unmap of the dragged window, lock, seat suspension or output rearrangement.
   If the record disappears during a move, dismiss the pane without a drop.
   The stream can coalesce intermediate states within one event loop turn.
 
-RShell still needs to consume this field in its native adapter.
+Use `rcomp --drop-window GENERATION SERIAL WORKSPACE ACTION` to move the
+released window to an existing workspace without following it. Use the
+serial from the matching end and the target workspace ID from the same
+session. The socket accepts the following command.
+
+```json
+{"version":1,"generation":"SESSION_UUID","action":52,"drop_window":{"serial":2,"workspace":3}}
+```
+
+The compositor resolves the window from the serial. It must still be
+visible on its release workspace. An applied request consumes the serial,
+even if the target is the source. A stale or consumed serial returns
+`unavailable`. RShell still needs to connect its drag pane to this API.
+
+Run `RCOMP_TEST_DROP=1 scripts/test-kms` for the complete cross-output
+move and drop. The VM rejects stale sessions, old serials, missing targets
+and replay. It checks that a drop into gaming leaves the strip in place
+and restores the same window when gaming opens. The before, hidden and
+restored frames matched `tests/workspace-drop.html` with zero differing pixels.
 
 The compositor polls up to 32 subscribers with the seat and display. It does
 not start a periodic timer. The session test counts connected endpoints

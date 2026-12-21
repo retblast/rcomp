@@ -106,23 +106,30 @@ impl ApplicationHandler for Desktop {
 fn main() -> Result<()> {
 	let mut args = std::env::args_os().skip(1);
 	if let Some(option) = args.next() {
-		if args.len() == 3
-			&& matches!(
-				option.to_str(),
-				Some(
-					"--focus-workspace"
-						| "--focus-window" | "--close-window"
-						| "--keyboard-layout"
-						| "--logout"
-				)
-			) {
+		if (option == "--drop-window" && args.len() == 4)
+			|| (args.len() == 3
+				&& matches!(
+					option.to_str(),
+					Some(
+						"--focus-workspace"
+							| "--focus-window" | "--close-window"
+							| "--keyboard-layout" | "--logout"
+					)
+				)) {
 			let mut next = || {
 				args.next()
 					.and_then(|s| s.into_string().ok())
 					.ok_or("invalid shell request")
 			};
 			let generation = next()?;
-			let command = ipc::action::parse(option.to_str().ok_or("invalid option")?, next()?)?;
+			let command = if option == "--drop-window" {
+				ipc::action::Command::DropWindow {
+					serial: next()?.parse()?,
+					workspace: workspace::Id::from_raw(next()?.parse()?),
+				}
+			} else {
+				ipc::action::parse(option.to_str().ok_or("invalid option")?, next()?)?
+			};
 			return ipc::action::send(generation, command, next()?.parse()?);
 		}
 		if (option == "--snapshot" || option == "--watch") && args.len() == 0 {
@@ -146,7 +153,7 @@ fn main() -> Result<()> {
 			return kms::run(std::path::Path::new(&path), &inputs, rshell);
 		}
 		return Err(
-			"usage: rcomp [--snapshot | --watch | --logout GENERATION confirm ACTION | --keyboard-layout GENERATION es|us|next ACTION | (--focus-workspace | --focus-window | --close-window) GENERATION ID ACTION | --drm DEVICE|auto [--rshell] [--input DEVICE]...]"
+			"usage: rcomp [--snapshot | --watch | --drop-window GENERATION SERIAL WORKSPACE ACTION | --logout GENERATION confirm ACTION | --keyboard-layout GENERATION es|us|next ACTION | (--focus-workspace | --focus-window | --close-window) GENERATION ID ACTION | --drm DEVICE|auto [--rshell] [--input DEVICE]...]"
 				.into(),
 		);
 	}

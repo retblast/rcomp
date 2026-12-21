@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Drop onto the hidden gaming workspace</title>
+<!-- cf28a2b. One 200x200 logical client, no fonts or visible cursor.
+     Before drop on Virtual-2 (1024x768 at 160/120), both screens empty
+     after drop, then gaming on Virtual-1 (1280x800 at 200/120). -->
+<style>
+body { margin: 0; background: black }
+#window { background: #123456 }
+#before:target ~ #window { width: 267px; height: 267px }
+#gaming:target ~ #window { width: 333px; height: 333px }
+</style>
+<span id="before"></span><span id="hidden"></span><span id="gaming"></span>
+<main id="window"></main>

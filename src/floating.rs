@@ -31,7 +31,10 @@ pub struct WorkspaceDrag {
 #[serde(tag = "phase", rename_all = "lowercase")]
 enum Phase {
 	Begin,
-	End { position: (f64, f64) },
+	End {
+		position: (f64, f64),
+		source: crate::workspace::Id,
+	},
 }
 
 #[derive(Default)]
@@ -214,6 +217,54 @@ impl App {
 		self.focus_window(Some(surface.clone()));
 		self.refresh_pointer();
 	}
+	// The serial binds the shell's choice to a released window. Never use
+	// the current keyboard target, which may have changed in the meantime.
+	pub fn drop_window(&mut self, serial: u64, target: crate::workspace::Id) -> bool {
+		let Some(event) = &self.floating.workspace_drag else {
+			return false;
+		};
+		let Phase::End { source, .. } = event.phase else {
+			return false;
+		};
+		if serial != event.serial || self.floating.dragging() {
+			return false;
+		}
+		let Some(surface) = self.windows.find(&event.window) else {
+			return false;
+		};
+		let Some(index) = self
+			.scenes
+			.iter()
+			.position(|scene| scene.contains(&surface))
+		else {
+			return false;
+		};
+		if self.strip.at(index) != source {
+			return false;
+		}
+		if source == target {
+			self.floating.workspace_drag = None;
+			return true;
+		}
+		if let Some(window) = self.parked.iter_mut().find(|w| w.surface == surface) {
+			window.workspace = target;
+		} else if let Some(window) = self.scenes[index].park(target) {
+			self.parked.push(window);
+			self.scenes[index].invalidate();
+		} else {
+			return false;
+		}
+		self.floating.workspace_drag = None;
+		self.swipe.cancel();
+		self.restore_windows();
+		self.compact_strip();
+		self.configure_windows();
+		self.refresh_pointer();
+		if self.window_focus().as_ref() == Some(&surface) {
+			self.focus_window(self.scenes[index].front_surface());
+		}
+		true
+	}
 	pub fn cancel_drag(&mut self) {
 		self.floating.workspace_drag = None;
 		if let Some(drag) = self.floating.drag.take()
@@ -298,8 +349,9 @@ impl App {
 						position.0,
 						true,
 					);
+					let source = self.strip.at(self.scene_index(&drag.surface));
 					if let Some(event) = &mut self.floating.workspace_drag {
-						Rc::make_mut(event).phase = Phase::End { position };
+						Rc::make_mut(event).phase = Phase::End { position, source };
 					}
 				}
 				self.refresh_pointer();

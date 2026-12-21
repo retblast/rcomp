@@ -1024,6 +1024,32 @@ if test -f /cross; then
  test "$(grep -c 'wl_pointer.*button(.*, 272, 0)' /run/a)" = 2
  grep -q 'xdg_toplevel.*configure(768, 576,' /run/a
  sleep .5
+ if test -f /drop; then
+  rcomp --snapshot >/run/released
+  serial=$(sed -n 's/.*"workspace_drag":{"serial":\([0-9]*\).*/\1/p' /run/released)
+  gaming=$(sed -n 's/.*"special":"gaming","id":\([0-9]*\).*/\1/p' /run/released)
+  reject_drop() {
+   if rcomp --drop-window "$1" "$2" "$3" 51 >/run/reply; then exit 1; fi
+   grep -q "\"result\":\"$4\"" /run/reply
+  }
+  reject_drop stale "$serial" "$gaming" stale_session
+  reject_drop "$generation" "$((serial-1))" "$gaming" unavailable
+  reject_drop "$generation" "$serial" 18446744073709551615 unknown_workspace
+  rcomp --snapshot >/run/unchanged
+  cmp /run/released /run/unchanged
+  rcomp --drop-window "$generation" "$serial" "$gaming" 52 >/run/reply
+  grep -q '"result":"applied"' /run/reply
+  reject_drop "$generation" "$serial" "$other" unavailable
+  sleep .5
+  echo "DROP_STATE $(rcomp --snapshot)"
+  echo CROSS_HIDDEN
+  sleep .6
+  rcomp --focus-workspace "$generation" "$gaming" 53 >/run/reply
+  sleep .5
+  echo "DROP_STATE $(rcomp --snapshot)"
+  echo CROSS_GAMING
+  sleep .6
+ fi
  kill "$client"
  for i in $(seq 1 50); do
   tail -1 /run/drags | grep -Fq '"windows":[]' && break
@@ -1465,7 +1491,10 @@ if [[ ${RCOMP_TEST_GAMING:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
  touch "$root/gaming"
 fi
-if [[ ${RCOMP_TEST_CROSS:-0} == 1 ]]; then
+if [[ ${RCOMP_TEST_DROP:-0} == 1 ]]; then
+ touch "$root/drop"
+fi
+if [[ ${RCOMP_TEST_CROSS:-0} == 1 || -f "$root/drop" ]]; then
  test "$RCOMP_SCALE_120" = 200
  touch "$root/tiles" "$root/cross"
 fi
@@ -1691,7 +1720,9 @@ if [[ -f root/gaming ]]; then
  exit 0
 fi
 if [[ -f root/cross ]]; then
- for state in READY START RIGHT BACK DROP; do
+ states=(READY START RIGHT BACK DROP)
+ if [[ -f root/drop ]]; then states+=(HIDDEN GAMING); fi
+ for state in "${states[@]}"; do
   for _ in {1..300}; do
    grep -qs "Power down" console && exit 1
    if grep -qs "CROSS_$state" console; then
@@ -1701,6 +1732,9 @@ if [[ -f root/cross ]]; then
     fi
     case $state in
      READY)
+      if [[ -f root/drop ]]; then
+       echo "sendkey meta_l-g"; sleep .3; echo "sendkey meta_l-g"; sleep .3
+      fi
       for key in ctrl-alt-shift-right meta_l-shift-spc ctrl-alt-shift-left meta_l-shift-spc; do echo "sendkey $key"; sleep .3; done
       echo "mouse_move 50 50"; sleep .3; echo "sendkey a" ;;
      START|RIGHT|BACK)
@@ -2208,6 +2242,26 @@ if [[ -f "$root/gaming" ]]; then
 fi
 if [[ -f "$root/cross" ]]; then
  grep -q CROSS_DONE "$work/console"
+ captures=("$work"/{START,RIGHT,BACK,DROP}_{L,R}.ppm)
+ if [[ -f "$root/drop" ]]; then
+  captures+=("$work"/{HIDDEN,GAMING}_{L,R}.ppm)
+  perl -MJSON::PP -e '
+   my @states=map {decode_json($_)} grep {s/^DROP_STATE //} <>;
+   die "missing drop" unless @states==2;
+   my ($hidden,$shown)=@states;
+   my ($game)=grep {($_->{special}//"") eq "gaming"} @{$hidden->{workspaces}};
+   die "target" unless $game && $game->{windows}==1;
+   my $id=$hidden->{windows}[0]{id};
+   for my $s (@states) {
+    my $w=$s->{windows}[0];
+    die "placement" if exists $s->{workspace_drag} || $w->{id} ne $id || $w->{workspace}!=$game->{id};
+    die "focus" unless !!$w->{focused}==($s==$shown) && !!$w->{visible}==($s==$shown);
+   }
+   die "followed drop" if grep {$_->{workspace}==$game->{id}} @{$hidden->{outputs}};
+   die "activation" unless $shown->{outputs}[0]{workspace}==$game->{id};
+   print "DROP_IPC_OK\n";
+  ' "$work/console"
+ fi
  perl -MJSON::PP -e '
   my @states=map {decode_json($_)} grep {s/^DRAG_STATE //} <>;
   die "disconnect" unless @states && !@{$states[-1]{windows}} && !exists $states[-1]{workspace_drag};
@@ -2237,13 +2291,13 @@ if [[ -f "$root/cross" ]]; then
   local $/;
   my $rgb=<$fh>;
   my $expected="\0" x ($w*$h*3);
-  my ($x,$y,$side)=$file =~ /START_L/ ? (27,27,333) : $file =~ /RIGHT_R/ ? (757,501,267) :
+  my ($x,$y,$side)=$file =~ /GAMING_L/ ? (0,0,333) : $file =~ /START_L/ ? (27,27,333) : $file =~ /RIGHT_R/ ? (757,501,267) :
     $file =~ /BACK_L/ ? (0,0,333) : $file =~ /DROP_R/ ? (0,0,267) : (0,0,0);
   for my $row (0..$side-1) {
    substr($expected,(($y+$row)*$w+$x)*3,$side*3)="\x12\x34\x56" x $side;
   }
   die "crossing pixels $file" unless $expected eq $rgb;
- }' "$work"/{START,RIGHT,BACK,DROP}_{L,R}.ppm
+ }' "${captures[@]}"
  exit 0
 fi
 if [[ -f "$root/input-region" ]]; then

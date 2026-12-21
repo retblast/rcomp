@@ -21,11 +21,12 @@ struct Request {
 }
 
 #[derive(Deserialize, Serialize, Debug, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
 	Logout(Logout),
 	KeyboardLayout(crate::keyboard::Selection),
 	FocusWorkspace(Id),
+	DropWindow { serial: u64, workspace: Id },
 	FocusWindow(String),
 	CloseWindow(String),
 }
@@ -78,6 +79,15 @@ impl Request {
 			Command::Logout(Logout::Confirm) => {
 				app.logout_requested = true;
 				Status::Applied
+			}
+			Command::DropWindow { serial, workspace } => {
+				if !app.strip.ids().any(|id| id == *workspace) {
+					Status::UnknownWorkspace
+				} else if app.drop_window(*serial, *workspace) {
+					Status::Applied
+				} else {
+					Status::Unavailable
+				}
 			}
 			Command::FocusWorkspace(id) => match app.focus_workspace(*id) {
 				Err(FocusError::Unknown) => Status::UnknownWorkspace,
@@ -239,4 +249,33 @@ fn test_ipc_action_requires_one_target() {
 			format!(r#"{{"version":1,"generation":"a","action":7,"focus_window":"x"{extra}}}"#);
 		assert!(serde_json::from_str::<Request>(&request).is_err());
 	}
+}
+
+#[test]
+fn test_ipc_drop_requires_serial_and_workspace() -> Result<()> {
+	let command = Command::DropWindow {
+		serial: 9,
+		workspace: Id::from_raw(3),
+	};
+	let request = Request {
+		version: 1,
+		generation: "a".into(),
+		action: 8,
+		command,
+	};
+	let line = serde_json::to_string(&request)?;
+	assert_eq!(
+		serde_json::from_str::<Request>(&line)?.command,
+		request.command
+	);
+	for invalid in [
+		r#"{"serial":9}"#,
+		r#"{"workspace":3}"#,
+		r#"{"serial":9,"workspace":3,"extra":true}"#,
+	] {
+		let line =
+			format!(r#"{{"version":1,"generation":"a","action":8,"drop_window":{invalid}}}"#);
+		assert!(serde_json::from_str::<Request>(&line).is_err());
+	}
+	Ok(())
 }
