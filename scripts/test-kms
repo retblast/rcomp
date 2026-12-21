@@ -645,7 +645,10 @@ if test -f /lock; then
  grep -q 'SCREENCOPY_OK region 100x100' /run/sc_region
  timeout 12 scanout_probe --screencopy damage-lock 2>/run/sc_wait &
  waiting=$!
+ timeout 12 scanout_probe --screencopy dma-damage-lock 2>/run/dma_wait &
+ dma_waiting=$!
  wait_damage /run/sc_wait
+ wait_damage /run/dma_wait
  scanout_probe --lock ff00aa00 2>/run/lock &
  locker=$!
  for i in $(seq 1 60); do grep -qs LOCK_FRAME_DONE /run/lock && break; sleep .1; done
@@ -656,6 +659,8 @@ if test -f /lock; then
  grep -q '"action":82,"result":"unavailable"' /run/logout
  wait "$waiting" || { cat /run/sc_wait; exit 1; }
  grep 'DAMAGE_OK damage-lock' /run/sc_wait
+ wait "$dma_waiting" || { cat /run/dma_wait; exit 1; }
+ grep 'DMA_CAPTURE_OK damage-lock' /run/dma_wait
  echo LOCK_LOGOUT_REJECTED
  scanout_probe --screencopy locked 2>/run/sc_locked
  grep -q SCREENCOPY_LOCKED_FAILED /run/sc_locked
@@ -793,7 +798,7 @@ if test -f /software || test -f /capture; then
  for i in $(seq 1 60); do grep -qs CURSOR_FRAME_DONE /run/base && break; sleep .1; done
  grep -q CURSOR_FRAME_DONE /run/base || { cat /run/log; exit 1; }
  sleep .4
- for mode in cursor plain cursor-crop plain-crop; do
+ for mode in cursor plain cursor-crop plain-crop dma-cursor dma-plain dma-cursor-crop dma-plain-crop dma-invalid; do
   timeout 8 scanout_probe --screencopy "$mode"
  done
  if ! test -f /software; then

@@ -865,9 +865,13 @@ the locking client.
 
 Standalone sessions advertise `zwlr_screencopy_manager_v1` version 3. Clients
 can capture a full output or a logical region scaled and clamped to physical
-pixels. Buffers use `Xrgb8888` shared memory (or `Argb8888` on copy). RComp
-reads the active output framebuffer or direct-scanout DMA-BUF without adding a
-periodic timer.
+pixels. RComp offers XRGB8888 shared memory and accepts ARGB8888 SHM
+on copy. Version 3 also offers linear XRGB8888 DMA-BUF targets up to
+8192 × 8192. Use a single writable plane at offset zero with the advertised
+dimensions. The compositor validates both row spans and preserves padding.
+It brackets CPU writes with DMA-BUF synchronization and reports completion
+after the end operation. Direct scanout sources still use a CPU staging
+copy. This path has no periodic timer.
 
 Captures requested or copied while the session is locked fail immediately so
 hidden desktop pixels cannot leak. Both full and regional captures honor
@@ -879,8 +883,10 @@ the cursor footprint. This adds a GPU wait to those captures.
 Run `RCOMP_TEST_CAPTURE=1 scripts/test-kms` for the hardware cursor plane
 and `RCOMP_SOFTWARE_CURSOR=1 scripts/test-kms` for the fallback. Both
 compare every RGB pixel with and without a clipped crosshair in a full
-frame and a crop at 5/3 scale. The software test repeats the full captures
-after moving to the opposite corner.
+frame and a crop at 5/3 scale. They exercise SHM and exported virtio GPU
+buffers. The DMA-BUF tests verify row and allocation padding and reject
+a mismatched width without modifying the destination. The software test
+repeats the full SHM captures after moving to the opposite corner.
 
 Each manager tracks its last successful copy. A `copy_with_damage` request
 for the same region and cursor mode waits for a new presentation. Hardware
@@ -889,7 +895,7 @@ flip. Software cursor changes wait for the flip. Cursor-free captures ignore
 cursor-only changes. A pending flip delays reads until KMS presents the
 selected buffer. No capture timer runs. Damage is conservative across the
 output and covers the entire requested rectangle. Smaller damage rectangles
-and DMA-BUF capture targets remain open.
+and GPU-native capture copies remain open.
 
 The queue holds at most 64 requests. A lock, seat pause or lost output
 fails outstanding copies. Destroying a frame cancels its request. The two
@@ -899,8 +905,9 @@ should wake on motion. The other must receive the cleared output.
 
 `RCOMP_TEST_LOCK=1 scripts/test-kms` also verifies full-output capture
 (`1280×800`), logical region capture (`60×60` at 5/3 scale -> `100×100`),
-expected pixel content, cancellation of a pending damage request at lock,
-and rejection while locked.
+expected pixel content, cancellation of pending SHM and DMA-BUF captures
+at lock, and rejection while locked. The pending DMA-BUF must retain its
+sentinel bytes.
 
 ### Idle notifications
 

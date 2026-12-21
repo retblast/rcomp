@@ -16,14 +16,20 @@ pub const FORMAT: Format = Format {
 };
 
 pub fn supported(d: &Dmabuf) -> bool {
+	linear_layout(d) && d.map_plane(0, DmabufMappingMode::READ).is_ok()
+}
+
+pub fn linear_layout(d: &Dmabuf) -> bool {
 	d.format() == FORMAT
 		&& !d.y_inverted()
 		&& d.num_planes() == 1
 		&& d.offsets().next() == Some(0)
-		&& (1..=8192).contains(&d.width())
-		&& (1..=8192).contains(&d.height())
+		&& valid_size(d.width(), d.height())
 		&& d.strides().next().is_some_and(|s| s >= d.width() * 4)
-		&& d.map_plane(0, DmabufMappingMode::READ).is_ok()
+}
+
+pub fn valid_size(w: u32, h: u32) -> bool {
+	(1..=8192).contains(&w) && (1..=8192).contains(&h)
 }
 
 pub struct Frame {

@@ -169,7 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	}
 	if std::env::args().nth(1).as_deref() == Some("--screencopy") {
 		let mode = std::env::args().nth(2).unwrap_or_else(|| "full".into());
-		return screencopy::run(&mode);
+		return screencopy::run(&mode, &card);
 	}
 	if std::env::args().nth(1).as_deref() == Some("--inhibit") {
 		return idle::inhibit();

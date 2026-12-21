@@ -1,22 +1,21 @@
-//! wlr-screencopy-unstable-v1 support for standalone outputs (XRGB8888 SHM).
+//! wlr-screencopy-unstable-v1 support for standalone outputs (XRGB8888 SHM and DMA-BUF).
+mod target;
 use crate::server::App;
-use smithay::{
-	reexports::{
-		wayland_protocols_wlr::screencopy::v1::server::{
-			zwlr_screencopy_frame_v1::{self, Flags, ZwlrScreencopyFrameV1},
-			zwlr_screencopy_manager_v1::{self, ZwlrScreencopyManagerV1},
-		},
-		wayland_server::{
-			Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
-			protocol::{wl_buffer::WlBuffer, wl_output::WlOutput, wl_shm::Format},
-		},
+use smithay::reexports::{
+	wayland_protocols_wlr::screencopy::v1::server::{
+		zwlr_screencopy_frame_v1::{self, Flags, ZwlrScreencopyFrameV1},
+		zwlr_screencopy_manager_v1::{self, ZwlrScreencopyManagerV1},
 	},
-	wayland::shm::with_buffer_contents_mut,
+	wayland_server::{
+		Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+		protocol::{wl_buffer::WlBuffer, wl_output::WlOutput, wl_shm::Format},
+	},
 };
 use std::sync::{
 	Arc, Mutex,
 	atomic::{AtomicBool, Ordering},
 };
+pub use target::copy_region;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Region {
@@ -143,57 +142,6 @@ pub struct Screencopy {
 impl Screencopy {
 	pub fn init(dh: &DisplayHandle, standalone: bool) {
 		dh.create_global::<App, ZwlrScreencopyManagerV1, bool>(3, standalone);
-	}
-}
-
-/// Copy `region` from an XRGB8888 source buffer into a client SHM buffer.
-pub fn copy_region(
-	src: &[u8],
-	src_pitch: usize,
-	region: Region,
-	dst_buffer: &WlBuffer,
-	cursor: Option<&crate::scanout::Overlay>,
-) -> Result<(), &'static str> {
-	let row_bytes = region.w as usize * 4;
-	let result = with_buffer_contents_mut(dst_buffer, |ptr, pool_len, spec| {
-		if spec.format != Format::Xrgb8888 && spec.format != Format::Argb8888 {
-			return Err("unsupported screencopy format");
-		}
-		if spec.width != region.w as i32 || spec.height != region.h as i32 {
-			return Err("screencopy buffer size mismatch");
-		}
-		let dst_stride = spec.stride as usize;
-		if dst_stride < row_bytes {
-			return Err("screencopy buffer stride too small");
-		}
-		let offset = spec.offset as usize;
-		let needed = dst_stride
-			.checked_mul(region.h as usize - 1)
-			.and_then(|v| v.checked_add(row_bytes))
-			.and_then(|v| v.checked_add(offset))
-			.ok_or("screencopy buffer overflow")?;
-		if needed > pool_len {
-			return Err("screencopy buffer out of bounds");
-		}
-		// Safety: `pool_len` bounds checked above for every row written.
-		let dst = unsafe { std::slice::from_raw_parts_mut(ptr, pool_len) };
-		for row in 0..region.h as usize {
-			let s_off = (region.y as usize + row) * src_pitch + region.x as usize * 4;
-			let d_off = offset + row * dst_stride;
-			if s_off + row_bytes > src.len() {
-				return Err("source buffer too small");
-			}
-			let line = &mut dst[d_off..d_off + row_bytes];
-			line.copy_from_slice(&src[s_off..s_off + row_bytes]);
-			if let Some(layer) = cursor {
-				composite(line, region.x, region.y + row as u32, layer);
-			}
-		}
-		Ok(())
-	});
-	match result {
-		Ok(inner) => inner,
-		Err(_) => Err("screencopy buffer access failed"),
 	}
 }
 
@@ -355,6 +303,9 @@ impl Dispatch<ZwlrScreencopyManagerV1, History> for App {
 		);
 		frame.buffer(Format::Xrgb8888, region.w, region.h, region.w * 4);
 		if frame.version() >= 3 {
+			if crate::direct::valid_size(region.w, region.h) {
+				frame.linux_dmabuf(crate::direct::FORMAT.code as u32, region.w, region.h);
+			}
 			frame.buffer_done();
 		}
 	}
