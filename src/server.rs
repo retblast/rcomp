@@ -420,8 +420,11 @@ delegate_data_device!(App);
 impl App {
 	fn unmap(&mut self, surface: &WlSurface) {
 		self.popups_dismiss(surface);
+		self.floating.forget(
+			surface,
+			self.windows.get(surface).as_ref().map(|w| w.id.as_str()),
+		);
 		self.windows.unmap(surface);
-		self.floating.forget(surface);
 		self.fullscreen.retain(|s| s != surface);
 		let i = self.scene_index(surface);
 		let len = self.parked.len();

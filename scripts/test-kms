@@ -1000,6 +1000,8 @@ if test -f /cross; then
  echo change > /sys/class/drm/card0/uevent
  sleep 2
  WAYLAND_DEBUG=client scanout_probe ff123456 --drag 2>/run/a &
+ client=$!
+ rcomp --watch >/run/drags &
  sleep 1
  rcomp --snapshot >/run/before
  generation=$(sed -n 's/.*"generation":"\([^"]*\)".*/\1/p' /run/before)
@@ -1021,6 +1023,13 @@ if test -f /cross; then
  done
  test "$(grep -c 'wl_pointer.*button(.*, 272, 0)' /run/a)" = 2
  grep -q 'xdg_toplevel.*configure(768, 576,' /run/a
+ sleep .5
+ kill "$client"
+ for i in $(seq 1 50); do
+  tail -1 /run/drags | grep -Fq '"windows":[]' && break
+  sleep .1
+ done
+ sed 's/^/DRAG_STATE /' /run/drags
  echo CROSS_DONE
  sleep .5
  exit 0
@@ -1099,8 +1108,14 @@ if test -f /tiles; then
   for i in $(seq 1 80); do grep -q "wl_keyboard.*key(.*, $key, 1)" "$trace" && break; sleep .1; done
   grep -q "wl_keyboard.*key(.*, $key, 1)" "$trace"
   sleep .4
+  case "$stage" in
+   MOVE|RESIZE)
+    rcomp --snapshot | grep -o '"workspace_drag":{[^}]*}' >"/run/drag-$stage"
+    grep -q '"phase":"end"' "/run/drag-$stage" ;;
+  esac
   echo FLOAT_$stage
  done
+ cmp /run/drag-MOVE /run/drag-RESIZE
  grep -q 'xdg_toplevel.*configure(64, 48,' /run/a
  test "$(grep -c 'probe resizing=true' /run/a)" = 1
  test "$(grep -c 'probe resizing=false' /run/a)" = 1
@@ -2193,6 +2208,27 @@ if [[ -f "$root/gaming" ]]; then
 fi
 if [[ -f "$root/cross" ]]; then
  grep -q CROSS_DONE "$work/console"
+ perl -MJSON::PP -e '
+  my @states=map {decode_json($_)} grep {s/^DRAG_STATE //} <>;
+  die "disconnect" unless @states && !@{$states[-1]{windows}} && !exists $states[-1]{workspace_drag};
+  my @changes;
+  for my $state (@states) {
+   my $drag=$state->{workspace_drag} or next;
+   die "window identity" unless $drag->{window} eq $state->{windows}[0]{id};
+   next if @changes && $changes[-1]{serial}==$drag->{serial} && $changes[-1]{phase} eq $drag->{phase};
+   push @changes,$drag;
+  }
+  die "drag count" unless @changes==4;
+  for my $i (0,2) {
+   my ($start,$end)=@changes[$i,$i+1];
+   die "start" unless $start->{phase} eq "begin" && !exists $start->{position};
+   die "end" unless $end->{phase} eq "end" && $end->{serial}==$start->{serial} && $end->{window} eq $start->{window};
+   my ($x,$y)=@{$end->{position}};
+   die "drop coordinates $x $y" unless $i ? ($x==1535 && $y==575) : ($x==0 && $y==0);
+  }
+  die "serial reuse" if $changes[0]{serial}==$changes[2]{serial};
+  print "DRAG_IPC_OK\n";
+ ' "$work/console"
  perl -e '
  for my $file (@ARGV) {
   open my $fh, "<", $file or die $!;

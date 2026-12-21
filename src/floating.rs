@@ -15,9 +15,29 @@ use smithay::{
 	},
 	utils::Serial,
 };
+use std::rc::Rc;
+
+// A terminal snapshot lets a watcher match a release to the move it saw.
+// A cancellation removes the record without publishing pointer coordinates.
+#[derive(Clone, PartialEq, serde::Serialize)]
+pub struct WorkspaceDrag {
+	serial: u64,
+	window: String,
+	#[serde(flatten)]
+	phase: Phase,
+}
+
+#[derive(Clone, PartialEq, serde::Serialize)]
+#[serde(tag = "phase", rename_all = "lowercase")]
+enum Phase {
+	Begin,
+	End { position: (f64, f64) },
+}
 
 #[derive(Default)]
 pub struct Floating {
+	serial: u64,
+	pub workspace_drag: Option<Rc<WorkspaceDrag>>,
 	windows: Vec<(WlSurface, Rect)>,
 	drag: Option<Drag>,
 }
@@ -94,7 +114,17 @@ impl Floating {
 	pub fn dragging(&self) -> bool {
 		self.drag.is_some()
 	}
-	pub fn forget(&mut self, surface: &WlSurface) {
+	pub fn forget(&mut self, surface: &WlSurface, window: Option<&str>) {
+		if self.drag.as_ref().is_some_and(|d| d.surface == *surface) {
+			self.drag = None;
+		}
+		if self
+			.workspace_drag
+			.as_ref()
+			.is_some_and(|d| Some(d.window.as_str()) == window)
+		{
+			self.workspace_drag = None;
+		}
 		self.windows.retain(|(s, _)| s != surface);
 	}
 	pub fn remember(
@@ -185,6 +215,7 @@ impl App {
 		self.refresh_pointer();
 	}
 	pub fn cancel_drag(&mut self) {
+		self.floating.workspace_drag = None;
 		if let Some(drag) = self.floating.drag.take()
 			&& drag.edge != Edge::None
 		{
@@ -244,6 +275,13 @@ impl App {
 		drag.rect.y -= work.y;
 		if drag.edge != Edge::None {
 			self.resizing(&drag.surface, true);
+		} else if let Some(window) = self.windows.get(&drag.surface) {
+			self.floating.serial = self.floating.serial.wrapping_add(1);
+			self.floating.workspace_drag = Some(Rc::new(WorkspaceDrag {
+				serial: self.floating.serial,
+				window: window.id.clone(),
+				phase: Phase::Begin,
+			}));
 		}
 		self.floating.drag = Some(drag);
 	}
@@ -253,12 +291,16 @@ impl App {
 				if drag.edge != Edge::None {
 					self.resizing(&drag.surface, false);
 				} else {
+					let position = self.pointer_position();
 					self.cross_output(
 						&drag.surface,
 						self.scene_index(&drag.surface),
-						self.pointer_position().0,
+						position.0,
 						true,
 					);
+					if let Some(event) = &mut self.floating.workspace_drag {
+						Rc::make_mut(event).phase = Phase::End { position };
+					}
 				}
 				self.refresh_pointer();
 				return !drag.client;

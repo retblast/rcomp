@@ -16,7 +16,7 @@ use std::{collections::HashMap, rc::Rc};
 
 #[derive(Serialize, PartialEq)]
 pub struct Metadata {
-	id: String,
+	pub(crate) id: String,
 	title: String,
 	app_id: String,
 }

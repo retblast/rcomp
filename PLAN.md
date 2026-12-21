@@ -686,7 +686,8 @@ RComp reads the first setting available in this order.
 After startup a worker watches directory entries with inotify. It reads
 regular files up to 1 MiB and retains the last valid value on a parse error.
 Removing a file clears its setting. Each swipe release reads the latest
-value without waiting for disk access. Shell drag events remain open.
+value without waiting for disk access. Three-finger navigation does not
+start a window drag.
 
 Standalone RComp publishes the Meniscus appearance contract on the session
 bus without RShell. The service and interface are `org.meniscus.Appearance1`.
@@ -823,7 +824,9 @@ on the original output.
 Run `RCOMP_TEST_CROSS=1 scripts/test-kms` to check a continuous round trip
 between outputs at 5/3 and 4/3 scale and a drop onto a tiled workspace.
 The test checks both displays, scale changes, keyboard focus and button
-release. Shell drag events remain open.
+release. The IPC watcher checks two move serials, one stable window ID,
+both drop positions and cleanup on disconnect. The tiled suites check that
+a resize leaves the last move record unchanged.
 
 ### Standalone layer surfaces
 
@@ -959,6 +962,21 @@ the strip compacts. Each workspace includes its window count and floating
 mode. Outputs report their connector name, navigation focus, logical origin
 and dimensions, scale in units of 1/120, visible workspace ID and output-local
 work area. A headless session reports an empty output list.
+
+A floating window move adds `workspace_drag` to the snapshot. Both
+Super+left drag and an accepted XDG move request use the same fields.
+
+- `phase: "begin"` identifies the window by its opaque `window` ID and
+  the move by its session-local `serial`. These stay fixed across outputs.
+- `phase: "end"` adds `position: [x, y]` in global logical coordinates.
+  Process a drop once, only after observing the matching begin in this
+  session. Ignore an end in the first snapshot after reconnecting.
+- The last result stays in subsequent snapshots until another move,
+  unmap of the dragged window, lock, seat suspension or output rearrangement.
+  If the record disappears during a move, dismiss the pane without a drop.
+  The stream can coalesce intermediate states within one event loop turn.
+
+RShell still needs to consume this field in its native adapter.
 
 The compositor polls up to 32 subscribers with the seat and display. It does
 not start a periodic timer. The session test counts connected endpoints

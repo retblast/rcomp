@@ -42,6 +42,8 @@ struct Window {
 }
 #[derive(Serialize, PartialEq)]
 struct State {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	workspace_drag: Option<std::rc::Rc<crate::floating::WorkspaceDrag>>,
 	keyboard_layout: Option<&'static str>,
 	keyboard_layouts: [&'static str; 2],
 	windows: Vec<Window>,
@@ -123,6 +125,7 @@ impl State {
 			})
 			.collect();
 		Self {
+			workspace_drag: app.floating.workspace_drag.clone(),
 			keyboard_layout,
 			keyboard_layouts: crate::keyboard::CODES,
 			windows,

@@ -409,6 +409,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				match change {
 					SessionEvent::PauseSession if active => {
 						active = false;
+						app.cancel_drag();
 						app.swipe.cancel();
 						input.suspend();
 						crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;

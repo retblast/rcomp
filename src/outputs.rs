@@ -156,6 +156,7 @@ impl App {
 		)
 	}
 	pub fn arrange(&mut self, mut modes: Vec<(String, Mode, Scale)>) {
+		self.cancel_drag();
 		self.swipe.cancel();
 		if modes.is_empty() {
 			if self.scenes[0].output.current_mode().is_none() {
