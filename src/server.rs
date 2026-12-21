@@ -900,7 +900,7 @@ impl App {
 	}
 	pub fn start_rshell(&self) {
 		let shell = std::env::var_os("RCOMP_SHELL").unwrap_or_else(|| "rshell".into());
-		self.shortcuts.launch(shell, &[]);
+		self.shortcuts.launch_shell(shell);
 	}
 
 	fn perform(&mut self, action: crate::shortcuts::Action) {

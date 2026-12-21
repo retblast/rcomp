@@ -1,4 +1,5 @@
 //! Match evdev keys before forwarding them to the focused surface.
+mod recovery;
 use smithay::input::keyboard::ModifiersState;
 use std::{
 	collections::HashSet,
@@ -91,6 +92,18 @@ impl Shortcuts {
 	}
 
 	pub fn launch(&self, program: OsString, args: &[&str]) {
+		self.spawn(program, args, false);
+	}
+
+	pub fn launch_shell(&self, program: OsString) {
+		self.spawn(
+			program,
+			&[],
+			std::env::var_os("RCOMP_RESTART_SHELL").as_deref() == Some(std::ffi::OsStr::new("1")),
+		);
+	}
+
+	fn spawn(&self, program: OsString, args: &[&str], supervise: bool) {
 		let mut command = Command::new(&program);
 		command
 			.args(args)
@@ -104,10 +117,17 @@ impl Shortcuts {
 		// Spawn and reap outside the compositor thread. No periodic child polling.
 		if let Err(error) = std::thread::Builder::new()
 			.name("app-launch".into())
-			.spawn(move || match command.status() {
-				Ok(status) if !status.success() => eprintln!("{program:?} exited with {status}"),
-				Err(error) => eprintln!("Cannot launch {program:?}: {error}"),
-				_ => {}
+			.spawn(move || {
+				if supervise {
+					return recovery::supervise(command);
+				}
+				match command.status() {
+					Ok(status) if !status.success() => {
+						eprintln!("{program:?} exited with {status}")
+					}
+					Err(error) => eprintln!("Cannot launch {program:?}: {error}"),
+					_ => {}
+				}
 			}) {
 			eprintln!("Cannot start application worker: {error}");
 		}

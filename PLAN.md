@@ -219,7 +219,10 @@ RTerm build. Another RTerm 0.1.0 package started a process without mapping
 a window. Check the exact package with `scripts/test-terminal "$RTERM_PACKAGE/bin/rterm"`
 before the VM run. The guest opens the RShell launcher, searches for rterm
 and activates its installed desktop entry. It checks that the new window
-has a different ID. Ctrl+Alt+Right must hide it on another workspace.
+has a different ID. The guest kills RShell and requires a new shell PID,
+a working command socket and a restored bar. The terminal PID, focused
+window and session generation must survive. Ctrl+Alt+Right then switches
+to another workspace and hides the terminal.
 Clicking the first RShell workspace button must restore the original
 workspace and the same focused window. The guest then logs out over IPC
 and signs in again on tty1. It checks that the previous RComp, RShell
@@ -446,9 +449,17 @@ Hardware controls still require a complete session.
 Pass `--rshell` after the DRM device to launch `rshell` from PATH once
 the first display is active. Set `RCOMP_SHELL` to override the initial
 executable. Launcher shortcuts still use `rshell` from PATH. This also
-works if the session starts without a connected display. The shell uses RComp's Wayland socket. A shell exit
-leaves the compositor and application clients running. RComp does not
-restart the shell automatically.
+works if the session starts without a connected display. The shell uses
+RComp's Wayland socket. A shell exit leaves the compositor and application
+clients running.
+
+The NixOS launcher sets `RCOMP_RESTART_SHELL=1`. For a manual launch,
+set this variable to opt in. After an unsuccessful exit, the shell worker
+retries after 1, 2 and 4 seconds. A run of at least 60 seconds resets the
+retry limit. The worker blocks on child exit without polling. It stops on
+a launch or wait error, a clean exit, SIGINT, SIGHUP or SIGTERM. This lets
+`rshell --replace` take over without a competing restart. A replacement
+started outside RComp is responsible for its own recovery.
 
 Run `RCOMP_TEST_SHELL_START=1 scripts/test-kms` with the layer harness
 dependencies, `dbus-daemon` and `dbus-send`. The VM starts a private

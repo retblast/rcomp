@@ -34,6 +34,7 @@ let
   launcher = pkgs.writeShellScriptBin "rcomp-session" ''
     export PATH="${lib.makeBinPath programs}:$PATH"
     export RCOMP_SHELL="${sessionShell}"
+    export RCOMP_RESTART_SHELL=1
     export RCOMP_TERMINAL="${cfg.terminalPackage}/bin/rterm"
     export XDG_CURRENT_DESKTOP=rcomp
     export XDG_SESSION_TYPE=wayland

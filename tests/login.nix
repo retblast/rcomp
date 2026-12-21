@@ -170,6 +170,22 @@ pkgs.testers.runNixOSTest {
         assert launched["app_id"] == "rterm" and launched["focused"] and launched["visible"]
         assert launched["id"] != terminal["id"]
 
+        # Crash only the guest shell. Its launched terminal must outlive it.
+        shell_pid = "pgrep -u alice -x 'rshell|[.]rshell-wrapped'"
+        terminal_pid = "pgrep -u alice -x 'rterm|[.]rterm-wrapped'"
+        old_shell, = machine.succeed(shell_pid).split()
+        client, = machine.succeed(terminal_pid).split()
+        machine.succeed(f"kill -KILL {int(old_shell)}")
+        machine.wait_until_succeeds(f"test ! -d /proc/{int(old_shell)}", timeout=deadline)
+        machine.wait_until_succeeds(user + "rshell ping | grep -x pong", timeout=deadline)
+        machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"work_area\":{\"x\":0,\"y\":36,'", timeout=deadline)
+        new_shell, = machine.succeed(shell_pid).split()
+        assert new_shell != old_shell
+        assert machine.succeed(terminal_pid).split() == [client]
+        recovered = json.loads(machine.succeed(user + "rcomp --snapshot"))
+        assert recovered["generation"] == state["generation"]
+        assert recovered["windows"] == [launched]
+
         # Navigate from the compositor, then return through the first bar button.
         machine.send_key("ctrl-alt-right")
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"number\":2'", timeout=deadline)
