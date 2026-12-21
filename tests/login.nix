@@ -64,6 +64,7 @@ pkgs.testers.runNixOSTest {
         enable = true;
         inherit shellPackage terminalPackage;
         idleLockSeconds = 20;
+        displayOffSeconds = 25;
       };
       users.users.alice = {
         isNormalUser = true;
@@ -151,10 +152,16 @@ pkgs.testers.runNixOSTest {
               machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"windows\":[]'", timeout=deadline)
     ''}
 
-    def unlock(generation: str, workspace: int, wait: timedelta) -> None:
+    def unlock(generation: str, workspace: int, wait: timedelta, check_power: bool = False) -> None:
         probe = user + f"rcomp --focus-workspace {generation} {workspace} 87"
         machine.wait_until_succeeds("pgrep -u alice -x 'swaylock|[.]swaylock-wrapp'", timeout=wait)
-        machine.wait_until_succeeds(f'if reply=$({probe}); then exit 1; fi; grep -w unavailable <<< "$reply"', timeout=deadline)
+        rejected = f'if reply=$({probe}); then exit 1; fi; grep -w unavailable <<< "$reply"'
+        machine.wait_until_succeeds(rejected, timeout=deadline)
+        if check_power:
+            machine.wait_until_succeeds("grep -qx Off /sys/class/drm/card*-*/dpms", timeout=deadline)
+            machine.send_key("left")
+            machine.wait_until_succeeds("grep -qx On /sys/class/drm/card*-*/dpms", timeout=deadline)
+            machine.succeed(rejected)
         machine.send_chars("guest\n")
         machine.wait_until_succeeds(probe + " | grep -w applied", timeout=deadline)
         machine.wait_until_succeeds("! pgrep -u alice -x 'swaylock|[.]swaylock-wrapp'", timeout=deadline)
@@ -272,7 +279,7 @@ pkgs.testers.runNixOSTest {
         assert status != 0 and json.loads(reply)["result"] == "stale_session"
         assert json.loads(machine.succeed(user + "rcomp --snapshot"))["generation"] == fresh["generation"]
         # Wait for the second session to lock itself without a shortcut.
-        unlock(fresh["generation"], fresh["outputs"][0]["workspace"], deadline)
+        unlock(fresh["generation"], fresh["outputs"][0]["workspace"], deadline, check_power=True)
     finally:
         ${pkgs.lib.optionalString screencast "print(machine.execute('cat /tmp/portal-*-*')[1])"}
         print(machine.execute("ps -u alice -o pid,comm")[1])

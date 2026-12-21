@@ -35,6 +35,7 @@ let
     export PATH="${lib.makeBinPath programs}:$PATH"
     export RCOMP_SHELL="${sessionShell}"
     export RCOMP_RESTART_SHELL=1
+    export RCOMP_DPMS_MS="''${RCOMP_DPMS_MS:-${toString (cfg.displayOffSeconds * 1000)}}"
     export RCOMP_TERMINAL="${cfg.terminalPackage}/bin/rterm"
     export XDG_CURRENT_DESKTOP=rcomp
     export XDG_SESSION_TYPE=wayland
@@ -73,6 +74,11 @@ in
       type = lib.types.ints.positive;
       default = 300;
       description = "Seconds of inactivity before the RComp session locks.";
+    };
+    displayOffSeconds = lib.mkOption {
+      type = lib.types.ints.between 0 4294967; # The compositor takes u32 milliseconds.
+      default = 600;
+      description = "Seconds of inactivity before locked displays power off. Zero disables display power-off. RCOMP_DPMS_MS overrides this value.";
     };
     drmDevice = lib.mkOption {
       type = lib.types.either (lib.types.enum [ "auto" ]) (lib.types.strMatching "/dev/dri/.+");

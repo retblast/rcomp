@@ -40,6 +40,7 @@ let
     test "$XDG_SESSION_TYPE" = wayland
     test -x "$RCOMP_SHELL"
     test "$RCOMP_RESTART_SHELL" = 1
+    test "$RCOMP_DPMS_MS" = "$EXPECTED_DPMS"
     test "$RCOMP_TERMINAL" = ${terminal}/bin/rterm
     test "$(command -v rshell)" = ${shell}/bin/rshell
     test "$(command -v rterm)" = ${terminal}/bin/rterm
@@ -60,7 +61,7 @@ let
   };
   disabled = evaluate { };
   enabled = evaluate settings;
-  custom = evaluate (settings // { drmDevice = "/dev/dri/by-path/test card"; });
+  custom = evaluate (settings // { drmDevice = "/dev/dri/by-path/test card"; displayOffSeconds = 0; });
   session =
     config:
     "${config.services.displayManager.sessionData.desktops}/share/wayland-sessions/rcomp.desktop";
@@ -87,9 +88,10 @@ pkgs.runCommand "rcomp-session-test"
       desktop-file-validate "$1"
       launcher=$(sed -n 's/^Exec=//p' "$1")
       test -x "$launcher"
-      env -i PATH=/no-host-tools EXPECTED_CARD="$2" "$launcher" | grep -x session-ok
+      env -i PATH=/no-host-tools EXPECTED_CARD="$2" EXPECTED_DPMS="$3" "''${@:4}" "$launcher" | grep -x session-ok
     }
-    check_session ${session enabled} auto
-    check_session ${session custom} '/dev/dri/by-path/test card'
+    check_session ${session enabled} auto 600000
+    check_session ${session enabled} auto 750 RCOMP_DPMS_MS=750
+    check_session ${session custom} '/dev/dri/by-path/test card' 0
     touch "$out"
   ''

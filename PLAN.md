@@ -1123,7 +1123,9 @@ the active seat0 session. Each request must start a locker within eight
 seconds. Both tests check that RComp rejects workspace commands while
 locked and restores terminal focus after PAM authentication. They check
 that the idle service process exits on logout. The second login needs an
-active idle service, an automatic lock and another authenticated unlock.
+active idle service and an automatic lock. Both tests set the display
+power timeout to 25 seconds. They check that the DRM connector turns
+off, wakes on input and still rejects workspace commands until unlock.
 Hardware fingerprint authentication and suspend still need separate checks.
 
 Standalone sessions advertise `ext-session-lock-v1`. When a client requests a
@@ -1242,8 +1244,10 @@ Success prints `VIDEO_RESTORED`.
 
 After 600 seconds of inactivity, standalone RComp turns off the DRM
 connectors once the session lock is confirmed. The delay starts at the
-last input or the end of inhibition. Set `RCOMP_DPMS_MS` to a millisecond
-delay or `0` to disable display sleep. The session idle service owns automatic lock
+last input or the end of inhibition. Set `programs.rcomp.displayOffSeconds`
+to change the delay in the NixOS session. A nonempty `RCOMP_DPMS_MS`
+overrides that setting in milliseconds. Set either value to `0` to disable
+display sleep. The session idle service owns automatic lock
 requests. RComp does not suspend the machine.
 
 The seat poll uses a single deadline. Each output waits for its pending
