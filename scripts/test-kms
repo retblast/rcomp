@@ -741,6 +741,31 @@ if test -f /lock; then
  grep -q '^RELATIVE .* 12 8$' /run/app
  test "$(grep -c 'wl_pointer.*motion(' /run/app || true)" = "$motions"
  echo POINTER_LOCK_OK
+ for i in $(seq 1 60); do
+  grep -q 'wl_pointer.*leave(' /run/app && grep -q '^POINTER_UNLOCKED' /run/app && break
+  sleep .1
+ done
+ grep -q 'wl_pointer.*leave(' /run/app
+ test "$(grep -c '^POINTER_UNLOCKED' /run/app)" = 1
+ echo CAPTURE_AWAY
+ for i in $(seq 1 60); do [ "$(grep -c '^POINTER_LOCKED' /run/app)" = 2 ] && break; sleep .1; done
+ test "$(grep -c '^POINTER_LOCKED' /run/app)" = 2
+ # The hidden application must receive neither kind of motion. Its next
+ # enter must reflect the new pointer position on the empty workspace.
+ awk '
+  /wl_pointer.*leave[(]/ { away = 1 }
+  away && /wl_pointer.*motion[(]/ { exit 1 }
+  away && /wl_pointer.*enter[(]/ { returned = 1; away = 0 }
+  END { if (!returned || away) exit 1 }
+ ' /run/app
+ test "$(grep -c '^RELATIVE ' /run/app)" = 1
+ grep 'wl_pointer.*enter(' /run/app | tail -1 | grep -Eq ', [1-9][0-9]*[.][0-9]+, [1-9][0-9]*[.][0-9]+[)]'
+ motions=$(grep -c 'wl_pointer.*motion(' /run/app || true)
+ echo CAPTURE_BACK
+ for i in $(seq 1 60); do grep -q '^RELATIVE .* 13 9$' /run/app && break; sleep .1; done
+ grep -q '^RELATIVE .* 13 9$' /run/app
+ test "$(grep -c 'wl_pointer.*motion(' /run/app || true)" = "$motions"
+ echo PERSISTENT_CAPTURE_OK
  scanout_probe --screencopy full 2>/run/sc_full
  grep -q 'SCREENCOPY_OK full 1280x800' /run/sc_full
  scanout_probe --screencopy region 2>/run/sc_region
@@ -769,16 +794,16 @@ if test -f /lock; then
  scanout_probe --lock second 2>/run/second_lock
  grep -q LOCK_FINISHED /run/second_lock
  sleep .5
- grep -q '^POINTER_UNLOCKED' /run/app
- test "$(grep -c '^RELATIVE ' /run/app)" = 1
+ test "$(grep -c '^POINTER_UNLOCKED' /run/app)" = 2
+ test "$(grep -c '^RELATIVE ' /run/app)" = 2
  lights=$(grep -c 'cursor_light(' /run/app || true)
  echo LOCK_ACTIVE
  for i in $(seq 1 60); do grep -qs 'LOCK_KEY 30 Pressed' /run/lock && break; sleep .1; done
  grep -q 'LOCK_KEY 30 Pressed' /run/lock
  if grep -q 'wl_keyboard.*key(.*, 30, ' /run/app; then exit 1; fi
  test "$(grep -c 'cursor_light(' /run/app || true)" = "$lights"
- grep -q '^POINTER_UNLOCKED' /run/app
- test "$(grep -c '^RELATIVE ' /run/app)" = 1
+ test "$(grep -c '^POINTER_UNLOCKED' /run/app)" = 2
+ test "$(grep -c '^RELATIVE ' /run/app)" = 2
  touch /run/unlock
  wait "$locker"
  grep -q LOCK_UNLOCKED /run/lock
@@ -792,8 +817,8 @@ if test -f /lock; then
  test "$(grep -c 'cursor_light(' /run/app)" -gt "$lights"
  # The pointer reaches the corner early. All remaining deltas must still arrive.
  awk '
-  /^POINTER_UNLOCKED/ { released = 1 }
-  released && /^RELATIVE / {
+  /^POINTER_UNLOCKED/ { released++ }
+  released == 2 && /^RELATIVE / {
    if ($2 <= 0 || $2 < previous) exit 1
    previous = $2
    if (++n <= 15) {
@@ -1369,13 +1394,16 @@ if [[ -f root/toplevel_popup ]]; then
  exit 0
 fi
 if [[ -f root/lock ]]; then
- for state in LOCK_APP LOCK_ACTIVE LOCK_RESTORED CONFINE_READY LOCK_BLANK; do
+ for state in LOCK_APP POINTER_LOCK_OK CAPTURE_AWAY CAPTURE_BACK LOCK_ACTIVE LOCK_RESTORED CONFINE_READY LOCK_BLANK; do
   for _ in {1..200}; do
    grep -qs "Power down" console && exit 1
    if grep -qs "$state" console; then
     echo "screendump $state.ppm"
     case "$state" in
      LOCK_APP) sleep .2; echo 'mouse_move 12 8' ;;
+     POINTER_LOCK_OK) echo 'sendkey ctrl-alt-right' ;;
+     CAPTURE_AWAY) sleep .3; echo 'mouse_move 20 10'; sleep .2; echo 'sendkey ctrl-alt-left' ;;
+     CAPTURE_BACK) sleep .3; echo 'mouse_move 13 9' ;;
      CONFINE_READY) sleep .2; echo 'mouse_move 100 100' ;;
      LOCK_ACTIVE) sleep .2; echo 'mouse_move 40 30'; sleep .3; echo "sendkey a" ;;
      LOCK_RESTORED)

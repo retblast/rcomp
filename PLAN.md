@@ -438,12 +438,16 @@ motion inside the surface and the requested region. RComp releases capture
 on keyboard focus loss, desktop lock or a compositor drag. It keeps the
 last cursor position on release and ignores optional position hints.
 
-The lock VM requests a one-shot pointer lock before the window maps.
+The lock VM requests a persistent pointer lock before the window maps.
 It checks that a 12 × 8 mouse movement sends relative motion without an
-absolute update. After desktop unlock the client confines the pointer to
-64 × 64 logical pixels. The test checks both coordinates at the lower
-right edge and requires release on the next desktop lock. Persistent
-capture across workspace changes still needs a client test.
+absolute update. Switching to an empty workspace releases the pointer.
+The hidden client must receive neither absolute nor relative motion.
+On return, the pointer enters at the new position and the same constraint
+activates again. A 13 × 9 movement must send only relative motion.
+Locking the desktop releases capture again. After desktop unlock the
+client requests one-shot confinement to 64 × 64 logical pixels. The test
+checks both coordinates at the lower right edge and requires release on
+the next desktop lock.
 
 The VM uses seatd on VT1. Ctrl+Alt+F1 through F12 request a session change
 from the standalone backend. The test switches to VT2, sends a key while

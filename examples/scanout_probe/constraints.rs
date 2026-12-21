@@ -15,8 +15,14 @@ pub struct Probe {
 }
 impl Probe {
 	pub fn lock(&self, q: &QueueHandle<State>) {
-		self.manager
-			.lock_pointer(&self.surface, &self.pointer, None, Lifetime::Oneshot, q, ());
+		self.manager.lock_pointer(
+			&self.surface,
+			&self.pointer,
+			None,
+			Lifetime::Persistent,
+			q,
+			(),
+		);
 	}
 	pub fn confine(&self, q: &QueueHandle<State>) {
 		let region = self.compositor.create_region(q, ());
@@ -34,7 +40,7 @@ impl Probe {
 }
 impl Dispatch<Locked, ()> for State {
 	fn event(
-		_: &mut Self,
+		state: &mut Self,
 		obj: &Locked,
 		event: locked::Event,
 		_: &(),
@@ -44,7 +50,10 @@ impl Dispatch<Locked, ()> for State {
 		match event {
 			locked::Event::Locked => eprintln!("POINTER_LOCKED"),
 			locked::Event::Unlocked => {
-				obj.destroy();
+				state.pointer_releases += 1;
+				if state.pointer_releases == 2 {
+					obj.destroy();
+				}
 				eprintln!("POINTER_UNLOCKED");
 			}
 			_ => {}

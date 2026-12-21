@@ -54,6 +54,7 @@ impl Device for Card {}
 #[derive(Default)]
 struct State {
 	constraints: Option<constraints::Probe>,
+	pointer_releases: u32,
 	managed: Vec<management::Window>,
 	rename: Option<xdg_toplevel::XdgToplevel>,
 	drag: Option<(wl_seat::WlSeat, xdg_toplevel::XdgToplevel)>,
