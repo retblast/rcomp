@@ -63,10 +63,12 @@ pkgs.testers.runNixOSTest {
       programs.rcomp = {
         enable = true;
         inherit shellPackage terminalPackage;
-        idleLockSeconds = 20;
-        displayOffSeconds = 25;
+        idleLockSeconds = 30;
+        displayOffSeconds = 35;
       };
       security.polkit.adminIdentities = [ "unix-user:alice" ];
+      environment.sessionVariables.VK_DRIVER_FILES =
+        "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
       users.users.alice = {
         isNormalUser = true;
         uid = 1000;
@@ -161,6 +163,10 @@ pkgs.testers.runNixOSTest {
         command = f"${pkgs.polkit}/bin/pkcheck --process {pid},{start},1000 --allow-user-interaction --action-id org.freedesktop.policykit.exec"
         machine.succeed(f"({command} && echo 0 || echo $?) >/run/auth-result 2>/run/auth-log </dev/null &")
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -i polkit", timeout=deadline)
+        machine.wait_until_succeeds(
+            user + "rcomp --snapshot | grep -i polkit | grep -F '\"focused\":true'",
+            timeout=deadline,
+        )
         prompt, = json.loads(machine.succeed(user + "rcomp --snapshot"))["windows"]
         assert prompt["focused"] and prompt["visible"]
         if approve:
@@ -168,7 +174,7 @@ pkgs.testers.runNixOSTest {
         else:
             machine.send_key("esc")
         machine.wait_until_succeeds("test -s /run/auth-result", timeout=deadline)
-        result = int(machine.succeed("cat /run/auth-result"))
+        result = int(machine.succeed("cat /run/auth-result").splitlines()[-1])
         assert result == (0 if approve else 1), machine.execute("cat /run/auth-log")
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"windows\":[]'", timeout=deadline)
 
