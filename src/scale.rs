@@ -9,6 +9,48 @@ use smithay::{
 	},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayProfile {
+	CrtHdmi,
+	Panel,
+	Other,
+}
+
+impl DisplayProfile {
+	pub fn default_scale(self) -> Scale {
+		match self {
+			Self::CrtHdmi => Scale(200),
+			Self::Panel => Scale(160),
+			Self::Other => Scale::ONE,
+		}
+	}
+
+	pub fn detect(panel: bool, edid: &[u8]) -> Self {
+		if panel {
+			return Self::Panel;
+		}
+		let Some(block) = edid.get(..128) else {
+			return Self::Other;
+		};
+		let vendor = u16::from_be_bytes([block[8], block[9]]);
+		let crt = (3 << 10) | (18 << 5) | 20;
+		if block[..8] == [0, 255, 255, 255, 255, 255, 255, 0]
+			&& block.iter().fold(0u8, |a, b| a.wrapping_add(*b)) == 0
+			&& vendor == crt
+			&& block[54..126].as_chunks::<18>().0.iter().any(|d| {
+				d[..5] == [0, 0, 0, 0xfc, 0]
+					&& d[5..]
+						.split(|b| *b == 10)
+						.next()
+						.is_some_and(|s| s.trim_ascii_end() == b"HDMI")
+			}) {
+			Self::CrtHdmi
+		} else {
+			Self::Other
+		}
+	}
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scale(pub u32);
 impl Scale {
@@ -29,30 +71,6 @@ impl Scale {
 	}
 	pub fn logical(self, n: u32) -> i32 {
 		((n * 120 + self.0 / 2) / self.0) as i32
-	}
-	pub fn profile(panel: bool, edid: &[u8]) -> Self {
-		if panel {
-			return Self(160);
-		}
-		let Some(block) = edid.get(..128) else {
-			return Self::ONE;
-		};
-		let vendor = u16::from_be_bytes([block[8], block[9]]);
-		let crt = (3 << 10) | (18 << 5) | 20;
-		if block[..8] == [0, 255, 255, 255, 255, 255, 255, 0]
-			&& block.iter().fold(0u8, |a, b| a.wrapping_add(*b)) == 0
-			&& vendor == crt
-			&& block[54..126].as_chunks::<18>().0.iter().any(|d| {
-				d[..5] == [0, 0, 0, 0xfc, 0]
-					&& d[5..]
-						.split(|b| *b == 10)
-						.next()
-						.is_some_and(|s| s.trim_ascii_end() == b"HDMI")
-			}) {
-			Self(200)
-		} else {
-			Self::ONE
-		}
 	}
 	pub fn notify(self, surface: &WlSurface) {
 		with_states(surface, |s| {
@@ -133,7 +151,7 @@ impl crate::outputs::Scene {
 }
 #[test]
 fn test_scale_display_profiles() {
-	let panel = Scale::profile(true, &[]);
+	let panel = DisplayProfile::detect(true, &[]).default_scale();
 	assert_eq!((panel.logical(1920), panel.logical(1200)), (1440, 900));
 	let mut block = [0u8; 128];
 	block[..8].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 0]);
@@ -141,12 +159,18 @@ fn test_scale_display_profiles() {
 	block[57] = 0xfc;
 	block[59..64].copy_from_slice(b"HDMI\n");
 	block[127] = block.iter().fold(0u8, |n, b| n.wrapping_sub(*b));
-	let external = Scale::profile(false, &block);
+	let profile = DisplayProfile::detect(false, &block);
+	assert_eq!(profile, DisplayProfile::CrtHdmi);
+	let external = profile.default_scale();
 	assert_eq!(
 		(external.logical(2560), external.logical(1600)),
 		(1536, 960)
 	);
+	block[127] ^= 1;
+	assert_eq!(DisplayProfile::detect(false, &block), DisplayProfile::Other);
 	block[59] = b'X';
-	assert_eq!(Scale::profile(false, &block), Scale::ONE);
-	assert_eq!(Scale::profile(false, &[]), Scale::ONE);
+	block[127] = 0;
+	block[127] = block.iter().fold(0u8, |n, b| n.wrapping_sub(*b));
+	assert_eq!(DisplayProfile::detect(false, &block), DisplayProfile::Other);
+	assert_eq!(DisplayProfile::detect(false, &[]), DisplayProfile::Other);
 }

@@ -399,6 +399,13 @@ uses `wp_viewporter` to map a source rectangle to its destination. A native
 buffer can still scan out directly when the mapping preserves each pixel.
 The Vulkan staging path filters cropped or resized content.
 
+KMS gives the CRT HDMI profile priority when assigning controllers and
+ordering outputs. A scale override does not change the profile. Run
+`RCOMP_SCALE_120=160 RCOMP_TEST_OUTPUT_ORDER=1 scripts/test-kms` to put
+200/120 on the second virtual display. The VM checked its logical origin
+at x=960, size of 614 × 461, cursor hotspot, workspace moves and reconnect.
+Routing a dedicated gaming workspace to that profile remains open.
+
 Run `RCOMP_SCALE_120=160 scripts/test-kms` for the laptop fraction. Repeat
 with 200 (the test default) and 120. The test overrides connector detection
 in the guest. It checks the preferred scale, logical configure size, native

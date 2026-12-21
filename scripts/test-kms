@@ -1276,7 +1276,8 @@ grep -Eq 'wl_pointer.*\.enter\(' /run/right
 grep -Eq 'wl_keyboard.*\.key\(.*, 18, 1\)' /run/right
 cursor_is 1 false
 cursor_is 2 true
-grep -q "client cursor Virtual-2 hotspot=(8, 8)" /run/log || { cat /run/log; exit 1; }
+hotspot=$((6 * ${RCOMP_SCALE_120#*,} / 120))
+grep -q "client cursor Virtual-2 hotspot=($hotspot, $hotspot)" /run/log || { cat /run/log; exit 1; }
 echo RETURN_LEFT
 for i in $(seq 1 60); do grep -Eq 'wl_keyboard.*\.key\(.*, 33, 1\)' /run/left && break; sleep .1; done
 grep -Eq 'wl_pointer.*\.enter\(' /run/left
@@ -1353,7 +1354,12 @@ echo CURSOR_OK
 echo BOTH_RESTORED
 sleep 1
 GUEST
-echo "$RCOMP_SCALE_120,160" > "$root/test-scale"
+export right_scale=160
+if [[ ${RCOMP_TEST_OUTPUT_ORDER:-0} == 1 ]]; then
+ test "$RCOMP_SCALE_120" = 160
+ export right_scale=200
+fi
+echo "$RCOMP_SCALE_120,$right_scale" > "$root/test-scale"
 if [[ ${RCOMP_TEST_AUTO_DRM:-0} == 1 ]]; then touch "$root/auto-drm"; fi
 if [[ ${RCOMP_TEST_DPMS:-0} == 1 ]]; then
  touch "$root/dpms"
@@ -2216,7 +2222,9 @@ grep -q 'CROSSING_OK' "$work/console"
 grep -q STATIONARY_CLICKS_OK "$work/console"
 grep -q 'LAUNCHER_OK' "$work/console"
 grep -q "geometry($((1280*120/RCOMP_SCALE_120)), 0, .*Virtual-2" "$work/console"
-grep -q 'xdg_toplevel.*configure(768, 576,' "$work/console"
+right_width=$(((1024*120+right_scale/2)/right_scale))
+right_height=$(((768*120+right_scale/2)/right_scale))
+grep -q "xdg_toplevel.*configure($right_width, $right_height," "$work/console"
 if [[ -x "$root/bin/swipe-probe" ]]; then
  cmp "$work/LEFT.ppm" "$work/RETURNED_L.ppm"
  cmp "$work/RIGHT.ppm" "$work/RETURNED_R.ppm"
@@ -2288,7 +2296,7 @@ done
 perl -e '
 for my $file (@ARGV) {
  open my $fh, "<", $file or die "$file: $!";
- my ($w,$h,$scale) = $file =~ /_L.ppm$/ ? (1280,800,$ENV{RCOMP_SCALE_120}) : (1024,768,160);
+ my ($w,$h,$scale) = $file =~ /_L.ppm$/ ? (1280,800,$ENV{RCOMP_SCALE_120}) : (1024,768,$ENV{right_scale});
  die "strip header" unless <$fh> eq "P6\n" && <$fh> eq "$w $h\n" && <$fh> eq "255\n";
  local $/;
  my $rgb=<$fh>;

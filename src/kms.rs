@@ -4,7 +4,12 @@ mod cursor;
 mod power;
 mod prime;
 mod routes;
-use crate::{Result, scanout::Scanout, server};
+use crate::{
+	Result,
+	scale::{DisplayProfile, Scale},
+	scanout::Scanout,
+	server,
+};
 use drm::{
 	buffer::{Buffer, DrmFourcc},
 	control::{
@@ -34,15 +39,27 @@ impl Device for Card {}
 #[derive(PartialEq)]
 struct Output {
 	name: String,
-	scale: crate::scale::Scale,
+	scale: Scale,
 	connector: connector::Handle,
 	crtc: crtc::Handle,
 	mode: Mode,
 }
 
 impl Card {
-	fn scale(&self, info: &connector::Info) -> Result<crate::scale::Scale> {
-		use crate::scale::Scale;
+	fn profile(&self, info: &connector::Info) -> Result<DisplayProfile> {
+		let panel = info.interface() == connector::Interface::EmbeddedDisplayPort
+			&& info.interface_id() == 1;
+		for (&key, &value) in self.get_properties(info.handle())?.iter() {
+			if self.get_property(key)?.name().to_bytes() == b"EDID" && value != 0 {
+				return Ok(DisplayProfile::detect(
+					panel,
+					&self.get_property_blob(value).unwrap_or_default(),
+				));
+			}
+		}
+		Ok(DisplayProfile::detect(panel, &[]))
+	}
+	fn scale(info: &connector::Info, profile: DisplayProfile) -> Result<Scale> {
 		if let Ok(value) = std::env::var("RCOMP_SCALE_120") {
 			let value = value
 				.split(',')
@@ -54,17 +71,7 @@ impl Card {
 			}
 			return Ok(Scale(units));
 		}
-		let panel = info.interface() == connector::Interface::EmbeddedDisplayPort
-			&& info.interface_id() == 1;
-		for (&key, &value) in self.get_properties(info.handle())?.iter() {
-			if self.get_property(key)?.name().to_bytes() == b"EDID" && value != 0 {
-				return Ok(Scale::profile(
-					panel,
-					&self.get_property_blob(value).unwrap_or_default(),
-				));
-			}
-		}
-		Ok(Scale::profile(panel, &[]))
+		Ok(profile.default_scale())
 	}
 	fn outputs(&self) -> Result<Vec<Output>> {
 		let mut candidates = Vec::new();
@@ -91,10 +98,16 @@ impl Card {
 					}
 				}
 			}
-			let scale = self.scale(&info)?;
-			candidates.push((info.to_string(), scale, handle, mode, choices));
+			let profile = self.profile(&info)?;
+			let scale = Self::scale(&info, profile)?;
+			candidates.push((info.to_string(), scale, handle, mode, choices, profile));
 		}
-		candidates.sort_by_key(|(name, scale, ..)| (scale.0 != 200, name.starts_with("eDP-")));
+		candidates.sort_by_key(|(name, _, _, _, _, profile)| {
+			(
+				*profile != DisplayProfile::CrtHdmi,
+				name.starts_with("eDP-"),
+			)
+		});
 		let choices = candidates
 			.iter_mut()
 			.map(|c| std::mem::take(&mut c.4))
@@ -102,7 +115,7 @@ impl Card {
 		Ok(candidates
 			.into_iter()
 			.zip(routes::assign(&choices))
-			.filter_map(|((name, scale, connector, mode, _), crtc)| {
+			.filter_map(|((name, scale, connector, mode, _, _), crtc)| {
 				Some(Output {
 					name,
 					scale,
