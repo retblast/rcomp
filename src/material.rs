@@ -3,7 +3,7 @@ use crate::{scale::Blit, server::App};
 use meniscus_core::theme::{Preferences, SurfaceTag};
 use smithay::{
 	reexports::wayland_server::{
-		Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New,
+		Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 		protocol::wl_surface::WlSurface,
 	},
 	wayland::compositor::{Cacheable, with_states},
@@ -20,19 +20,51 @@ mod wire {
 }
 use wire::meniscus_material_manager_v1::{MeniscusMaterialManagerV1 as Manager, Request};
 
+#[derive(Default)]
+pub struct Light {
+	managers: Vec<Manager>,
+	last: Option<(f64, f64)>,
+}
+impl Light {
+	fn push(&mut self, manager: Manager) {
+		if manager.version() < 2 {
+			return;
+		}
+		if let Some((x, y)) = self.last {
+			manager.cursor_light(x, y);
+		}
+		self.managers.push(manager);
+	}
+	pub fn publish(&mut self, x: f64, y: f64) {
+		if self.last == Some((x, y)) {
+			return;
+		}
+		self.last = Some((x, y));
+		self.managers.retain(|m| {
+			if m.is_alive() {
+				m.cursor_light(x, y);
+				true
+			} else {
+				false
+			}
+		});
+	}
+}
+
 pub fn init(dh: &DisplayHandle) {
-	dh.create_global::<App, Manager, _>(1, ());
+	dh.create_global::<App, Manager, _>(2, ());
 }
 impl GlobalDispatch<Manager, ()> for App {
 	fn bind(
-		_: &mut Self,
+		app: &mut Self,
 		_: &DisplayHandle,
 		_: &Client,
 		resource: New<Manager>,
 		_: &(),
 		init: &mut DataInit<'_, Self>,
 	) {
-		init.init(resource, ());
+		let manager = init.init(resource, ());
+		app.light.push(manager);
 	}
 }
 #[derive(Clone, Copy, Default)]

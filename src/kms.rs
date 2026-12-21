@@ -567,6 +567,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					if !locked && slide != 0. {
 						head.renderer.slide(&app, i, slide);
 					}
+					let (px, py) = app.pointer_position();
 					let scene = &mut app.scenes[i];
 					let lock_view = locked.then(|| app.lock.for_output(&scene.output));
 					let flags = effects.load(std::sync::atomic::Ordering::Acquire);
@@ -576,6 +577,11 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 							power_saver: flags & 2 != 0,
 							..Default::default()
 						});
+					let origin = scene.output.current_location();
+					head.renderer.set_cursor_light(Some((
+						px - f64::from(origin.x),
+						py - f64::from(origin.y),
+					)));
 					head.submit(
 						&card,
 						scene,

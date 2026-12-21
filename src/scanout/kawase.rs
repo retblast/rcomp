@@ -10,6 +10,7 @@ pub(super) struct Pyramid {
 	down: RenderPipeline,
 	up: RenderPipeline,
 	finish: RenderPipeline,
+	optics: Buffer,
 	scratch: Option<Scratch>,
 }
 struct Scratch {
@@ -48,11 +49,18 @@ impl Pyramid {
 		let down = pipeline("down", intermediate);
 		let up = pipeline("up", intermediate);
 		let finish = pipeline("finish", output.format());
+		let optics = device.create_buffer(&BufferDescriptor {
+			label: Some("Meniscus optics"),
+			size: (std::mem::size_of::<f32>() * 12) as u64,
+			usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+			mapped_at_creation: false,
+		});
 		Self {
 			start,
 			down,
 			up,
 			finish,
+			optics,
 			scratch: None,
 		}
 	}
@@ -102,7 +110,24 @@ impl Pyramid {
 			bind(&self.start, 0),
 			bind(&self.down, 1),
 			bind(&self.up, 2),
-			bind(&self.finish, 1),
+			device.create_bind_group(&BindGroupDescriptor {
+				label: Some("Backdrop finish"),
+				layout: &self.finish.get_bind_group_layout(0),
+				entries: &[
+					BindGroupEntry {
+						binding: 0,
+						resource: BindingResource::TextureView(&views[1]),
+					},
+					BindGroupEntry {
+						binding: 1,
+						resource: BindingResource::Sampler(&sampler),
+					},
+					BindGroupEntry {
+						binding: 2,
+						resource: self.optics.as_entire_binding(),
+					},
+				],
+			}),
 		];
 		Scratch {
 			extent,
@@ -128,6 +153,54 @@ fn bytes([w, h]: [u32; 2]) -> u64 {
 		.into_iter()
 		.map(|d| u64::from(w.div_ceil(d)) * u64::from(h.div_ceil(d)) * 8)
 		.sum()
+}
+
+fn surface_optics(tag: SurfaceTag, prefs: Preferences) -> (f32, f32) {
+	match tag.effective(prefs) {
+		SurfaceTag::Glass => (18.0, 0.28),
+		SurfaceTag::Frost | SurfaceTag::DarkFrost => (6.0, 0.12),
+		SurfaceTag::None | SurfaceTag::Paper => (0.0, 0.0),
+	}
+}
+
+fn optics_params(
+	tag: SurfaceTag,
+	[l, t, r, b]: [u32; 4],
+	scale: f64,
+	prefs: Preferences,
+	cursor_light: Option<(f64, f64)>,
+) -> [f32; 12] {
+	let (refraction_px, chromatic_fringe) = surface_optics(tag, prefs);
+	let scale_f = scale as f32;
+	let width = r.saturating_sub(l) as f32;
+	let height = b.saturating_sub(t) as f32;
+	let radius = (12.0 * scale_f).min(width.min(height) * 0.5);
+	let (lx, ly, active) = match cursor_light {
+		Some((x, y)) => ((x * scale) as f32, (y * scale) as f32, 1.0),
+		None => (0.0, 0.0, 0.0),
+	};
+	[
+		l as f32,
+		t as f32,
+		r as f32,
+		b as f32,
+		refraction_px * scale_f,
+		chromatic_fringe,
+		radius,
+		0.0,
+		lx,
+		ly,
+		active,
+		0.0,
+	]
+}
+
+fn optics_bytes(values: [f32; 12]) -> [u8; 48] {
+	let mut out = [0u8; 48];
+	for (chunk, value) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+		chunk.copy_from_slice(&value.to_le_bytes());
+	}
+	out
 }
 
 impl Scanout {
@@ -157,6 +230,15 @@ impl Scanout {
 		let Some(scratch) = &pyramid.scratch else {
 			return;
 		};
+		let params = optics_params(
+			tag,
+			[l, t, r, b],
+			scale,
+			self.preferences,
+			self.cursor_light,
+		);
+		self.queue
+			.write_buffer(&pyramid.optics, 0, &optics_bytes(params));
 		// The instance index carries the aligned origin in quarter pixels.
 		let origin = (ox / 4) | ((oy / 4) << 16);
 		let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -218,6 +300,9 @@ impl Scanout {
 		}
 		self.preferences = prefs;
 	}
+	pub fn set_cursor_light(&mut self, light: Option<(f64, f64)>) {
+		self.cursor_light = light;
+	}
 }
 
 #[test]
@@ -238,4 +323,55 @@ fn test_kawase_span_preserves_filter_grid_and_padding() {
 	assert_eq!(span(267, 400, 1280, 0), (244, 256));
 	assert_eq!(span(10, 50, 800, 0), (0, 128));
 	assert_eq!(bytes([256, 128]), 81920);
+}
+
+#[test]
+fn test_kawase_optics_params_respects_role_and_preferences() {
+	let normal = Preferences::default();
+	let glass = optics_params(
+		SurfaceTag::Glass,
+		[10, 20, 110, 60],
+		2.0,
+		normal,
+		Some((50.0, 25.0)),
+	);
+	assert_eq!(&glass[0..4], &[10.0, 20.0, 110.0, 60.0]);
+	assert_eq!(glass[4], 36.0);
+	assert_eq!(glass[5], 0.28);
+	assert_eq!(glass[6], 20.0);
+	assert_eq!(&glass[8..11], &[100.0, 50.0, 1.0]);
+
+	let frost = optics_params(SurfaceTag::Frost, [0, 0, 200, 100], 1.0, normal, None);
+	assert_eq!(frost[4], 6.0);
+	assert_eq!(frost[5], 0.12);
+	assert_eq!(frost[6], 12.0);
+	assert_eq!(frost[10], 0.0);
+
+	let reduced = Preferences {
+		reduced_transparency: true,
+		..normal
+	};
+	let disabled = optics_params(
+		SurfaceTag::Glass,
+		[0, 0, 200, 100],
+		1.0,
+		reduced,
+		Some((10.0, 10.0)),
+	);
+	assert_eq!(disabled[4], 0.0);
+	assert_eq!(disabled[5], 0.0);
+
+	let power = Preferences {
+		power_saver: true,
+		..normal
+	};
+	let saved = optics_params(
+		SurfaceTag::DarkFrost,
+		[0, 0, 200, 100],
+		1.0,
+		power,
+		Some((10.0, 10.0)),
+	);
+	assert_eq!(saved[4], 0.0);
+	assert_eq!(saved[5], 0.0);
 }

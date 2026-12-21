@@ -102,6 +102,30 @@ Observed from the host NixOS configuration (snapshot at planning time):
 | **5. Meniscus Vulkan pass** | Dual-Kawase blur pyramid, rounded clip masks, specular rims, projective tilt, spring animations, reduced-motion/transparency fallbacks. | Solid 60/120 Hz under damage tracking, zero idle repaints, verified text contrast. |
 | **6. Daily-driver polish** | XWayland (as needed), idle/DPMS, `xdg-desktop-portal`, crash recovery, NixOS module. | Runs a full workday without losing windows or falling back to Hyprland. |
 
+### v0.5.0 Meniscus surface tags, global cursor light, and optics
+
+Required for v0.5.0 so `rshell`, `rterm`, and future Meniscus apps share one
+compositor-managed material and lighting pass instead of hand-rolling blur:
+
+- **Surface role tags (`meniscus_core::theme::SurfaceTag`):** Consume stable
+  wire tags (`none`, `glass`, `frost`, `dark-frost`, `paper`) attached to
+  menus, popovers, toolbars, and windows. Apply Kawase blur and frosting in
+  the compositor pass for blur-enabled roles (`glass`, `frost`, `dark-frost`)
+  and skip blur for `none` and `paper`.
+- **Optics parameters (`meniscus_core::theme::SurfaceOptics`):** Apply
+  single-pass SDF bevel edge refraction (`refraction_px`) and subtle
+  per-channel RGB chromatic fringe (`chromatic_fringe`) only in a thin bevel
+  band along rounded rims, keeping centers sharp and undistorted. Default
+  targets from `meniscus-core`: `glass` (`18 px`, `0.28`), `frost`/`dark-frost`
+  (`6 px`, `0.12`), `paper`/`none` (`0`, `0`). Gate both off under
+  `reduced_transparency` and `power_saver`.
+- **Global cursor light:** Publish one compositor-owned cursor-light position
+  across all windows so optically clear toolbar pebbles (transparent at rest,
+  no dark hover box) catch the rim seamlessly across app boundaries without
+  static per-window glints.
+- **Liquid indicators:** Support subtle edge refraction along the leading
+  meniscus crest of liquid sliders and loading bars when optics are enabled.
+
 ### v0.5.0 installation and login gate
 
 Before tagging v0.5.0, verify the installed session on a clean NixOS VM.

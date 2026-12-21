@@ -233,6 +233,7 @@ pub struct App {
 	pub screencopy: crate::screencopy::Screencopy,
 	pub idle: crate::idle::Idle,
 	pub cursor: smithay::input::pointer::CursorImageStatus,
+	pub light: crate::material::Light,
 	shortcuts: crate::shortcuts::Shortcuts,
 	pub clipboard: crate::clipboard::Clipboard,
 	pub floating: crate::floating::Floating,
@@ -282,6 +283,7 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 			windows: crate::windows::Windows::new(&dh, standalone),
 			focus: Default::default(),
 			cursor: smithay::input::pointer::CursorImageStatus::default_named(),
+			light: Default::default(),
 			floating: Default::default(),
 			stacked: std::env::var("RCOMP_LAYOUT").as_deref() == Ok("stack"),
 			fullscreen: Vec::new(),
@@ -719,6 +721,7 @@ impl App {
 			},
 		);
 		p.frame(self);
+		self.light.publish(location.x, location.y);
 	}
 	pub fn pointer_position(&self) -> (f64, f64) {
 		self.seat

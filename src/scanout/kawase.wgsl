@@ -1,6 +1,16 @@
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var linear_filter: sampler;
 
+struct OpticsUniform {
+    // left, top, right, bottom in output pixel coordinates.
+    rect: vec4f,
+    // refraction_px, chromatic_fringe, corner_radius_px, reserved.
+    optics: vec4f,
+    // cursor_light_x, cursor_light_y, active (1.0 or 0.0), reserved.
+    light: vec4f,
+}
+@group(0) @binding(2) var<uniform> params: OpticsUniform;
+
 struct Vertex {
     @builtin(position) position: vec4f,
     @location(0) @interpolate(flat) origin: vec2f,
@@ -48,7 +58,56 @@ fn down(v: Vertex) -> @location(0) vec4f {
 fn up(v: Vertex) -> @location(0) vec4f {
     return expand(v.position.xy);
 }
+fn rounded_box_sdf(p: vec2f, half_size: vec2f, radius: f32) -> f32 {
+    let q = abs(p) - half_size + vec2f(radius);
+    return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+fn rounded_box_normal(p: vec2f, half_size: vec2f, radius: f32) -> vec2f {
+    let e = 0.5;
+    let dx = rounded_box_sdf(p + vec2f(e, 0.0), half_size, radius)
+           - rounded_box_sdf(p - vec2f(e, 0.0), half_size, radius);
+    let dy = rounded_box_sdf(p + vec2f(0.0, e), half_size, radius)
+           - rounded_box_sdf(p - vec2f(0.0, e), half_size, radius);
+    let g = vec2f(dx, dy);
+    let len = length(g);
+    return select(vec2f(0.0), g / len, len > 1e-4);
+}
 @fragment
 fn finish(v: Vertex) -> @location(0) vec4f {
-    return expand(v.position.xy - v.origin) / 255;
+    let base = v.position.xy - v.origin;
+    let refraction = params.optics.x;
+    let fringe = params.optics.y;
+    if refraction <= 0.0 && fringe <= 0.0 {
+        return expand(base) / 255;
+    }
+    let center = (params.rect.xy + params.rect.zw) * 0.5;
+    let half_size = max((params.rect.zw - params.rect.xy) * 0.5, vec2f(1.0));
+    let radius = min(params.optics.z, min(half_size.x, half_size.y));
+    let rel = v.position.xy - center;
+    let dist = rounded_box_sdf(rel, half_size, radius);
+    let band = max(refraction, 1.0);
+    if dist >= 0.0 || dist <= -band {
+        return expand(base) / 255;
+    }
+    // Smooth weight peaking at the outer rim and reaching zero at -band.
+    let t = clamp(1.0 + dist / band, 0.0, 1.0);
+    let weight = t * t * (3.0 - 2.0 * t);
+    let normal = rounded_box_normal(rel, half_size, radius);
+    let shift = normal * (refraction * weight);
+    let center_sample = expand(base + shift) / 255;
+    var color = center_sample;
+    if fringe > 0.0 {
+        let delta = normal * (refraction * weight * fringe * 0.25);
+        let r = (expand(base + shift + delta) / 255).r;
+        let b = (expand(base + shift - delta) / 255).b;
+        color = vec4f(r, center_sample.g, b, center_sample.a);
+    }
+    if params.light.z > 0.5 {
+        let light_delta = params.light.xy - v.position.xy;
+        let light_len = length(light_delta);
+        let to_light = select(vec2f(0.0), light_delta / light_len, light_len > 1e-4);
+        let rim = pow(max(dot(normal, to_light), 0.0), 6.0) * weight * 0.14;
+        color = vec4f(min(color.rgb + vec3f(rim), vec3f(1.0)), color.a);
+    }
+    return color;
 }

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="meniscus_v1">
-  <interface name="meniscus_material_manager_v1" version="1">
+  <interface name="meniscus_material_manager_v1" version="2">
     <description summary="optional backdrop material for a surface">
       Set one surface-local material rectangle on a layer surface or xdg_popup.
       The last request takes effect with the next wl_surface.commit and persists
@@ -22,5 +22,14 @@
       <arg name="width" type="int"/>
       <arg name="height" type="int"/>
     </request>
+    <event name="cursor_light" since="2">
+      <description summary="compositor-owned cursor light position">
+        Broadcast the global cursor light position in compositor logical
+        coordinates so glass and clear toolbar rims catch light seamlessly
+        across window boundaries.
+      </description>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </event>
   </interface>
 </protocol>
