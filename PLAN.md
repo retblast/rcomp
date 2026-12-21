@@ -870,8 +870,18 @@ reads the active output framebuffer or direct-scanout DMA-BUF without adding a
 periodic timer.
 
 Captures requested or copied while the session is locked fail immediately so
-hidden desktop pixels cannot leak. Cursor compositing into captures (`overlay_cursor`),
-DMA-BUF capture targets, and frame-synchronized damage updates remain open.
+hidden desktop pixels cannot leak. Both full and regional captures honor
+`overlay_cursor`. RComp blends the scaled hardware cursor into the copy
+when requested. A software cursor is already in the KMS buffer. To hide
+it, RComp reads back the saved background only when the capture intersects
+the cursor footprint. This adds a GPU wait to those captures.
+
+Run `RCOMP_TEST_CAPTURE=1 scripts/test-kms` for the hardware cursor plane
+and `RCOMP_SOFTWARE_CURSOR=1 scripts/test-kms` for the fallback. Both
+compare every RGB pixel with and without a clipped crosshair in a full
+frame and a crop at 5/3 scale. The software test repeats the full captures
+after moving to the opposite corner. DMA-BUF capture targets and
+frame-synchronized damage updates remain open.
 
 `RCOMP_TEST_LOCK=1 scripts/test-kms` also verifies full-output capture
 (`1280×800`), logical region capture (`60×60` at 5/3 scale -> `100×100`),

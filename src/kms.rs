@@ -523,7 +523,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					.iter()
 					.position(|s| s.output.owns(&req.output))
 					.and_then(|i| heads.get_mut(i));
-				match head.map(|h| h.copy_to(&card, req.region, &req.buffer)) {
+				match head.map(|h| h.copy_to(&card, req.region, &req.buffer, req.overlay_cursor)) {
 					Some(Ok(())) => {
 						crate::screencopy::finish_frame(&req.frame, req.region, req.with_damage);
 					}

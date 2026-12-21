@@ -70,10 +70,13 @@ pub fn run(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
 	let output = globals.bind::<wl_output::WlOutput, _, _>(&qh, 1..=4, ())?;
 	let mut state = State::default();
 
-	let frame = if mode == "region" {
+	let overlay = i32::from(mode.starts_with("cursor"));
+	let frame = if mode.ends_with("-crop") {
+		manager.capture_output_region(overlay, &output, 1, 0, 60, 60, &qh, ())
+	} else if mode == "region" {
 		manager.capture_output_region(0, &output, 0, 0, 60, 60, &qh, ())
 	} else {
-		manager.capture_output(0, &output, &qh, ())
+		manager.capture_output(overlay, &output, &qh, ())
 	};
 	while !state.buffer_done && !state.failed {
 		queue.blocking_dispatch(&mut state)?;
@@ -109,6 +112,38 @@ pub fn run(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
 	}
 	let bytes = std::fs::read(&path)?;
 	let _ = std::fs::remove_file(&path);
+	if mode.starts_with("cursor") || mode.starts_with("plain") {
+		let crop = mode.ends_with("-crop");
+		let offset = if crop { 2 } else { 0 };
+		if (w, h) != if crop { (100, 100) } else { (1280, 800) } {
+			return Err("incorrect cursor capture size".into());
+		}
+		for (y, row) in bytes.chunks_exact(stride as usize).enumerate() {
+			for (x, pixel) in row.as_chunks::<4>().0.iter().take(w as usize).enumerate() {
+				let (x, y) = (x + offset, y);
+				let cross = if mode.ends_with("-end") {
+					x >= 1268 && y >= 788 && (x >= 1276 || y >= 796)
+				} else {
+					x < 10 && y < 10 && (x < 2 || y < 2)
+				};
+				let expected = if overlay != 0 && cross {
+					[0xef, 0xcd, 0x34]
+				} else if x < 333 && y < 333 {
+					[0x56, 0x34, 0x12]
+				} else {
+					[0; 3]
+				};
+				if pixel[..3] != expected {
+					return Err(format!(
+						"{mode} mismatch at {x},{y}: {pixel:?} expected {expected:?}"
+					)
+					.into());
+				}
+			}
+		}
+		eprintln!("SCREENCOPY_OK {mode} {w}x{h}");
+		return Ok(());
+	}
 	// Check top-left pixel is XRGB8888 (BGRA little-endian) = #123456.
 	if bytes.len() < 4 || bytes[0] != 0x56 || bytes[1] != 0x34 || bytes[2] != 0x12 {
 		return Err(format!(

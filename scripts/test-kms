@@ -776,14 +776,25 @@ if test -f /tiles; then
  sleep .5
  exit 0
 fi
-if test -f /software; then
- WAYLAND_DEBUG=client scanout_probe ff123456 --crosshair 2>/run/base &
+if test -f /software || test -f /capture; then
+ WAYLAND_DEBUG=client scanout_probe ff123456 --crosshair --cursor-canvas 2>/run/base &
  for i in $(seq 1 60); do grep -qs CURSOR_FRAME_DONE /run/base && break; sleep .1; done
  grep -q CURSOR_FRAME_DONE /run/base || { cat /run/log; exit 1; }
  sleep .4
+ for mode in cursor plain cursor-crop plain-crop; do
+  timeout 8 scanout_probe --screencopy "$mode"
+ done
+ if ! test -f /software; then
+  grep -q "client cursor Virtual-1 hotspot=(10, 10)" /run/log
+  if grep -q "hardware cursor unavailable" /run/log; then exit 1; fi
+ fi
+ echo CAPTURE_OK
+ if ! test -f /software; then exit 0; fi
  echo OVERLAY_START
  for i in $(seq 1 60); do grep -q 'wl_pointer.*motion(' /run/base && break; sleep .1; done
  sleep 1
+ timeout 8 scanout_probe --screencopy cursor-end
+ timeout 8 scanout_probe --screencopy plain-end
  echo OVERLAY_END
  sleep 1
  cat /run/log
@@ -1020,6 +1031,10 @@ if [[ ${RCOMP_TEST_MANAGEMENT:-0} == 1 ]]; then
 fi
 if [[ ${RCOMP_TEST_IDLE:-0} == 1 ]]; then
  touch "$root/idle"
+fi
+if [[ ${RCOMP_TEST_CAPTURE:-0} == 1 ]]; then
+ test "$RCOMP_SCALE_120" = 200
+ touch "$root/capture"
 fi
 if [[ ${RCOMP_SOFTWARE_CURSOR:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
@@ -1286,6 +1301,10 @@ if [[ -f root/tiles ]]; then
  done
  exit 0
 fi
+   if [[ -f root/capture && ! -f root/software ]]; then
+    for _ in {1..300}; do grep -qs "Power down" console && break; sleep .1; done
+    exit 0
+   fi
    if [[ -f root/software ]]; then
 				for state in OVERLAY_START OVERLAY_END; do
 					for _ in {1..300}; do
@@ -1689,7 +1708,9 @@ if [[ -f "$root/tiles" ]]; then
  }' "$work"/TILES_{SPLIT,SMALL,FULL,SINGLE}.ppm
  exit 0
 fi
-if [[ -f "$root/software" ]]; then
+if [[ -f "$root/capture" || -f "$root/software" ]]; then
+ grep -q CAPTURE_OK "$work/console"
+ if [[ ! -f "$root/software" ]]; then exit 0; fi
  grep -q "KMS cursor-only app_upload_bytes=0" "$work/console"
  perl -e '
  for my $file (@ARGV) {

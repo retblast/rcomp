@@ -22,6 +22,7 @@ pub struct Scanout {
 	stats: bool,
 	overlay: Option<blit::Scaler>,
 	underlay: Option<gpu::Texture>,
+	saved: Option<(gpu::Origin3d, gpu::Extent3d)>,
 	scaler: Option<blit::Scaler>,
 	device: gpu::Device,
 	queue: gpu::Queue,
@@ -73,12 +74,75 @@ impl Scanout {
 			stats: std::env::var_os("RCOMP_FRAME_STATS").is_some(),
 			overlay: None,
 			underlay: None,
+			saved: None,
 			device,
 			queue,
 			image,
 			staging,
 			stride,
 		})
+	}
+
+	fn mapped_pixels(&self) -> Result<gpu::BufferView> {
+		let slice = self.staging.slice(..);
+		let (tx, rx) = std::sync::mpsc::sync_channel(1);
+		slice.map_async(gpu::MapMode::Read, move |outcome| {
+			let _ = tx.send(outcome);
+		});
+		self.device.poll(gpu::PollType::wait_indefinitely())?;
+		rx.recv()??;
+		let pixels = slice.get_mapped_range()?;
+		Ok(pixels)
+	}
+
+	// Read only the saved software cursor footprint. The full KMS buffer
+	// remains untouched, and normal presentation needs no extra copies.
+	pub fn saved_underlay(&self, region: crate::screencopy::Region) -> Result<Option<Overlay>> {
+		let Some((origin, size)) = self.saved else {
+			return Ok(None);
+		};
+		if region.x >= origin.x + size.width
+			|| region.y >= origin.y + size.height
+			|| region.x + region.w <= origin.x
+			|| region.y + region.h <= origin.y
+		{
+			return Ok(None);
+		}
+		let texture = self
+			.underlay
+			.as_ref()
+			.ok_or("missing software cursor background")?;
+		let mut encoder = self.device.create_command_encoder(&Default::default());
+		encoder.copy_texture_to_buffer(
+			texture.as_image_copy(),
+			gpu::TexelCopyBufferInfo {
+				buffer: &self.staging,
+				layout: gpu::TexelCopyBufferLayout {
+					offset: 0,
+					bytes_per_row: Some(self.stride),
+					rows_per_image: None,
+				},
+			},
+			size,
+		);
+		self.queue.submit([encoder.finish()]);
+		let pixels = self.mapped_pixels()?;
+		let mut data = Vec::with_capacity((size.width * size.height * 4) as usize);
+		for row in pixels
+			.chunks_exact(self.stride as usize)
+			.take(size.height as usize)
+		{
+			data.extend_from_slice(&row[..size.width as usize * 4]);
+		}
+		drop(pixels);
+		self.staging.unmap();
+		for pixel in data.as_chunks_mut::<4>().0 {
+			pixel[3] = 255;
+		}
+		Ok(Some(Overlay {
+			origin: (origin.x as i32, origin.y as i32),
+			frame: (size.width, size.height, data),
+		}))
 	}
 
 	pub fn render(
@@ -140,6 +204,9 @@ impl Scanout {
 			encoder.copy_texture_to_texture(region, backup.as_image_copy(), rect);
 			Some((region, backup.as_image_copy(), rect))
 		});
+		self.saved = covered
+			.as_ref()
+			.map(|(region, _, size)| (region.origin, *size));
 		if covered.is_some() {
 			self.queue.submit([encoder.finish()]);
 			encoder = self.device.create_command_encoder(&Default::default());
@@ -185,14 +252,7 @@ impl Scanout {
 			encoder.copy_texture_to_texture(backup, region, rect);
 		}
 		self.queue.submit([encoder.finish()]);
-		let slice = self.staging.slice(..);
-		let (tx, rx) = std::sync::mpsc::sync_channel(1);
-		slice.map_async(gpu::MapMode::Read, move |outcome| {
-			let _ = tx.send(outcome);
-		});
-		self.device.poll(gpu::PollType::wait_indefinitely())?;
-		rx.recv()??;
-		let pixels = slice.get_mapped_range()?;
+		let pixels = self.mapped_pixels()?;
 		let row = extent.width as usize * 4;
 		let start = rect.x as usize * 4;
 		for (dst, src) in target

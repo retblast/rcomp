@@ -78,6 +78,32 @@ impl Cursor {
 			..Self::default()
 		}
 	}
+	pub(super) fn capture(&self, scale: f64) -> Option<crate::scanout::Overlay> {
+		if self.failed || self.forced || !self.initialized {
+			return None;
+		}
+		let (x, y) = self.position?;
+		let mut pixels = vec![0; SIDE * SIDE * 4];
+		let origin = if let Some(image) = &self.image {
+			draw_client(&mut pixels, SIDE * 4, image, scale);
+			let offset = |n: i32| (f64::from(n) * scale).round() as i32;
+			(
+				x.saturating_sub(offset(image.hotspot.0)),
+				y.saturating_sub(offset(image.hotspot.1)),
+			)
+		} else {
+			draw(
+				&mut pixels,
+				SIDE * 4,
+				(24. * scale).round().clamp(1., SIDE as f64) as usize,
+			);
+			(x, y)
+		};
+		Some(crate::scanout::Overlay {
+			frame: (SIDE as u32, SIDE as u32, pixels),
+			origin,
+		})
+	}
 	pub fn invalidate(&mut self) {
 		self.initialized = false;
 		self.failed = false;

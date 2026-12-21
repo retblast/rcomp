@@ -39,8 +39,8 @@ impl Region {
 		}
 		let px = (f64::from(x) * scale).round() as i64;
 		let py = (f64::from(y) * scale).round() as i64;
-		let right = (f64::from(x + w) * scale).round() as i64;
-		let bottom = (f64::from(y + h) * scale).round() as i64;
+		let right = (f64::from(x.saturating_add(w)) * scale).round() as i64;
+		let bottom = (f64::from(y.saturating_add(h)) * scale).round() as i64;
 		let left = px.clamp(0, i64::from(out_w)) as u32;
 		let top = py.clamp(0, i64::from(out_h)) as u32;
 		let r = right.clamp(0, i64::from(out_w)) as u32;
@@ -57,11 +57,13 @@ impl Region {
 }
 
 pub struct FrameData {
+	pub overlay_cursor: bool,
 	pub output: WlOutput,
 	pub region: Region,
 }
 
 pub struct Pending {
+	pub overlay_cursor: bool,
 	pub frame: ZwlrScreencopyFrameV1,
 	pub output: WlOutput,
 	pub region: Region,
@@ -89,6 +91,7 @@ pub fn copy_region(
 	src_pitch: usize,
 	region: Region,
 	dst_buffer: &WlBuffer,
+	cursor: Option<&crate::scanout::Overlay>,
 ) -> Result<(), &'static str> {
 	let row_bytes = region.w as usize * 4;
 	let result = with_buffer_contents_mut(dst_buffer, |ptr, pool_len, spec| {
@@ -119,7 +122,11 @@ pub fn copy_region(
 			if s_off + row_bytes > src.len() {
 				return Err("source buffer too small");
 			}
-			dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+			let line = &mut dst[d_off..d_off + row_bytes];
+			line.copy_from_slice(&src[s_off..s_off + row_bytes]);
+			if let Some(layer) = cursor {
+				composite(line, region.x, region.y + row as u32, layer);
+			}
 		}
 		Ok(())
 	});
@@ -127,6 +134,50 @@ pub fn copy_region(
 		Ok(inner) => inner,
 		Err(_) => Err("screencopy buffer access failed"),
 	}
+}
+
+// Cursor images use premultiplied BGRA. A restored underlay is fully opaque.
+fn composite(line: &mut [u8], x: u32, y: u32, layer: &crate::scanout::Overlay) {
+	let (w, h, pixels) = &layer.frame;
+	let row = i64::from(y) - i64::from(layer.origin.1);
+	if !(0..i64::from(*h)).contains(&row) {
+		return;
+	}
+	let dx = i64::from(layer.origin.0) - i64::from(x);
+	let start = dx.max(0) as usize;
+	let skip = (-dx).max(0) as usize;
+	if start >= line.len() / 4 || skip >= *w as usize {
+		return;
+	}
+	let width = *w as usize;
+	let src = &pixels[4 * (row as usize * width + skip)..4 * (row as usize + 1) * width];
+	for (dst, fg) in line[4 * start..]
+		.as_chunks_mut::<4>()
+		.0
+		.iter_mut()
+		.zip(src.as_chunks::<4>().0)
+	{
+		let inv = 255 - u16::from(fg[3]);
+		for i in 0..3 {
+			dst[i] = fg[i].saturating_add(((u16::from(dst[i]) * inv + 127) / 255) as u8);
+		}
+		dst[3] = 255;
+	}
+}
+
+#[test]
+fn test_screencopy_cursor_clips_and_blends_premultiplied_pixels() {
+	let layer = crate::scanout::Overlay {
+		origin: (-1, 4),
+		frame: (3, 1, vec![1, 2, 3, 255, 0, 0, 0, 0, 32, 64, 128, 128]),
+	};
+	let mut line = [200, 100, 0, 255, 200, 100, 0, 255];
+	composite(&mut line, 0, 3, &layer);
+	assert_eq!(line, [200, 100, 0, 255, 200, 100, 0, 255]);
+	composite(&mut line, 0, 4, &layer);
+	assert_eq!(line, [200, 100, 0, 255, 132, 114, 128, 255]);
+	composite(&mut line, 10, 4, &layer);
+	assert_eq!(line, [200, 100, 0, 255, 132, 114, 128, 255]);
 }
 
 pub fn finish_frame(frame: &ZwlrScreencopyFrameV1, region: Region, with_damage: bool) {
@@ -165,10 +216,12 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for App {
 		_dh: &DisplayHandle,
 		data_init: &mut DataInit<'_, Self>,
 	) {
-		let (frame_new, output, region_req) = match request {
-			zwlr_screencopy_manager_v1::Request::CaptureOutput { frame, output, .. } => {
-				(frame, output, None)
-			}
+		let (frame_new, output, region_req, overlay_cursor) = match request {
+			zwlr_screencopy_manager_v1::Request::CaptureOutput {
+				frame,
+				output,
+				overlay_cursor,
+			} => (frame, output, None, overlay_cursor != 0),
 			zwlr_screencopy_manager_v1::Request::CaptureOutputRegion {
 				frame,
 				output,
@@ -176,8 +229,13 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for App {
 				y,
 				width,
 				height,
-				..
-			} => (frame, output, Some((x, y, width, height))),
+				overlay_cursor,
+			} => (
+				frame,
+				output,
+				Some((x, y, width, height)),
+				overlay_cursor != 0,
+			),
 			zwlr_screencopy_manager_v1::Request::Destroy => return,
 			_ => return,
 		};
@@ -209,6 +267,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for App {
 			let frame = data_init.init(
 				frame_new,
 				FrameData {
+					overlay_cursor,
 					output,
 					region: Region {
 						x: 0,
@@ -221,7 +280,14 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for App {
 			frame.failed();
 			return;
 		};
-		let frame = data_init.init(frame_new, FrameData { output, region });
+		let frame = data_init.init(
+			frame_new,
+			FrameData {
+				output,
+				region,
+				overlay_cursor,
+			},
+		);
 		frame.buffer(Format::Xrgb8888, region.w, region.h, region.w * 4);
 		if frame.version() >= 3 {
 			frame.buffer_done();
@@ -253,6 +319,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for App {
 			return;
 		}
 		state.screencopy.pending.push(Pending {
+			overlay_cursor: data.overlay_cursor,
 			frame: frame.clone(),
 			output: data.output.clone(),
 			region: data.region,
@@ -285,6 +352,10 @@ mod tests {
 				w: 90,
 				h: 50,
 			})
+		);
+		assert_eq!(
+			Region::clamp_logical(i32::MAX, 0, 1, 50, 1.0, 200, 100),
+			None
 		);
 		assert_eq!(Region::clamp_logical(250, 0, 50, 50, 1.0, 200, 100), None);
 		assert_eq!(Region::clamp_logical(0, 0, 0, 50, 1.0, 200, 100), None);

@@ -378,6 +378,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			state.cursor = Some(cursor);
 		}
 		let pixel = u32::from_str_radix(&color, 16)?.to_ne_bytes();
+		// Keep pointer focus on the client at both output corners. The
+		// visible patch stays identical to the scaled 200x200 fixture.
+		if std::env::args().any(|a| a == "--cursor-canvas") {
+			viewport.set_destination(768, 480);
+			let mut canvas = vec![0u8; 1280 * 800 * 4];
+			for row in canvas
+				.as_chunks_mut::<{ 1280 * 4 }>()
+				.0
+				.iter_mut()
+				.take(333)
+			{
+				row[..333 * 4].as_chunks_mut::<4>().0.fill(pixel);
+			}
+			file.write_all(&canvas)?;
+			let pool = shm.create_pool(file.as_fd(), canvas.len() as i32, q, ());
+			let buffer = pool.create_buffer(0, 1280, 800, 1280 * 4, wl_shm::Format::Xrgb8888, q, 0);
+			surface.attach(Some(&buffer), 0, 0);
+			surface.damage_buffer(0, 0, 1280, 800);
+			surface.commit();
+			while !state.closed {
+				queue.blocking_dispatch(&mut state)?;
+			}
+			return Ok(());
+		}
 		file.write_all(&pixel.repeat(200 * 200))?;
 		let resize = std::env::args().any(|a| a == "--resize");
 		if resize {

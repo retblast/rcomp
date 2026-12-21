@@ -154,17 +154,25 @@ impl DisplayHead {
 		card: &Card,
 		region: crate::screencopy::Region,
 		dst: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+		overlay_cursor: bool,
 	) -> Result<()> {
+		let cursor = if overlay_cursor {
+			self.cursor.capture(self.output.scale.factor())
+		} else if self.front.is_none() {
+			self.renderer.saved_underlay(region)?
+		} else {
+			None
+		};
 		if let Some(front) = &self.front {
 			let (_, _, pixels) = front._frame.copy()?;
 			let pitch = front._frame.dma.width() as usize * 4;
-			crate::screencopy::copy_region(&pixels, pitch, region, dst)?;
+			crate::screencopy::copy_region(&pixels, pitch, region, dst, cursor.as_ref())?;
 			return Ok(());
 		}
 		let index = self.back ^ 1;
 		let pitch = self.buffers[index].0.pitch() as usize;
 		let map = card.map_dumb_buffer(&mut self.buffers[index].0)?;
-		crate::screencopy::copy_region(map.as_ref(), pitch, region, dst)?;
+		crate::screencopy::copy_region(map.as_ref(), pitch, region, dst, cursor.as_ref())?;
 		Ok(())
 	}
 }
