@@ -206,7 +206,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		let glass = mode.as_deref() == Some("glass");
 		let corner = mode.as_deref() == Some("corner");
 		let optics = glass || corner || mode.as_deref() == Some("optics");
-		let material_panel = optics || mode.as_deref() == Some("frost");
+		let standard = mode.as_deref() == Some("region");
+		let material_panel = standard || optics || mode.as_deref() == Some("frost");
 		let exclusive = mode.as_deref() == Some("exclusive");
 		let (width, height, color) = if exclusive {
 			(200, 100, 0x00654321u32)
@@ -227,7 +228,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		} else {
 			bar.set_anchor(panel::Anchor::Top | panel::Anchor::Left | panel::Anchor::Right);
 			bar.set_size(0, height);
-			if material_panel {
+			if material_panel && !standard {
 				let version = if optics { 2 } else { 1 };
 				let manager: material::Manager = globals.bind(q, version..=version, ())?;
 				use meniscus_core::theme::SurfaceTag;
@@ -240,7 +241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				};
 				manager.set_material(&surface, tag.as_str().into(), x, 6, 80, 24);
 				manager.destroy();
-			} else {
+			} else if !standard {
 				bar.set_exclusive_zone(height as i32);
 			}
 			if mode.as_deref() == Some("demand") {
@@ -284,6 +285,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		surface.commit();
 		while !state.presented {
 			queue.blocking_dispatch(&mut state)?;
+		}
+		if standard {
+			let manager: material::Background = globals.bind(q, 1..=1, ())?;
+			let effect = manager.get_background_effect(&surface, q, ());
+			manager.destroy();
+			let region = compositor.create_region(q, ());
+			region.add(160, 6, 80, 24);
+			region.subtract(160, 12, 80, 6);
+			region.add(198, 12, 4, 6);
+			effect.set_blur_region(Some(&region));
+			region.subtract(0, 0, width, height);
+			region.destroy();
+			surface.commit();
+			queue.roundtrip(&mut state)?;
+			eprintln!("REGION_SET");
+			while !std::path::Path::new("/run/clear-region").exists() {
+				std::thread::sleep(std::time::Duration::from_millis(20));
+			}
+			effect.destroy();
+			surface.commit();
+			queue.roundtrip(&mut state)?;
 		}
 		eprintln!("BAR_FRAME_DONE");
 		if mode.as_deref() == Some("popup") {

@@ -112,6 +112,12 @@ compositor-managed material and lighting pass instead of hand-rolling blur:
   menus, popovers, toolbars, and windows. Apply Kawase blur and frosting in
   the compositor pass for blur-enabled roles (`glass`, `frost`, `dark-frost`)
   and skip blur for `none` and `paper`.
+- Standalone layers and popups also accept `ext-background-effect-v1`.
+  Explicit Meniscus tags take priority. Each committed region uses one blur
+  pyramid. Skip masks above 512 operations or rectangles. The material VM
+  probe matched `tests/material.html#region` at scale 200 with zero differing
+  pixels. Destroying the effect restored the original frame. Regular window
+  backgrounds and the evolving shell layout still need separate verification.
 - **Optics parameters (`meniscus_core::theme::SurfaceOptics`):** Apply
   single-pass SDF bevel edge refraction (`refraction_px`) and subtle
   per-channel RGB chromatic fringe (`chromatic_fringe`) only in a thin bevel

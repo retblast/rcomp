@@ -416,6 +416,18 @@ if test -f /material; then
  done
  grep -q 'KMS material=glass bounds=100,10,233,50' /run/log
  grep -q 'KMS material=frost bounds=317,10,450,50' /run/log
+ scanout_probe --bar region 2>/run/region &
+ for i in $(seq 1 100); do grep -qs REGION_SET /run/region && break; sleep .1; done
+ grep -q REGION_SET /run/region
+ sleep .4
+ echo MATERIAL_region
+ sleep .8
+ touch /run/clear-region
+ for i in $(seq 1 100); do grep -qs BAR_FRAME_DONE /run/region && break; sleep .1; done
+ grep -q BAR_FRAME_DONE /run/region
+ sleep .4
+ echo MATERIAL_clear
+ sleep .8
  echo MATERIAL_DONE
  exit 0
 fi
@@ -1242,7 +1254,7 @@ if [[ -f root/lock ]]; then
  exit 0
 fi
 if [[ -f root/material ]]; then
- for state in MATERIAL_FROST MATERIAL_reduced_transparency RESTORE_reduced_transparency MATERIAL_power_saver RESTORE_power_saver MATERIAL_optics MATERIAL_corner MATERIAL_glass; do
+ for state in MATERIAL_FROST MATERIAL_reduced_transparency RESTORE_reduced_transparency MATERIAL_power_saver RESTORE_power_saver MATERIAL_optics MATERIAL_corner MATERIAL_glass MATERIAL_region MATERIAL_clear; do
   for _ in {1..200}; do
    grep -qs 'Power down' console && exit 1
    if grep -qs "$state" console; then echo "screendump $state.ppm"; break; fi
@@ -1567,7 +1579,17 @@ if [[ -f "$root/material" ]]; then
    $image =~ s/\AP6\n1280 800\n255\n// or die "header";
    return $image;
   }
-  my ($plain,$blur,$optics)=map {frame($_)} @ARGV;
+  my ($plain,$blur,$optics,$region,$clear)=map {frame($_)} @ARGV;
+  die "effect remained after destroy" unless $plain eq $clear;
+  my $expected_mask=$blur;
+  for my $y (20..29) {
+   for my $x (267,337) {
+    my $offset=($y*1280+$x)*3;
+    substr($expected_mask,$offset,63*3,substr($plain,$offset,63*3));
+   }
+  }
+  die "background region mismatch" unless $region eq $expected_mask;
+  print "MATERIAL_REGION_OK\n";
   # The v2 rounded box has a 20px radius and a 10px bevel at scale 200.
   my $changed=0;
   for my $y (10..49) {
@@ -1597,7 +1619,7 @@ if [[ -f "$root/material" ]]; then
    die "incorrect frost gradient at row $y" unless $edge eq $expected;
   }
   die "blur escaped region" unless $blur eq $plain;
- ' "$work/MATERIAL_reduced_transparency.ppm" "$work/MATERIAL_FROST.ppm" "$work/MATERIAL_corner.ppm"
+ ' "$work/MATERIAL_reduced_transparency.ppm" "$work/MATERIAL_FROST.ppm" "$work/MATERIAL_corner.ppm" "$work/MATERIAL_region.ppm" "$work/MATERIAL_clear.ppm"
  exit 0
 fi
 if [[ -f "$root/layer" ]]; then

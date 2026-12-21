@@ -218,7 +218,7 @@ fn optics_bytes(values: [f32; 12]) -> [u8; 48] {
 
 impl Scanout {
 	pub(super) fn backdrop(&mut self, surface: &WlSurface, blit: crate::scale::Blit, scale: f64) {
-		let Some(crate::material::Material { rect, tag, optics }) =
+		let Some((crate::material::Material { rect, tag, optics }, mask)) =
 			crate::material::region(surface, blit, scale, self.preferences)
 		else {
 			return;
@@ -291,6 +291,18 @@ impl Scanout {
 			} else {
 				(ox / div, oy / div)
 			};
+			if target == 0 && !mask.is_empty() {
+				for part in &mask {
+					let [x, y, end_x, end_y] = part.map(|v| v.max(0) as u32);
+					let w = end_x.min(r).saturating_sub(x);
+					let h = end_y.min(b).saturating_sub(y);
+					if w > 0 && h > 0 {
+						pass.set_scissor_rect(x, y, w, h);
+						pass.draw(0..3, origin..origin + 1);
+					}
+				}
+				continue;
+			}
 			pass.set_scissor_rect(x - dx, y - dy, right - x, bottom - y);
 			pass.draw(0..3, origin..origin + 1);
 		}

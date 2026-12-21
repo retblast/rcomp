@@ -1,9 +1,10 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>RComp material reference</title>
-<!-- 7162cee, KMS stack, 1280x800, scale 200/120, no text or fonts.
+<!-- c816260, KMS stack, 1280x800, scale 200/120, no text or fonts.
      A transparent top panel marks a frost region over a white 200x200
-     logical window. Use #none for the unfiltered state. -->
+     logical window. Use #none for the unfiltered state or #region for a
+     wl_region with a sharp center strip and a restored blur island. -->
 <style>body{margin:0;background:black}canvas{display:block}</style>
 <canvas id="output" width="1280" height="800"></canvas>
 <script>
@@ -30,6 +31,10 @@ if (location.hash !== "#none") {
     for(let x=267;x<400;x++){
         ctx.fillStyle = "rgb("+Array(3).fill(edge[x]).join(",")+")";
         ctx.fillRect(x,10,1,40);
+        if (location.hash === "#region" && (x < 330 || x >= 337)) {
+            ctx.fillStyle = x < 333 ? "white" : "black";
+            ctx.fillRect(x,20,1,10);
+        }
     }
 }
 </script>

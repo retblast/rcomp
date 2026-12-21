@@ -10,6 +10,7 @@ use smithay::{
 	wayland::compositor::{Cacheable, with_states},
 };
 
+mod background;
 mod wire {
 	use smithay::reexports::wayland_server::{self, protocol::*};
 	pub mod __interfaces {
@@ -46,6 +47,7 @@ impl Light {
 }
 
 pub fn init(dh: &DisplayHandle) {
+	background::init(dh);
 	dh.create_global::<App, Manager, _>(2, ());
 }
 impl GlobalDispatch<Manager, ()> for App {
@@ -122,14 +124,20 @@ pub fn region(
 	blit: Blit,
 	scale: f64,
 	preferences: Preferences,
-) -> Option<Material> {
-	let mut material = with_states(surface, |s| s.cached_state.get::<Hint>().current().0)?;
+) -> Option<(Material, Vec<[i32; 4]>)> {
+	if blit.opaque || !SurfaceTag::Frost.effective(preferences).wants_blur() {
+		return None;
+	}
+	let Some(mut material) = with_states(surface, |s| s.cached_state.get::<Hint>().current().0)
+	else {
+		return background::region(surface, blit, scale);
+	};
 	material.tag = material.tag.effective(preferences);
-	if !material.tag.wants_blur() || blit.opaque {
+	if !material.tag.wants_blur() {
 		return None;
 	}
 	material.rect = clip(material.rect, blit, scale)?;
-	Some(material)
+	Some((material, Vec::new()))
 }
 
 fn clip([x, y, w, h]: [i32; 4], blit: Blit, scale: f64) -> Option<[i32; 4]> {
