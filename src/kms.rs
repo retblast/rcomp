@@ -1,4 +1,5 @@
 //! Multi-output DRM backend. Use the active seat’s primary GPU or an explicit card.
+mod capture;
 mod cursor;
 mod power;
 mod prime;
@@ -120,11 +121,14 @@ impl Card {
 }
 
 struct PendingFlip {
+	scene_changed: bool,
+	cursor_changed: bool,
 	callbacks: server::FrameCallbacks,
 	lock_epoch: Option<u64>,
 }
 
 struct DisplayHead {
+	capture: capture::Revisions,
 	asleep: bool,
 	power_failed: bool,
 	cursor: cursor::Cursor,
@@ -163,6 +167,7 @@ impl DisplayHead {
 			true,
 		)?;
 		let head = Self {
+			capture: Default::default(),
 			asleep: false,
 			power_failed: false,
 			cursor: cursor::Cursor::new(),
@@ -453,6 +458,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					&& let Some(flip_data) = head.pending.take()
 				{
 					head.retire(&card)?;
+					head.capture.presented(&flip_data);
 					flip_data
 						.callbacks
 						.complete(start.elapsed().as_millis() as u32);
@@ -512,25 +518,18 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			return Ok(());
 		}
 		if active {
-			let pending = app.screencopy.take_pending();
-			for req in pending {
-				if app.is_locked() {
-					req.frame.failed();
-					continue;
-				}
-				let head = app
-					.scenes
-					.iter()
-					.position(|s| s.output.owns(&req.output))
-					.and_then(|i| heads.get_mut(i));
-				match head.map(|h| h.copy_to(&card, req.region, &req.buffer, req.overlay_cursor)) {
-					Some(Ok(())) => {
-						crate::screencopy::finish_frame(&req.frame, req.region, req.with_damage);
-					}
-					_ => req.frame.failed(),
+			let pointer = crate::pointer_image::Pointer::new(&app.cursor, app.pointer_position());
+			for (head, scene) in heads.iter_mut().zip(&app.scenes) {
+				if !head.asleep
+					&& head
+						.cursor
+						.update(&card, &head.output, scene, &pointer, stats)
+				{
+					head.capture.pointer_moved();
 				}
 			}
 		}
+		capture::dispatch(&mut app, &card, &mut heads, active);
 		if active && heads.is_empty() && app.lock.pending_epoch().is_some() {
 			// The headless placeholder scene never receives a page flip.
 			app.lock.resize_outputs(0);
@@ -541,7 +540,6 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			eprintln!("Shell snapshot failed: {error}");
 		}
 		if active {
-			let pointer = crate::pointer_image::Pointer::new(&app.cursor, app.pointer_position());
 			// Each submitted frame wakes the loop on page flip. No idle timer.
 			let settling = app.swipe.advance(Instant::now());
 			let slide = app.slide_progress();
@@ -565,8 +563,6 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					continue;
 				}
 				let scene = &mut app.scenes[i];
-				head.cursor
-					.update(&card, &head.output, scene, &pointer, stats);
 				if (scene.dirty || head.cursor.dirty) && head.pending.is_none() {
 					if !locked && slide != 0. {
 						head.renderer.slide(&app, i, slide);
@@ -593,6 +589,8 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						callbacks.collect(&entry.surface);
 					}
 					head.pending = Some(PendingFlip {
+						scene_changed: scene.dirty,
+						cursor_changed: head.cursor.dirty,
 						callbacks,
 						lock_epoch: app.lock.pending_epoch(),
 					});

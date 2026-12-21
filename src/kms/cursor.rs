@@ -125,7 +125,7 @@ impl Cursor {
 		scene: &Scene,
 		pointer: &Pointer,
 		stats: bool,
-	) {
+	) -> bool {
 		let scale = output.scale.factor();
 		let image = pointer.image.as_ref();
 		let pos = pointer.position.and_then(|(x, y)| {
@@ -143,7 +143,7 @@ impl Cursor {
 			&& self.position == pos
 			&& (pos.is_none() || self.image.as_ref() == image)
 		{
-			return;
+			return false;
 		}
 		let changed = self.image.as_ref() != image;
 		let hotspot = image.map_or((0, 0), |i| {
@@ -199,6 +199,8 @@ impl Cursor {
 		}
 		self.position = pos;
 		self.initialized = true;
+		// A software cursor becomes visible only on its next page flip.
+		!self.failed && !self.forced
 	}
 	fn apply(
 		&mut self,

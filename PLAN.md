@@ -880,12 +880,27 @@ Run `RCOMP_TEST_CAPTURE=1 scripts/test-kms` for the hardware cursor plane
 and `RCOMP_SOFTWARE_CURSOR=1 scripts/test-kms` for the fallback. Both
 compare every RGB pixel with and without a clipped crosshair in a full
 frame and a crop at 5/3 scale. The software test repeats the full captures
-after moving to the opposite corner. DMA-BUF capture targets and
-frame-synchronized damage updates remain open.
+after moving to the opposite corner.
+
+Each manager tracks its last successful copy. A `copy_with_damage` request
+for the same region and cursor mode waits for a new presentation. Hardware
+cursor changes can complete a cursor-inclusive capture without a primary
+flip. Software cursor changes wait for the flip. Cursor-free captures ignore
+cursor-only changes. A pending flip delays reads until KMS presents the
+selected buffer. No capture timer runs. Damage is conservative across the
+output and covers the entire requested rectangle. Smaller damage rectangles
+and DMA-BUF capture targets remain open.
+
+The queue holds at most 64 requests. A lock, seat pause or lost output
+fails outstanding copies. Destroying a frame cancels its request. The two
+cursor tests run simultaneous recorders, check that a static scene waits,
+move the cursor and close the client. Only the cursor-inclusive recorder
+should wake on motion. The other must receive the cleared output.
 
 `RCOMP_TEST_LOCK=1 scripts/test-kms` also verifies full-output capture
 (`1280×800`), logical region capture (`60×60` at 5/3 scale -> `100×100`),
-expected pixel content, and rejection while locked.
+expected pixel content, cancellation of a pending damage request at lock,
+and rejection while locked.
 
 ### Idle notifications
 

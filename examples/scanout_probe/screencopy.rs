@@ -14,6 +14,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
 struct State {
 	buffer_spec: Option<(wl_shm::Format, u32, u32, u32)>,
 	buffer_done: bool,
+	damage: Option<(u32, u32, u32, u32)>,
 	ready: bool,
 	failed: bool,
 }
@@ -54,6 +55,12 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
 				state.buffer_spec = Some((format, width, height, stride));
 			}
 			zwlr_screencopy_frame_v1::Event::BufferDone => state.buffer_done = true,
+			zwlr_screencopy_frame_v1::Event::Damage {
+				x,
+				y,
+				width,
+				height,
+			} => state.damage = Some((x, y, width, height)),
 			zwlr_screencopy_frame_v1::Event::Ready { .. } => state.ready = true,
 			zwlr_screencopy_frame_v1::Event::Failed => state.failed = true,
 			_ => {}
@@ -70,7 +77,7 @@ pub fn run(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
 	let output = globals.bind::<wl_output::WlOutput, _, _>(&qh, 1..=4, ())?;
 	let mut state = State::default();
 
-	let overlay = i32::from(mode.starts_with("cursor"));
+	let overlay = i32::from(mode.starts_with("cursor") || mode == "damage-pointer");
 	let frame = if mode.ends_with("-crop") {
 		manager.capture_output_region(overlay, &output, 1, 0, 60, 60, &qh, ())
 	} else if mode == "region" {
@@ -109,6 +116,48 @@ pub fn run(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
 	}
 	if !state.ready {
 		return Err("screencopy copy failed".into());
+	}
+	if mode.starts_with("damage-") {
+		frame.destroy();
+		state = State::default();
+		let next = manager.capture_output(overlay, &output, &qh, ());
+		while !state.buffer_done && !state.failed {
+			queue.blocking_dispatch(&mut state)?;
+		}
+		if state.buffer_spec != Some((format, w, h, stride)) {
+			return Err("damage buffer changed".into());
+		}
+		next.copy_with_damage(&buffer);
+		queue.roundtrip(&mut state)?;
+		eprintln!("DAMAGE_WAIT");
+		while !state.ready && !state.failed {
+			queue.blocking_dispatch(&mut state)?;
+		}
+		if mode == "damage-lock" {
+			if !state.failed || state.ready || state.damage.is_some() {
+				return Err("locked damage request succeeded".into());
+			}
+		} else {
+			if !state.ready || state.failed || state.damage != Some((0, 0, w, h)) {
+				return Err("missing frame damage".into());
+			}
+			let changed = std::fs::read(&path)?;
+			if mode == "damage-pointer" {
+				if changed[..3] != [0x56, 0x34, 0x12] {
+					return Err("old cursor still visible".into());
+				}
+			} else if changed
+				.as_chunks::<4>()
+				.0
+				.iter()
+				.any(|p| p[..3] != [0, 0, 0])
+			{
+				return Err("removed window still visible".into());
+			}
+		}
+		std::fs::remove_file(path)?;
+		eprintln!("DAMAGE_OK {mode}");
+		return Ok(());
 	}
 	let bytes = std::fs::read(&path)?;
 	let _ = std::fs::remove_file(&path);

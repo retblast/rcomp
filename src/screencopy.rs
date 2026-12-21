@@ -13,6 +13,10 @@ use smithay::{
 	},
 	wayland::shm::with_buffer_contents_mut,
 };
+use std::sync::{
+	Arc, Mutex,
+	atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Region {
@@ -56,19 +60,79 @@ impl Region {
 	}
 }
 
+// A manager owns the last successful copy, including plain copy requests.
+// Frames can outlive the manager resource.
+#[derive(Clone, Copy, PartialEq)]
+struct Stamp {
+	scene: u64,
+	cursor: Option<u64>,
+	region: Region,
+}
+
+#[derive(Clone, Default)]
+pub struct History(Arc<Mutex<Option<Stamp>>>);
+
 pub struct FrameData {
+	used: AtomicBool,
+	history: History,
 	pub overlay_cursor: bool,
 	pub output: WlOutput,
 	pub region: Region,
 }
 
 pub struct Pending {
+	history: History,
 	pub overlay_cursor: bool,
 	pub frame: ZwlrScreencopyFrameV1,
 	pub output: WlOutput,
 	pub region: Region,
 	pub buffer: WlBuffer,
 	pub with_damage: bool,
+}
+
+impl Pending {
+	// Return true only while the request must wait for future damage.
+	pub fn wait_or_copy(
+		&self,
+		scene: u64,
+		cursor: u64,
+		copy: impl FnOnce() -> crate::Result<()>,
+	) -> bool {
+		let current = Stamp {
+			scene,
+			cursor: self.overlay_cursor.then_some(cursor),
+			region: self.region,
+		};
+		if self.with_damage
+			&& self
+				.history
+				.0
+				.lock()
+				.is_ok_and(|last| *last == Some(current))
+		{
+			return true;
+		}
+		if copy().is_err() {
+			self.frame.failed();
+		} else {
+			if let Ok(mut last) = self.history.0.lock() {
+				*last = Some(current);
+			}
+			finish_frame(&self.frame, self.region, self.with_damage);
+		}
+		false
+	}
+
+	pub fn live(&self) -> bool {
+		if !self.frame.is_alive() {
+			return false;
+		}
+		if !self.buffer.is_alive() || !self.output.is_alive() {
+			self.frame.failed();
+			return false;
+		}
+		true
+	}
 }
 
 #[derive(Default)]
@@ -79,9 +143,6 @@ pub struct Screencopy {
 impl Screencopy {
 	pub fn init(dh: &DisplayHandle, standalone: bool) {
 		dh.create_global::<App, ZwlrScreencopyManagerV1, bool>(3, standalone);
-	}
-	pub fn take_pending(&mut self) -> Vec<Pending> {
-		std::mem::take(&mut self.pending)
 	}
 }
 
@@ -180,7 +241,7 @@ fn test_screencopy_cursor_clips_and_blends_premultiplied_pixels() {
 	assert_eq!(line, [200, 100, 0, 255, 132, 114, 128, 255]);
 }
 
-pub fn finish_frame(frame: &ZwlrScreencopyFrameV1, region: Region, with_damage: bool) {
+fn finish_frame(frame: &ZwlrScreencopyFrameV1, region: Region, with_damage: bool) {
 	let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
 	let secs = now.tv_sec.max(0) as u64;
 	frame.flags(Flags::empty());
@@ -199,20 +260,20 @@ impl GlobalDispatch<ZwlrScreencopyManagerV1, bool> for App {
 		_data: &bool,
 		data_init: &mut DataInit<'_, Self>,
 	) {
-		data_init.init(resource, ());
+		data_init.init(resource, History::default());
 	}
 	fn can_view(_client: Client, standalone: &bool) -> bool {
 		*standalone
 	}
 }
 
-impl Dispatch<ZwlrScreencopyManagerV1, ()> for App {
+impl Dispatch<ZwlrScreencopyManagerV1, History> for App {
 	fn request(
 		state: &mut Self,
 		_client: &Client,
 		_resource: &ZwlrScreencopyManagerV1,
 		request: zwlr_screencopy_manager_v1::Request,
-		_data: &(),
+		history: &History,
 		_dh: &DisplayHandle,
 		data_init: &mut DataInit<'_, Self>,
 	) {
@@ -267,6 +328,8 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for App {
 			let frame = data_init.init(
 				frame_new,
 				FrameData {
+					history: history.clone(),
+					used: AtomicBool::new(false),
 					overlay_cursor,
 					output,
 					region: Region {
@@ -283,6 +346,8 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for App {
 		let frame = data_init.init(
 			frame_new,
 			FrameData {
+				history: history.clone(),
+				used: AtomicBool::new(false),
 				output,
 				region,
 				overlay_cursor,
@@ -314,11 +379,23 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for App {
 			}
 			_ => return,
 		};
-		if state.is_locked() || data.region.w == 0 || data.region.h == 0 {
+		if data.used.swap(true, Ordering::Relaxed) {
+			frame.post_error(
+				zwlr_screencopy_frame_v1::Error::AlreadyUsed,
+				"frame already used",
+			);
+			return;
+		}
+		if state.is_locked()
+			|| data.region.w == 0
+			|| data.region.h == 0
+			|| state.screencopy.pending.len() >= 64
+		{
 			frame.failed();
 			return;
 		}
 		state.screencopy.pending.push(Pending {
+			history: data.history.clone(),
 			overlay_cursor: data.overlay_cursor,
 			frame: frame.clone(),
 			output: data.output.clone(),

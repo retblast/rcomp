@@ -624,6 +624,12 @@ if test -f /idle; then
  sleep .4
  exit 0
 fi
+wait_damage() {
+ for i in $(seq 1 60); do grep -qs DAMAGE_WAIT "$1" && break; sleep .1; done
+ grep -q DAMAGE_WAIT "$1"
+ sleep .3
+ if grep -q DAMAGE_OK "$1"; then echo "unexpected damage at idle"; exit 1; fi
+}
 if test -f /lock; then
  trap 'if [ "$?" != 0 ]; then tail -30 /run/log /run/app /run/lock /run/second_lock; fi; poweroff -f' EXIT
  WAYLAND_DEBUG=client scanout_probe ff123456 2>/run/app &
@@ -637,6 +643,9 @@ if test -f /lock; then
  grep -q 'SCREENCOPY_OK full 1280x800' /run/sc_full
  scanout_probe --screencopy region 2>/run/sc_region
  grep -q 'SCREENCOPY_OK region 100x100' /run/sc_region
+ timeout 12 scanout_probe --screencopy damage-lock 2>/run/sc_wait &
+ waiting=$!
+ wait_damage /run/sc_wait
  scanout_probe --lock ff00aa00 2>/run/lock &
  locker=$!
  for i in $(seq 1 60); do grep -qs LOCK_FRAME_DONE /run/lock && break; sleep .1; done
@@ -645,6 +654,8 @@ if test -f /lock; then
  generation=$(rcomp --snapshot | sed -n 's/.*"generation":"\([^"]*\)".*/\1/p')
  if rcomp --logout "$generation" confirm 82 >/run/logout; then exit 1; fi
  grep -q '"action":82,"result":"unavailable"' /run/logout
+ wait "$waiting" || { cat /run/sc_wait; exit 1; }
+ grep 'DAMAGE_OK damage-lock' /run/sc_wait
  echo LOCK_LOGOUT_REJECTED
  scanout_probe --screencopy locked 2>/run/sc_locked
  grep -q SCREENCOPY_LOCKED_FAILED /run/sc_locked
@@ -778,6 +789,7 @@ if test -f /tiles; then
 fi
 if test -f /software || test -f /capture; then
  WAYLAND_DEBUG=client scanout_probe ff123456 --crosshair --cursor-canvas 2>/run/base &
+ canvas=$!
  for i in $(seq 1 60); do grep -qs CURSOR_FRAME_DONE /run/base && break; sleep .1; done
  grep -q CURSOR_FRAME_DONE /run/base || { cat /run/log; exit 1; }
  sleep .4
@@ -789,14 +801,25 @@ if test -f /software || test -f /capture; then
   if grep -q "hardware cursor unavailable" /run/log; then exit 1; fi
  fi
  echo CAPTURE_OK
- if ! test -f /software; then exit 0; fi
+ timeout 15 scanout_probe --screencopy damage-scene 2>/run/sc_scene &
+ scene_wait=$!
+ timeout 15 scanout_probe --screencopy damage-pointer 2>/run/sc_pointer &
+ pointer_wait=$!
+ wait_damage /run/sc_scene
+ wait_damage /run/sc_pointer
  echo OVERLAY_START
  for i in $(seq 1 60); do grep -q 'wl_pointer.*motion(' /run/base && break; sleep .1; done
  sleep 1
+ wait "$pointer_wait" || { cat /run/sc_pointer; exit 1; }
+ grep 'DAMAGE_OK damage-pointer' /run/sc_pointer
+ if grep -q DAMAGE_OK /run/sc_scene; then echo "cursor woke hidden capture"; exit 1; fi
  timeout 8 scanout_probe --screencopy cursor-end
  timeout 8 scanout_probe --screencopy plain-end
  echo OVERLAY_END
  sleep 1
+ kill "$canvas"
+ wait "$scene_wait" || { cat /run/sc_scene; exit 1; }
+ grep 'DAMAGE_OK damage-scene' /run/sc_scene
  cat /run/log
  exit 0
 fi
@@ -1301,11 +1324,7 @@ if [[ -f root/tiles ]]; then
  done
  exit 0
 fi
-   if [[ -f root/capture && ! -f root/software ]]; then
-    for _ in {1..300}; do grep -qs "Power down" console && break; sleep .1; done
-    exit 0
-   fi
-   if [[ -f root/software ]]; then
+   if [[ -f root/software || -f root/capture ]]; then
 				for state in OVERLAY_START OVERLAY_END; do
 					for _ in {1..300}; do
 						grep -qs "Power down" console && exit 1
@@ -1710,6 +1729,8 @@ if [[ -f "$root/tiles" ]]; then
 fi
 if [[ -f "$root/capture" || -f "$root/software" ]]; then
  grep -q CAPTURE_OK "$work/console"
+ grep -q "DAMAGE_OK damage-pointer" "$work/console"
+ grep -q "DAMAGE_OK damage-scene" "$work/console"
  if [[ ! -f "$root/software" ]]; then exit 0; fi
  grep -q "KMS cursor-only app_upload_bytes=0" "$work/console"
  perl -e '
