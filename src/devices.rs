@@ -156,13 +156,16 @@ pub fn dispatch(
 			}
 			Event::Pointer(PointerEvent::Motion(e)) => {
 				let (x, y) = app.pointer_position();
-				app.pointer_motion(
-					Some(clamp(
-						x + e.dx() / app.at_x(x).scale.factor(),
-						y + e.dy() / app.at_x(x).scale.factor(),
-						size,
-					)),
+				let scale = app.at_x(x).scale.factor();
+				let delta = (e.dx() / scale, e.dy() / scale);
+				app.motion_with_delta(
+					Some(clamp(x + delta.0, y + delta.1, size)),
 					e.time(),
+					Some(smithay::input::pointer::RelativeMotionEvent {
+						delta: delta.into(),
+						delta_unaccel: (e.dx_unaccelerated(), e.dy_unaccelerated()).into(),
+						utime: e.time_usec(),
+					}),
 				);
 			}
 			Event::Pointer(PointerEvent::MotionAbsolute(e)) => app.pointer_motion(

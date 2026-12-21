@@ -371,10 +371,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			state.drag = Some((seat.clone(), top.clone()));
 		}
 		let _keyboard = seat.get_keyboard(q, ());
-		let _pointer = seat.get_pointer(
+		let pointer = seat.get_pointer(
 			q,
 			std::env::args().nth(2).as_deref() == Some("--hide-cursor"),
 		);
+		if std::env::args().any(|a| a == "--relative") {
+			let manager: RelativeManager = globals.bind(q, 1..=1, ())?;
+			manager.get_relative_pointer(&pointer, q, ());
+			manager.destroy();
+		}
 		for global in globals
 			.contents()
 			.clone_list()
@@ -922,4 +927,33 @@ fn open_popup(
 	}
 	eprintln!("POPUP_FRAME_DONE");
 	Ok((surface, popup, xdg))
+}
+
+use wayland_protocols::wp::relative_pointer::zv1::client::{
+	zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1 as RelativeManager,
+	zwp_relative_pointer_v1::{self as relative, ZwpRelativePointerV1},
+};
+delegate_noop!(State: ignore RelativeManager);
+impl Dispatch<ZwpRelativePointerV1, ()> for State {
+	fn event(
+		_: &mut Self,
+		_: &ZwpRelativePointerV1,
+		event: relative::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		if let relative::Event::RelativeMotion {
+			utime_hi,
+			utime_lo,
+			dx,
+			dy,
+			dx_unaccel,
+			dy_unaccel,
+		} = event
+		{
+			let time = (u64::from(utime_hi) << 32) | u64::from(utime_lo);
+			eprintln!("RELATIVE {time} {dx} {dy} {dx_unaccel} {dy_unaccel}");
+		}
+	}
 }

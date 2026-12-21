@@ -729,7 +729,7 @@ if test -f /lock; then
   test "$(timeout 3 wl-paste --primary --no-newline --type text/plain)" = primary
  }
  check_selections
- WAYLAND_DEBUG=client scanout_probe ff123456 --hide-cursor --light 2>/run/app &
+ WAYLAND_DEBUG=client scanout_probe ff123456 --hide-cursor --light --relative 2>/run/app &
  app=$!
  for i in $(seq 1 60); do grep -qs 'wl_keyboard.*enter(' /run/app && break; sleep .1; done
  grep -q 'wl_keyboard.*enter(' /run/app
@@ -764,12 +764,14 @@ if test -f /lock; then
  scanout_probe --lock second 2>/run/second_lock
  grep -q LOCK_FINISHED /run/second_lock
  sleep .5
+ if grep -q '^RELATIVE ' /run/app; then exit 1; fi
  lights=$(grep -c 'cursor_light(' /run/app || true)
  echo LOCK_ACTIVE
  for i in $(seq 1 60); do grep -qs 'LOCK_KEY 30 Pressed' /run/lock && break; sleep .1; done
  grep -q 'LOCK_KEY 30 Pressed' /run/lock
  if grep -q 'wl_keyboard.*key(.*, 30, ' /run/app; then exit 1; fi
  test "$(grep -c 'cursor_light(' /run/app || true)" = "$lights"
+ if grep -q '^RELATIVE ' /run/app; then exit 1; fi
  touch /run/unlock
  wait "$locker"
  grep -q LOCK_UNLOCKED /run/lock
@@ -781,6 +783,18 @@ if test -f /lock; then
  for i in $(seq 1 60); do grep -q 'wl_keyboard.*key(.*, 48, 1)' /run/app && break; sleep .1; done
  grep -q 'wl_keyboard.*key(.*, 48, 1)' /run/app
  test "$(grep -c 'cursor_light(' /run/app)" -gt "$lights"
+ # The pointer reaches the corner early. All remaining deltas must still arrive.
+ awk '
+  /^RELATIVE / {
+   if ($2 <= 0 || $2 < previous) exit 1
+   previous = $2
+   if (++n <= 15) {
+    if ($3 >= 0 || $4 >= 0 || $5 != -100 || $6 != -100) exit 1
+   } else if ($3 <= 0 || $4 <= 0 || $5 != 24 || $6 != 16) exit 1
+  }
+  END { if (n != 16) exit 1 }
+ ' /run/app
+ echo RELATIVE_POINTER_OK
  echo CURSOR_LIGHT_LOCK_OK
  rm -f /run/unlock
  scanout_probe --lock ff00aa00 2>/run/lock2 &

@@ -195,6 +195,7 @@ impl ShmHandler for App {
 	}
 }
 
+smithay::delegate_relative_pointer!(App);
 impl SeatHandler for App {
 	type KeyboardFocus = WlSurface;
 	type PointerFocus = WlSurface;
@@ -290,6 +291,9 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 	let mut seat_state = SeatState::new();
 	let seat = seat_state.new_wl_seat(&dh, "winit");
 
+	if standalone {
+		smithay::wayland::relative_pointer::RelativePointerManagerState::new::<App>(&dh);
+	}
 	let primary_selection = PrimarySelectionState::new::<App>(&dh);
 	let mut state = {
 		App {
@@ -684,9 +688,18 @@ mod terminal_test;
 
 impl App {
 	pub fn pointer_motion(&mut self, position: Option<(f64, f64)>, time: u32) {
+		self.motion_with_delta(position, time, None);
+	}
+
+	pub fn motion_with_delta(
+		&mut self,
+		position: Option<(f64, f64)>,
+		time: u32,
+		delta: Option<smithay::input::pointer::RelativeMotionEvent>,
+	) {
 		self.idle.activity(std::time::Instant::now());
 		let dragging = !self.is_locked() && position.is_some_and(|pos| self.float_motion(pos));
-		self.route_pointer(position, time, !dragging);
+		self.route_pointer(position, time, !dragging, delta);
 	}
 
 	// Scene changes can move a window under a stationary pointer. Preserve
@@ -699,10 +712,16 @@ impl App {
 		let x = x.min(f64::from(self.output_size().0.saturating_sub(1)));
 		let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
 		let time = (now.tv_sec * 1000 + now.tv_nsec / 1_000_000) as u32;
-		self.route_pointer(Some((x, y)), time, false);
+		self.route_pointer(Some((x, y)), time, false, None);
 	}
 
-	fn route_pointer(&mut self, position: Option<(f64, f64)>, time: u32, follow: bool) {
+	fn route_pointer(
+		&mut self,
+		position: Option<(f64, f64)>,
+		time: u32,
+		follow: bool,
+		delta: Option<smithay::input::pointer::RelativeMotionEvent>,
+	) {
 		use smithay::input::pointer::MotionEvent;
 		let Some(p) = self.seat.get_pointer() else {
 			return;
@@ -724,6 +743,9 @@ impl App {
 		let location = position
 			.map(Into::into)
 			.unwrap_or_else(|| p.current_location());
+		// Route through Smithay after motion updates the effective grab focus.
+		let relative = delta.filter(|_| !self.is_locked() && follow);
+		let relative_focus = relative.as_ref().and_then(|_| focus.clone());
 		p.motion(
 			self,
 			focus,
@@ -733,6 +755,9 @@ impl App {
 				serial: SERIAL_COUNTER.next_serial(),
 			},
 		);
+		if let Some(event) = relative {
+			p.relative_motion(self, relative_focus, &event);
+		}
 		p.frame(self);
 		// Use the actual pointer focus after grabs. Never expose lock input.
 		let recipient = if self.is_locked() || position.is_none() {

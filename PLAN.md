@@ -423,6 +423,14 @@ motion, clicks and wheel events through a USB keyboard and a virtio mouse.
 It removes the keyboard, waits for the removal event, plugs in a replacement,
 and checks that the same Wayland client receives its key press and release.
 
+Standalone sessions expose `zwp_relative_pointer_manager_v1`. RComp sends
+accelerated motion in logical coordinates before clipping at the output
+edge. It preserves libinput's unaccelerated deltas and microsecond timestamp.
+Absolute devices and scene refreshes do not generate relative events.
+The lock VM checks that no relative motion reaches the application during
+lock. After unlock it checks all 15 movements toward the top left corner
+and one return movement. Pointer locking and confinement remain open.
+
 The VM uses seatd on VT1. Ctrl+Alt+F1 through F12 request a session change
 from the standalone backend. The test switches to VT2, sends a key while
 inactive and returns via the guest console. It verifies that the client
