@@ -1265,3 +1265,19 @@ flips stop during sleep and that keyboard input wakes the lock screen.
 The VM waits for a second sleep,
 unlocks, and checks that the output stays on. Physical panel power and
 hardware wake latency still need hardware tests.
+
+### Polkit authentication agent
+
+The NixOS module starts `polkit-kde-authentication-agent-1` as the
+`rcomp-polkit.service` user unit bound to `rcomp-session.target`. Set
+`programs.rcomp.enablePolkitAgent = false` when the session supplies another
+authentication agent.
+
+On `0.2.0-dev.94` (`c1e8775`), `tests/session.nix`, `direnv exec . scripts/check`,
+`nix-build --no-out-link`, `scripts/test-package`, and the assertions in
+`RCOMP_TEST_LOCK=1 scripts/test-kms` passed. The `tests/login.nix` VM test
+confirmed `rcomp-polkit.service` starts, but could not reach `check_agent`
+because both packaged `rshell-0.25.0` and `rshell-0.25.2` failed to enumerate
+a Vulkan adapter inside QEMU (`No GPU adapters found`). Prompt cancellation,
+approval, and logout exit checks remain open pending a VM-compatible `rshell`
+build or hardware run.
