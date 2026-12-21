@@ -10,7 +10,7 @@ cleanup_guest() {
  if [[ -f $work/initrd ]]; then rm -- "$work/initrd"; fi
  if [[ -d $root ]]; then
   find "$root" -type d ! -writable -exec chmod u+w {} +
-  rm -r -- "$root"
+  rm -rf -- "$root"
  fi
  if [[ $status == 0 && ${RCOMP_KEEP_KMS:-0} != 1 ]]; then
   rm -r -- "$work"
