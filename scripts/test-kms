@@ -403,12 +403,19 @@ if test -f /material; then
  test "$(grep -c "^KMS blur_scratch_bytes=0$" /run/log)" = 2
  kill "$frost_pid"
  wait "$frost_pid" || true
- scanout_probe --bar optics 2>/run/optics &
- for i in $(seq 1 100); do grep -qs BAR_FRAME_DONE /run/optics && break; sleep .1; done
- grep -q BAR_FRAME_DONE /run/optics
- sleep .4
- echo MATERIAL_OPTICS
- sleep .8
+ for mode in optics corner glass; do
+  scanout_probe --bar "$mode" 2>/run/"$mode" &
+  panel_pid=$!
+  for i in $(seq 1 100); do grep -qs BAR_FRAME_DONE /run/"$mode" && break; sleep .1; done
+  grep -q BAR_FRAME_DONE /run/"$mode"
+  sleep .4
+  echo "MATERIAL_$mode"
+  sleep .8
+  kill "$panel_pid"
+  wait "$panel_pid" || true
+ done
+ grep -q 'KMS material=glass bounds=100,10,233,50' /run/log
+ grep -q 'KMS material=frost bounds=317,10,450,50' /run/log
  echo MATERIAL_DONE
  exit 0
 fi
@@ -1235,7 +1242,7 @@ if [[ -f root/lock ]]; then
  exit 0
 fi
 if [[ -f root/material ]]; then
- for state in MATERIAL_FROST MATERIAL_reduced_transparency RESTORE_reduced_transparency MATERIAL_power_saver RESTORE_power_saver MATERIAL_OPTICS; do
+ for state in MATERIAL_FROST MATERIAL_reduced_transparency RESTORE_reduced_transparency MATERIAL_power_saver RESTORE_power_saver MATERIAL_optics MATERIAL_corner MATERIAL_glass; do
   for _ in {1..200}; do
    grep -qs 'Power down' console && exit 1
    if grep -qs "$state" console; then echo "screendump $state.ppm"; break; fi
@@ -1543,6 +1550,11 @@ if [[ -x "$root/bin/rshell-probe" ]]; then
 fi
 if [[ -f "$root/material" ]]; then
  grep -q MATERIAL_DONE "$work/console"
+ # The straight rim refracts parallel to the vertical edge. It must not
+ # change the original gradient. The curved rim below crosses that edge.
+ cmp "$work/MATERIAL_FROST.ppm" "$work/MATERIAL_optics.ppm"
+ # Glass over solid white must stay white even at peak refraction.
+ cmp "$work/MATERIAL_reduced_transparency.ppm" "$work/MATERIAL_glass.ppm"
  cmp "$work/MATERIAL_reduced_transparency.ppm" "$work/MATERIAL_power_saver.ppm"
  for setting in reduced_transparency power_saver; do
   cmp "$work/MATERIAL_FROST.ppm" "$work/RESTORE_$setting.ppm"
@@ -1559,11 +1571,11 @@ if [[ -f "$root/material" ]]; then
   # The v2 rounded box has a 20px radius and a 10px bevel at scale 200.
   my $changed=0;
   for my $y (10..49) {
-   for my $x (267..399) {
+   for my $x (317..449) {
     my $offset=($y*1280+$x)*3;
     my $base=substr($blur,$offset,3);
     next if substr($optics,$offset,3,$base) eq $base;
-    my $dx=abs($x+.5-333.5)-46.5;
+    my $dx=abs($x+.5-383.5)-46.5;
     my $dy=abs($y+.5-30);
     my $d2=($dx>0 ? $dx*$dx : 0)+$dy*$dy;
     die "optics outside bevel at $x,$y" unless $d2>100 && $d2<400;
@@ -1585,7 +1597,7 @@ if [[ -f "$root/material" ]]; then
    die "incorrect frost gradient at row $y" unless $edge eq $expected;
   }
   die "blur escaped region" unless $blur eq $plain;
- ' "$work/MATERIAL_reduced_transparency.ppm" "$work/MATERIAL_FROST.ppm" "$work/MATERIAL_OPTICS.ppm"
+ ' "$work/MATERIAL_reduced_transparency.ppm" "$work/MATERIAL_FROST.ppm" "$work/MATERIAL_corner.ppm"
  exit 0
 fi
 if [[ -f "$root/layer" ]]; then

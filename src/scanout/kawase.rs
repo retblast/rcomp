@@ -139,9 +139,9 @@ impl Pyramid {
 
 // Keep the half and quarter grids aligned with the output, even at the far
 // edge of an odd-sized display. Grow in buckets to absorb small resizes.
-fn span(start: u32, end: u32, limit: u32, previous: u32) -> (u32, u32) {
-	let first = start.saturating_sub(20) & !3;
-	let needed = (end + 20).min(limit) - first;
+fn span(start: u32, end: u32, limit: u32, previous: u32, pad: u32) -> (u32, u32) {
+	let first = start.saturating_sub(pad) & !3;
+	let needed = (end + pad).min(limit) - first;
 	let extent = (needed.next_multiple_of(128) + limit % 4)
 		.min(limit)
 		.max(previous);
@@ -195,6 +195,19 @@ fn optics_params(
 	]
 }
 
+// The outermost channel in finish() adds one quarter of the fringe
+// factor to the refracted offset. Extend every source pass in output
+// pixels before rounding to its grid. Never expand the final write.
+fn filter_padding(glass: bool, params: &[f32; 12]) -> [u32; 4] {
+	let shift = (params[4] * (1.0 + params[5] * 0.25)).ceil() as u32;
+	let half = 6 + shift;
+	if glass {
+		[half, 0, 0, 0]
+	} else {
+		[20 + shift, 16 + shift, half, 0]
+	}
+}
+
 fn optics_bytes(values: [f32; 12]) -> [u8; 48] {
 	let mut out = [0u8; 48];
 	for (chunk, value) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
@@ -216,12 +229,21 @@ impl Scanout {
 		if l >= r || t >= b {
 			return;
 		}
+		let params = optics_params(
+			if optics { tag } else { SurfaceTag::None },
+			[l, t, r, b],
+			scale,
+			self.preferences,
+			self.cursor_light,
+		);
+		let glass = tag == SurfaceTag::Glass;
+		let pads = filter_padding(glass, &params);
 		let pyramid = self
 			.pyramid
 			.get_or_insert_with(|| Pyramid::new(&self.device, &self.image));
 		let old = pyramid.scratch.as_ref().map_or([0; 2], |s| s.extent);
-		let (ox, w) = span(l, r, size.width, old[0]);
-		let (oy, h) = span(t, b, size.height, old[1]);
+		let (ox, w) = span(l, r, size.width, old[0], pads[0]);
+		let (oy, h) = span(t, b, size.height, old[1], pads[0]);
 		if old != [w, h] {
 			pyramid.scratch = Some(pyramid.allocate(&self.device, &self.image, [w, h]));
 			if self.stats {
@@ -231,22 +253,12 @@ impl Scanout {
 		let Some(scratch) = &pyramid.scratch else {
 			return;
 		};
-		let params = optics_params(
-			if optics { tag } else { SurfaceTag::None },
-			[l, t, r, b],
-			scale,
-			self.preferences,
-			self.cursor_light,
-		);
 		self.queue
 			.write_buffer(&pyramid.optics, 0, &optics_bytes(params));
 		// The instance index carries the aligned origin in quarter pixels.
 		let origin = (ox / 4) | ((oy / 4) << 16);
 		let mut encoder = self.device.create_command_encoder(&Default::default());
-		let glass = tag == SurfaceTag::Glass;
-		// A linear sample extends half a texel past the outermost tap.
-		// Round outwards at every level, including odd output dimensions.
-		for (i, (target, pad)) in [(1, 20), (2, 16), (1, 6), (0, 0)].into_iter().enumerate() {
+		for (i, (target, pad)) in [1, 2, 1, 0].into_iter().zip(pads).enumerate() {
 			if glass && (i == 1 || i == 2) {
 				continue;
 			}
@@ -308,22 +320,53 @@ impl Scanout {
 
 #[test]
 fn test_kawase_span_preserves_filter_grid_and_padding() {
-	for limit in [1, 127, 128, 129, 130, 131, 799, 1280, 3841] {
-		let mut previous = 0;
-		for start in 0..limit {
-			let end = (start + 37).min(limit);
-			let (origin, extent) = span(start, end, limit, previous);
-			assert_eq!(origin % 4, 0);
-			assert!(origin <= start.saturating_sub(20));
-			assert!(origin + extent >= (end + 20).min(limit));
-			assert!(origin + extent <= limit);
-			assert!(extent >= previous);
-			previous = extent;
+	for pad in [6, 20, 31, 39, 45] {
+		for limit in [1, 127, 128, 129, 130, 131, 799, 1280, 3841] {
+			let mut previous = 0;
+			for start in 0..limit {
+				let end = (start + 37).min(limit);
+				let (origin, extent) = span(start, end, limit, previous, pad);
+				assert_eq!(origin % 4, 0);
+				assert!(origin <= start.saturating_sub(pad));
+				assert!(origin + extent >= (end + pad).min(limit));
+				assert!(origin + extent <= limit);
+				assert!(extent >= previous);
+				previous = extent;
+			}
 		}
 	}
-	assert_eq!(span(267, 400, 1280, 0), (244, 256));
-	assert_eq!(span(10, 50, 800, 0), (0, 128));
+	assert_eq!(span(267, 400, 1280, 0, 20), (244, 256));
+	assert_eq!(span(10, 50, 800, 0, 20), (0, 128));
 	assert_eq!(bytes([256, 128]), 81920);
+}
+
+#[test]
+fn test_kawase_filter_padding_includes_outer_channel() {
+	let params = |tag| {
+		optics_params(
+			tag,
+			[0, 0, 133, 40],
+			200. / 120.,
+			Preferences::default(),
+			None,
+		)
+	};
+	assert_eq!(
+		filter_padding(true, &params(SurfaceTag::Glass)),
+		[39, 0, 0, 0]
+	);
+	assert_eq!(
+		filter_padding(false, &params(SurfaceTag::Frost)),
+		[31, 27, 17, 0]
+	);
+	assert_eq!(
+		filter_padding(true, &params(SurfaceTag::None)),
+		[6, 0, 0, 0]
+	);
+	assert_eq!(
+		filter_padding(false, &params(SurfaceTag::None)),
+		[20, 16, 6, 0]
+	);
 }
 
 #[test]

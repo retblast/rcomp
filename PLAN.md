@@ -728,7 +728,11 @@ keys `reducedTransparency` and `powerSaver` take precedence.
 The Vulkan passes sample the current output before drawing each tagged
 surface. They share two RGBA16F textures per output. Grow the scratch area in
 128-pixel steps around the filter footprint. Keep the sampling grid
-aligned to four output pixels. Drop the textures on lock, when both
+aligned to four output pixels. Expand each source pass by the maximum
+refracted offset, including the outer color channel. At scale 200/120
+glass needs 39 pixels of padding and frost needs 31 pixels at the first
+pass. Keep the final write inside the tagged rectangle.
+Drop the textures on lock, when both
 panels and popups are absent, or when preferences disable blur.
 The VM fixture requests 81,920 bytes of texture data instead of 2,560,000
 for full-output intermediates. This excludes driver overhead and padding.
@@ -741,12 +745,14 @@ Run `RCOMP_TEST_MATERIAL=1 scripts/test-kms` for the fractional-scale
 fixture in [the reference](tests/material.html). The VM checks a tagged
 region, the sharp pixels outside it and live preference changes. The
 1280×800 llvmpipe capture matched the browser reference byte for byte. Use
-`#none` for the unfiltered reference. The version 2 probe also requires
-changed pixels within the rounded bevel and byte-identical pixels outside
-that band. The 200/120 fixture changed 266 pixels on llvmpipe.
-Toolkit adoption, rounded masks,
-projective tilt, and reuse of unchanged backdrop regions between scene
-updates remain open. Measure GPU time and copies before claiming a speedup.
+`#none` for the unfiltered reference. At scale 200/120 on llvmpipe the
+straight rim must preserve the gradient. The 266 previously changed pixels
+came from insufficient filter padding. Glass over solid white now matches
+the plain frame exactly. Moving the curved frost rim across the contrast
+edge changed 454 pixels, all inside the bevel.
+Toolkit adoption, rounded masks, projective tilt, and reuse of unchanged
+backdrop regions between scene updates remain open. Measure GPU time
+and copies before claiming a speedup.
 
 For tilt, keep the backdrop in output coordinates. Project the panel face,
 its rounded mask and its content together. Map input through the inverse

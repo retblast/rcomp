@@ -203,13 +203,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	if std::env::args().nth(1).as_deref() == Some("--bar") {
 		let layers: layer::ZwlrLayerShellV1 = globals.bind(q, 4..=4, ())?;
 		let mode = std::env::args().nth(2);
-		let optics = mode.as_deref() == Some("optics");
-		let frost = optics || mode.as_deref() == Some("frost");
+		let glass = mode.as_deref() == Some("glass");
+		let corner = mode.as_deref() == Some("corner");
+		let optics = glass || corner || mode.as_deref() == Some("optics");
+		let material_panel = optics || mode.as_deref() == Some("frost");
 		let exclusive = mode.as_deref() == Some("exclusive");
 		let (width, height, color) = if exclusive {
 			(200, 100, 0x00654321u32)
 		} else {
-			(768, 36, if frost { 0 } else { 0xff34cdefu32 })
+			(768, 36, if material_panel { 0 } else { 0xff34cdefu32 })
 		};
 		let level = if exclusive {
 			layer::Layer::Overlay
@@ -225,17 +227,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		} else {
 			bar.set_anchor(panel::Anchor::Top | panel::Anchor::Left | panel::Anchor::Right);
 			bar.set_size(0, height);
-			if frost {
+			if material_panel {
 				let version = if optics { 2 } else { 1 };
 				let manager: material::Manager = globals.bind(q, version..=version, ())?;
-				manager.set_material(
-					&surface,
-					meniscus_core::theme::SurfaceTag::Frost.as_str().into(),
-					160,
-					6,
-					80,
-					24,
-				);
+				use meniscus_core::theme::SurfaceTag;
+				let (tag, x) = if glass {
+					(SurfaceTag::Glass, 60)
+				} else if corner {
+					(SurfaceTag::Frost, 190)
+				} else {
+					(SurfaceTag::Frost, 160)
+				};
+				manager.set_material(&surface, tag.as_str().into(), x, 6, 80, 24);
 				manager.destroy();
 			} else {
 				bar.set_exclusive_zone(height as i32);
