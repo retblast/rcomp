@@ -343,8 +343,9 @@ Build the compositor and test client with `nix-shell --run scripts/check`, then 
 The test boots an isolated kernel and initramfs with a virtio GPU. It passes
 no host card, disks or input devices to the guest. It uses a real shared-memory
 Wayland client and checks QEMU screen captures before and after client exit.
-The guest must report two completed page flips. Diagnostics and captures
-are under `target/kms.*`.
+The guest must report two completed page flips. The runner removes the guest
+root and initramfs on exit. It keeps logs and captures in `target/kms.*` on
+failure. Set `RCOMP_KEEP_KMS=1` to keep them after a successful run too.
 
 Use `rcomp --drm auto [--rshell]` in a disposable VM. After libseat activates
 the session, Smithay selects the seat's boot VGA device or its first DRM

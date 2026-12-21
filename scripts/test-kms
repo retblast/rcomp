@@ -5,6 +5,20 @@ export RCOMP_SCALE_120=${RCOMP_SCALE_120:-200}
 case "$RCOMP_SCALE_120" in 120|160|200) ;; *) exit 2;; esac
 work=$(mktemp -d "$PWD/target/kms.XXXXXX")
 root=$work/root
+cleanup_guest() {
+ local status=$?
+ if [[ -f $work/initrd ]]; then rm -- "$work/initrd"; fi
+ if [[ -d $root ]]; then
+  find "$root" -type d ! -writable -exec chmod u+w {} +
+  rm -r -- "$root"
+ fi
+ if [[ $status == 0 && ${RCOMP_KEEP_KMS:-0} != 1 ]]; then
+  rm -r -- "$work"
+ else
+  echo "Guest diagnostics in $work" >&2
+ fi
+}
+trap cleanup_guest EXIT
 mkdir -p "$root"/{bin,dev,sys,proc,run,tmp,lib,modules}
 nix-build '<nixpkgs>' --no-out-link -A linux -A linux.modules -A pkgsStatic.busybox \
 	-A vulkan-loader -A xkeyboard_config -A weston -A seatd.bin > "$work/deps"
@@ -1123,7 +1137,7 @@ if [[ ${RCOMP_TEST_TILES:-0} == 1 ]]; then
 fi
 chmod +x "$root/init"
 (cd "$root" && find . -print0 | cpio --null -o -H newc --quiet) > "$work/initrd"
-echo "Guest diagnostics in $work"
+echo "Guest workspace $work"
 (
 	cd "$work"
 	timeout 60 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 2048 -smp 2 -nodefaults \
