@@ -20,11 +20,12 @@ pkgs.testers.runNixOSTest {
       programs.rcomp = {
         enable = true;
         inherit shellPackage terminalPackage;
+        idleLockSeconds = 20;
       };
       users.users.alice = {
         isNormalUser = true;
         uid = 1000;
-        password = lib.mkIf sddm "guest";
+        password = "guest";
       };
       services.getty.autologinUser = lib.mkIf (!sddm) "alice";
       services.displayManager = lib.mkIf sddm {
@@ -71,6 +72,14 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(user + "systemctl --user is-active xdg-desktop-portal-wlr.service", timeout=deadline)
         machine.succeed(user + "busctl --user get-property org.freedesktop.impl.portal.desktop.wlr /org/freedesktop/portal/desktop org.freedesktop.impl.portal.ScreenCast version")
 
+    def unlock(generation: str, workspace: int, wait: timedelta) -> None:
+        probe = user + f"rcomp --focus-workspace {generation} {workspace} 87"
+        machine.wait_until_succeeds("pgrep -u alice -x 'swaylock|[.]swaylock-wrapp'", timeout=wait)
+        machine.wait_until_succeeds(f'if reply=$({probe}); then exit 1; fi; grep -w unavailable <<< "$reply"', timeout=deadline)
+        machine.send_chars("guest\n")
+        machine.wait_until_succeeds(probe + " | grep -w applied", timeout=deadline)
+        machine.wait_until_succeeds("! pgrep -u alice -x 'swaylock|[.]swaylock-wrapp'", timeout=deadline)
+
     try:
         login()
         machine.wait_until_succeeds(user + "rshell ping | grep -x pong", timeout=deadline)
@@ -86,6 +95,10 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -i rterm", timeout=deadline)
         terminal, = json.loads(machine.succeed(user + "rcomp --snapshot"))["windows"]
         assert terminal["app_id"] == "rterm" and terminal["focused"] and terminal["visible"]
+        machine.succeed(user + "systemctl --user is-active rcomp-idle.service")
+        machine.send_key("meta_l-l")
+        unlock(state["generation"], state["outputs"][0]["workspace"], timedelta(seconds=8))
+        assert json.loads(machine.succeed(user + "rcomp --snapshot"))["windows"] == [terminal]
         machine.send_key("meta_l-q")
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"windows\":[]'", timeout=deadline)
         # Leave a client open to check teardown when the session ends.
@@ -107,6 +120,8 @@ pkgs.testers.runNixOSTest {
         status, reply = machine.execute(user + f"rcomp --logout {generation} confirm 81")
         assert status != 0 and json.loads(reply)["result"] == "stale_session"
         assert json.loads(machine.succeed(user + "rcomp --snapshot"))["generation"] == fresh["generation"]
+        # Wait for the second session to lock itself without a shortcut.
+        unlock(fresh["generation"], fresh["outputs"][0]["workspace"], deadline)
     finally:
         print(machine.execute("ps -u alice -o pid,comm")[1])
         print(machine.execute(user + "rcomp --snapshot")[1])

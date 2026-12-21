@@ -830,6 +830,19 @@ rejects a stale generation and an unknown layout name.
 
 ### Session lock
 
+The installed NixOS session uses swaylock with PAM until RShell provides
+its own lock client. Super+L starts swaylock on the standalone backend.
+The RComp session target runs swayidle. It requests a lock before sleep,
+on a logind lock event, or after 300 seconds of inactivity. Set
+`programs.rcomp.idleLockSeconds` to change the timeout. The idle service
+stops with the session. Locking does not request suspend.
+
+The installed login tests set a 20-second idle timeout. They lock with
+Super+L while RTerm has focus, verify workspace commands are blocked,
+unlock through PAM and check that the terminal regains focus. The second
+login checks automatic locking and another authenticated unlock. Hardware
+fingerprint authentication and suspend still need separate checks.
+
 Standalone sessions advertise `ext-session-lock-v1`. When a client requests a
 lock, RComp cancels active gestures, drags, and popups, clears focus from
 applications and panels, disables direct scanout, and invalidates every output.
@@ -893,7 +906,7 @@ ordinary notification fires. Success prints `INHIBIT_OK`.
 After 600 seconds of inactivity, standalone RComp turns off the DRM
 connectors once the session lock is confirmed. The delay starts at the
 last input or the end of inhibition. Set `RCOMP_DPMS_MS` to a millisecond
-delay or `0` to disable display sleep. The shell still owns automatic lock
+delay or `0` to disable display sleep. The session idle service owns automatic lock
 requests. RComp does not suspend the machine.
 
 The seat poll uses a single deadline. Each output waits for its pending

@@ -42,7 +42,7 @@ let
     test "$RCOMP_TERMINAL" = ${terminal}/bin/rterm
     test "$(command -v rshell)" = ${shell}/bin/rshell
     test "$(command -v rterm)" = ${terminal}/bin/rterm
-    for program in playerctl pamixer brightnessctl; do
+    for program in playerctl pamixer brightnessctl swaylock; do
       command -v "$program" >/dev/null
     done
     test "$#" = 3
@@ -68,6 +68,9 @@ assert !(builtins.elem "rcomp" disabled.services.displayManager.sessionData.sess
 assert builtins.elem "rcomp" enabled.services.displayManager.sessionData.sessionNames;
 assert builtins.elem "existing" enabled.services.displayManager.sessionData.sessionNames;
 assert enabled.services.displayManager.defaultSession == "existing";
+assert enabled.security.pam.services ? swaylock;
+assert enabled.programs.rcomp.idleLockSeconds == 300;
+assert enabled.systemd.user.services.rcomp-idle.partOf == [ "rcomp-session.target" ];
 assert enabled.hardware.graphics.enable && enabled.security.polkit.enable;
 assert enabled.xdg.portal.enable && enabled.xdg.portal.wlr.enable;
 pkgs.runCommand "rcomp-session-test"

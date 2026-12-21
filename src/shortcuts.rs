@@ -43,6 +43,7 @@ fn binding(code: u32, mods: ModifiersState, standalone: bool) -> Option<Action> 
 		(true, false, false, 2..=11) => Some(Workspace(crate::workspace::Navigation::Number(
 			code as usize - 1,
 		))),
+		(true, false, false, 38) => Some(Run("swaylock", &[])),
 		(true, false, false, 18) => Some(Run("nautilus", &[])),
 		(true, false, true, 57) => Some(ToggleFloating),
 		(true, false, false, 57) => Some(Run("rshell", &["launcher"])),
@@ -145,6 +146,8 @@ fn test_shortcuts_suppress_both_edges_and_leave_modified_keys_alone() {
 		Some(Action::Terminal)
 	);
 	assert_eq!(binding(28, logo, true), Some(Action::Terminal));
+	assert_eq!(binding(38, logo, false), None);
+	assert_eq!(binding(38, logo, true), Some(Action::Run("swaylock", &[])));
 	assert_eq!(binding(115, Default::default(), false), None);
 	assert_eq!(
 		binding(115, Default::default(), true),

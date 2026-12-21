@@ -11,6 +11,7 @@ let
     playerctl
     pamixer
     brightnessctl
+    swaylock
   ];
   programs = [
     cfg.package
@@ -18,6 +19,7 @@ let
     cfg.terminalPackage
   ]
   ++ helpers;
+  lock = "${pkgs.swaylock}/bin/swaylock -f";
   sessionShell = pkgs.writeShellScript "rcomp-start-shell" ''
     if ${pkgs.dbus}/bin/dbus-update-activation-environment --systemd \
       WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE; then
@@ -66,6 +68,11 @@ in
     };
     shellPackage = lib.mkPackageOption pkgs "rshell" { };
     terminalPackage = lib.mkPackageOption pkgs "rterm" { };
+    idleLockSeconds = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 300;
+      description = "Seconds of inactivity before the RComp session locks.";
+    };
     drmDevice = lib.mkOption {
       type = lib.types.either (lib.types.enum [ "auto" ]) (lib.types.strMatching "/dev/dri/.+");
       default = "auto";
@@ -79,6 +86,27 @@ in
     services.graphical-desktop.enable = true;
     hardware.graphics.enable = true;
     security.polkit.enable = true;
+    security.pam.services.swaylock = { };
+    systemd.user.services.rcomp-idle = {
+      description = "Lock the RComp session on idle or before sleep";
+      wantedBy = [ "rcomp-session.target" ];
+      partOf = [ "rcomp-session.target" ];
+      serviceConfig = {
+        ExecStart = lib.escapeShellArgs [
+          "${pkgs.swayidle}/bin/swayidle"
+          "-w"
+          "timeout"
+          (toString cfg.idleLockSeconds)
+          lock
+          "before-sleep"
+          lock
+          "lock"
+          lock
+        ];
+        Restart = "on-failure";
+        RestartSec = 2;
+      };
+    };
     systemd.user.targets.rcomp-session = {
       description = "RComp graphical session";
       bindsTo = [ "graphical-session.target" ];
