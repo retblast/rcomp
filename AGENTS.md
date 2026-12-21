@@ -1,6 +1,6 @@
 # rcomp repository instructions
 
-This repository inherits the shared R-suite engineering guide in `../meniscus/AGENTS.md` (Rust, Nix, PR stack review, SemVer/release checks, HTML-mock-first, and verification rules). The snapshot below should be kept trimmed to `rcomp`-specific entry points and overrides as the codebase grows.
+This repository inherits the shared R-suite engineering guide in `../meniscus/AGENTS.md` (Rust, Nix, PR stack review, SemVer/release checks, HTML-mock-first, and verification rules). For HTML mocks, reuse the shared kit in `../meniscus/docs/mocks/kit/` (see `../meniscus/docs/mocks/kit/README.md`) instead of rebuilding control styles from scratch. The snapshot below should be kept trimmed to `rcomp`-specific entry points and overrides as the codebase grows.
 
 ## Start with evidence
 
