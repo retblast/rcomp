@@ -879,7 +879,17 @@ if test -f /tiles; then
  for i in $(seq 1 60); do [ "$(grep -c 'xdg_toplevel.*configure(372, 464,' /run/b)" -ge 2 ] && grep -q 'wl_keyboard.*key(.*, 36, 1)' /run/b && break; sleep .1; done
  grep -q 'wl_keyboard.*key(.*, 36, 1)' /run/b
  sleep .5
+ right_buttons() { grep -hE 'wl_pointer.*button\(.*, 273, [01]\)' /run/a /run/b | wc -l; }
+ before=$(right_buttons)
  echo TILES_RESTORED
+ for i in $(seq 1 60); do [ "$(grep -c 'probe resizing=false' /run/a)" = 2 ] && break; sleep .1; done
+ test "$(grep -c 'probe resizing=true' /run/a)" = 2
+ test "$(grep -c 'probe resizing=false' /run/a)" = 2
+ test "$(right_buttons)" = "$before"
+ grep 'xdg_toplevel.*configure(' /run/a | tail -1 | grep -q '680, 464,'
+ grep 'xdg_toplevel.*configure(' /run/b | tail -1 | grep -q '64, 464,'
+ sleep .5
+ echo TILES_DRAG
  for i in $(seq 1 60); do grep -q 'xdg_toplevel.*close(' /run/b && break; sleep .1; done
  grep -q 'xdg_toplevel.*close(' /run/b
  sleep .5
@@ -1404,7 +1414,7 @@ if [[ -f root/cross ]]; then
  exit 0
 fi
 if [[ -f root/tiles ]]; then
- for state in TILES_SPLIT TILES_FOCUS TILES_MIN_480 TILES_MIN_372 TILES_SMALL TILES_GROWN FLOAT_INITIAL FLOAT_CYCLE FLOAT_MOVE FLOAT_RESIZE FLOAT_BACK FLOAT_FULL FLOAT_UNFULL FLOAT_TILED TILES_LEFT_FULL TILES_LEFT_BACK TILES_FULL TILES_RESTORED TILES_SINGLE; do
+ for state in TILES_SPLIT TILES_FOCUS TILES_MIN_480 TILES_MIN_372 TILES_SMALL TILES_GROWN FLOAT_INITIAL FLOAT_CYCLE FLOAT_MOVE FLOAT_RESIZE FLOAT_BACK FLOAT_FULL FLOAT_UNFULL FLOAT_TILED TILES_LEFT_FULL TILES_LEFT_BACK TILES_FULL TILES_RESTORED TILES_DRAG TILES_SINGLE; do
   for _ in {1..300}; do
    grep -qs "Power down" console && exit 1
    if grep -qs "$state" console; then
@@ -1431,7 +1441,12 @@ if [[ -f root/tiles ]]; then
      TILES_LEFT_FULL) echo "sendkey meta_l-f"; sleep .2; echo "sendkey l" ;;
      TILES_LEFT_BACK) echo "sendkey alt-tab"; sleep .2; echo "sendkey meta_l-f"; sleep .2; echo "sendkey h" ;;
      TILES_FULL) echo "sendkey meta_l-f"; sleep .2; echo "sendkey j" ;;
-     TILES_RESTORED) echo "sendkey meta_l-q" ;;
+     TILES_RESTORED)
+      echo "sendkey meta_l 1200"; sleep .15
+      echo "mouse_button 2"; sleep .15
+      for _ in {1..24}; do echo "mouse_move 100 0"; sleep .02; done
+      echo "mouse_button 0"; sleep .65 ;;
+     TILES_DRAG) echo "sendkey meta_l-q" ;;
     esac
     break
    fi
@@ -1877,12 +1892,13 @@ if [[ -f "$root/tiles" ]]; then
   local $/;
   my $rgb=<$fh>;
   my $expected="\0" x (1280*800*3);
-  my $split=$file =~ /SPLIT|SMALL|MIN_480/;
-  my $shift=$file =~ /MIN_480/ ? 814 : 634;
+  my $split=$file =~ /SPLIT|SMALL|MIN_480|DRAG/;
+  my $width=$file =~ /DRAG/ ? 107 : 333;
+  my $shift=$file =~ /DRAG/ ? 1147 : $file =~ /MIN_480/ ? 814 : 634;
   for my $y (0..332) {
    my $offset=$split ? (($y+13)*1280+13)*3 : $y*1280*3;
    substr($expected,$offset,999)=($file =~ /FULL/ ? "\x65\x43\x21" : "\x12\x34\x56") x 333;
-   substr($expected,$offset+$shift*3,999)="\x65\x43\x21" x 333 if $split;
+   substr($expected,$offset+$shift*3,$width*3)="\x65\x43\x21" x $width if $split;
   }
   if ($file =~ /SMALL/) {
    for my $y (0..332) {
@@ -1892,7 +1908,7 @@ if [[ -f "$root/tiles" ]]; then
    }
   }
   die "tile pixels $file" unless $rgb eq $expected;
- }' "$work"/TILES_{SPLIT,MIN_480,SMALL,FULL,SINGLE}.ppm
+ }' "$work"/TILES_{SPLIT,MIN_480,SMALL,FULL,DRAG,SINGLE}.ppm
  exit 0
 fi
 if [[ -f "$root/capture" || -f "$root/software" ]]; then

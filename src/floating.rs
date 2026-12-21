@@ -22,6 +22,7 @@ pub struct Floating {
 	drag: Option<Drag>,
 }
 struct Drag {
+	split: Option<(crate::workspace::Id, crate::tiling::Divider)>,
 	surface: WlSurface,
 	button: u32,
 	edge: Edge,
@@ -208,6 +209,7 @@ impl App {
 			return;
 		};
 		self.begin_drag(Drag {
+			split: None,
 			surface: surface.clone(),
 			rect: *rect,
 			button: grab.button,
@@ -265,9 +267,6 @@ impl App {
 		}
 		let start = self.pointer_position();
 		let scene = self.at_x(start.0);
-		if !scene.floating {
-			return false;
-		}
 		let Some((surface, _)) = scene.hit(start.0, start.1) else {
 			return false;
 		};
@@ -279,9 +278,34 @@ impl App {
 			let m = k.modifier_state();
 			m.logo && !m.ctrl && !m.alt && !m.shift
 		}) && self.seat.get_pointer().is_some_and(|p| !p.is_grabbed());
+		if !scene.floating {
+			if !grab || button != 273 || scene.tiles.len() < 2 {
+				return false;
+			}
+			let id = self.strip.at(self.scene_index(&surface));
+			let offsets = self.strip.splits.get(&id).map_or(&[][..], Vec::as_slice);
+			let Some(split) = crate::tiling::nearest(scene, rect, start, offsets) else {
+				return false;
+			};
+			self.begin_drag(Drag {
+				split: Some((id, split)),
+				surface,
+				button,
+				client: false,
+				edge: if split.axis == 0 {
+					Edge::Right
+				} else {
+					Edge::Bottom
+				},
+				start,
+				rect,
+			});
+			return true;
+		}
 		self.raise_float(&surface);
 		if grab {
 			self.begin_drag(Drag {
+				split: None,
 				client: false,
 				edge: if button == 273 {
 					Edge::BottomRight
@@ -341,6 +365,29 @@ impl App {
 		};
 		let mut i = self.scene_index(&drag.surface);
 		let source = &self.scenes[i];
+		if let Some((id, split)) = drag.split {
+			if self.strip.at(i) != id
+				|| source.floating
+				|| !source.tiles.iter().any(|(s, _)| *s == drag.surface)
+			{
+				return true;
+			}
+			let delta =
+				[position.0 - drag.start.0, position.1 - drag.start.1][split.axis].round() as i32;
+			let next = split
+				.offset
+				.saturating_add(delta)
+				.clamp(split.range[0], split.range[1]);
+			let offsets = self.strip.splits.entry(id).or_default();
+			if offsets.len() <= split.index {
+				offsets.resize(split.index + 1, 0);
+			}
+			if offsets[split.index] != next {
+				offsets[split.index] = next;
+				self.configure_windows();
+			}
+			return true;
+		}
 		let local_x = position.0 - f64::from(source.output.current_location().x);
 		if drag.edge == Edge::None
 			&& (local_x < 0. || local_x >= f64::from(source.size.0))

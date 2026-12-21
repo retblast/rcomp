@@ -106,7 +106,11 @@ impl App {
 				.iter()
 				.position(|t| t.wl_surface() == s)
 		});
-		let slots = layout(size, &windows);
+		let slots = layout(
+			size,
+			&windows,
+			self.strip.splits.get(&id).map_or(&[], Vec::as_slice),
+		);
 		windows.into_iter().zip(slots).collect()
 	}
 }

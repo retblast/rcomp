@@ -32,16 +32,19 @@ pub fn minimum_changed(surface: &WlSurface) -> bool {
 	})
 }
 
-pub(crate) fn layout(size: (i32, i32), surfaces: &[WlSurface]) -> Vec<Rect> {
-	let minimums = surfaces
+fn minimums(surfaces: &[WlSurface]) -> Vec<[i32; 2]> {
+	surfaces
 		.iter()
 		.map(|surface| {
 			with_states(surface, |s| {
 				s.data_map.get::<Minimum>().map_or([0, 0], |m| m.0.get())
 			})
 		})
-		.collect();
-	slots(size, minimums)
+		.collect()
+}
+
+pub(crate) fn layout(size: (i32, i32), surfaces: &[WlSurface], offsets: &[i32]) -> Vec<Rect> {
+	solve(size, minimums(surfaces), offsets, None)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
@@ -87,7 +90,82 @@ struct Split {
 	limits: [i32; 2],
 }
 
-fn slots((w, h): (i32, i32), mut minimums: Vec<[i32; 2]>) -> Vec<Rect> {
+#[cfg(test)]
+fn slots(size: (i32, i32), minimums: Vec<[i32; 2]>) -> Vec<Rect> {
+	solve(size, minimums, &[], None)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Divider {
+	pub index: usize,
+	pub axis: usize,
+	pub offset: i32,
+	pub range: [i32; 2],
+	rect: Rect,
+	edge: i32,
+	gap: i32,
+}
+
+impl Divider {
+	fn distance(self, tile: Rect, point: [f64; 2]) -> Option<f64> {
+		let axis = self.axis;
+		let start = [tile.x, tile.y][axis];
+		let end = start + [tile.w, tile.h][axis];
+		let other = 1 - axis;
+		let origin = [self.rect.x, self.rect.y][other];
+		if !(f64::from(origin)..f64::from(origin + [self.rect.w, self.rect.h][other]))
+			.contains(&point[other])
+		{
+			return None;
+		}
+		let edge = if end == self.edge {
+			end
+		} else if start == self.edge + self.gap {
+			start
+		} else {
+			return None;
+		};
+		Some((point[axis] - f64::from(edge)).abs())
+	}
+}
+
+pub(crate) fn nearest(
+	scene: &Scene,
+	tile: Rect,
+	point: (f64, f64),
+	offsets: &[i32],
+) -> Option<Divider> {
+	let area = scene.work_area();
+	let local = Rect {
+		x: tile.x - area.x,
+		y: tile.y - area.y,
+		..tile
+	};
+	let pos = [
+		point.0 - f64::from(scene.output.current_location().x + area.x),
+		point.1 - f64::from(area.y),
+	];
+	let surfaces: Vec<_> = scene.tiles.iter().map(|(s, _)| s.clone()).collect();
+	let mut dividers = Vec::new();
+	solve(
+		(area.w, area.h),
+		minimums(&surfaces),
+		offsets,
+		Some(&mut dividers),
+	);
+	dividers
+		.into_iter()
+		.filter_map(|d| d.distance(local, pos).map(|dist| (dist, d)))
+		.min_by(|a, b| a.0.total_cmp(&b.0))
+		.map(|(_, d)| d)
+}
+
+fn solve(
+	(w, h): (i32, i32),
+	mut minimums: Vec<[i32; 2]>,
+	offsets: &[i32],
+	mut dividers: Option<&mut Vec<Divider>>,
+) -> Vec<Rect> {
 	let count = minimums.len();
 	if count < 2 || w < 1 || h < 1 {
 		return Vec::new();
@@ -121,10 +199,12 @@ fn slots((w, h): (i32, i32), mut minimums: Vec<[i32; 2]>) -> Vec<Rect> {
 			limits: [0; 2],
 		});
 	}
-	if tiles
-		.iter()
-		.zip(&minimums)
-		.all(|(r, m)| r.w >= m[0] && r.h >= m[1])
+	if offsets.is_empty()
+		&& dividers.is_none()
+		&& tiles
+			.iter()
+			.zip(&minimums)
+			.all(|(r, m)| r.w >= m[0] && r.h >= m[1])
 	{
 		return tiles;
 	}
@@ -146,18 +226,40 @@ fn slots((w, h): (i32, i32), mut minimums: Vec<[i32; 2]>) -> Vec<Rect> {
 	let fits = [minimums[0][0] <= root.w, minimums[0][1] <= root.h];
 	tiles.truncate(1);
 	tiles[0] = root;
-	for Split {
-		index,
-		axis,
-		gap,
-		limits,
-	} in splits
+	for (
+		ordinal,
+		Split {
+			index,
+			axis,
+			gap,
+			limits,
+		},
+	) in splits.into_iter().enumerate()
 	{
 		let r = tiles[index];
 		let available = [r.w, r.h][axis] - gap;
 		let mut start = available / 2;
 		if fits[axis] {
-			start = start.clamp(limits[0], available - limits[1]);
+			let half = start;
+			let floor = [64, 48][axis].min(half);
+			let low = limits[0].max(floor.min(available - limits[1]));
+			let high = (available - limits[1]).min((available - floor).max(limits[0]));
+			start = half
+				.saturating_add(offsets.get(ordinal).copied().unwrap_or_default())
+				.clamp(low, high);
+			if let Some(out) = dividers.as_deref_mut()
+				&& low < high
+			{
+				out.push(Divider {
+					index: ordinal,
+					axis,
+					offset: start - half,
+					range: [low - half, high - half],
+					rect: r,
+					edge: [r.x, r.y][axis] + start,
+					gap,
+				});
+			}
 		}
 		let (a, b) = r.divide(axis == 0, gap, start);
 		tiles[index] = a;
@@ -279,7 +381,11 @@ impl App {
 						h: area.h,
 					}]
 				} else {
-					layout(available, &surfaces)
+					layout(
+						available,
+						&surfaces,
+						self.strip.splits.get(&id).map_or(&[], Vec::as_slice),
+					)
 				};
 				surfaces.into_iter().zip(slots).collect()
 			};
@@ -398,5 +504,26 @@ fn test_tiling_nested_minimum_and_impossible_axis() {
 	assert_eq!(
 		(fallback[0].w, fallback[1].w, fallback[1].h),
 		(372, 372, 300)
+	);
+}
+
+#[test]
+fn test_tiling_drag_nested_edges_and_minimums() {
+	let mut edges = Vec::new();
+	let tiles = solve(
+		(768, 480),
+		vec![[0, 0], [120, 0], [0, 0]],
+		&[900, 40],
+		Some(&mut edges),
+	);
+	assert_eq!(tiles[0].w, 624);
+	assert_eq!(tiles[1].w, 120);
+	assert_eq!(tiles[1].h, 268);
+	assert_eq!(edges[0].distance(tiles[1], [641., 10.]), Some(1.));
+	assert_eq!(edges[1].distance(tiles[0], [40., 276.]), None);
+	assert_eq!(edges[1].distance(tiles[2], [650., 285.]), Some(1.));
+	assert_eq!(
+		solve((768, 480), vec![[0, 0]; 2], &[i32::MAX], None)[1].w,
+		64
 	);
 }

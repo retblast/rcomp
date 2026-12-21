@@ -666,7 +666,14 @@ The VM changes the left minimum width to 480 logical pixels without a new
 buffer. Both clients receive new sizes (480 and 264) and return to 372
 each when the hint clears. All three captures matched the
 [reference](tests/tile-minimum.html) at 5/3 scale with no pixel differences.
-Damage within a tile, borders and interactive split resizing remain open.
+Hold Super and drag with the right mouse button over a tile to resize its
+nearest shared edge. RComp keeps offsets in logical pixels per split while
+the workspace has windows. It bounds the split by client minimums and
+reserves 64 pixels of width or 48 pixels of height per side when possible.
+The VM checks that the clients receive widths of 680 and 64, that the
+resize state clears on release and that neither client receives the button.
+The clipped buffer matched the drag reference at 5/3 scale with no pixel
+differences. Damage within a tile and borders remain open.
 
 ### Floating workspaces
 

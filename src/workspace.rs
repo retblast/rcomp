@@ -1,7 +1,7 @@
 //! A contiguous view onto stable workspace identities, ordered by output x.
 use crate::server::App;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Id(u64);
@@ -25,6 +25,7 @@ pub enum FocusError {
 
 pub struct Strip {
 	pub floating: HashSet<Id>,
+	pub splits: HashMap<Id, Vec<i32>>,
 	slots: Vec<Id>,
 	base: usize,
 	next: u64,
@@ -35,6 +36,7 @@ impl Default for Strip {
 		Self {
 			slots: vec![Id(0)],
 			floating: HashSet::new(),
+			splits: HashMap::new(),
 			base: 0,
 			next: 1,
 			wheel: 0,
@@ -75,6 +77,7 @@ impl Strip {
 			.collect();
 		self.slots.retain(|id| keep.contains(id));
 		self.floating.retain(|id| keep.contains(id));
+		self.splits.retain(|id, _| occupied.contains(id));
 		self.base = self
 			.slots
 			.iter()
@@ -255,7 +258,10 @@ fn test_workspace_compaction_preserves_identity() {
 	assert_eq!(strip.target(&Navigation::Number(2), 1, &occupied), 0);
 	strip.base = 3;
 	let before = [strip.at(0), strip.at(1)];
+	strip.splits.insert(before[0], vec![80]);
+	strip.splits.insert(before[1], vec![-20]);
 	strip.compact(2, &occupied);
+	assert_eq!(strip.splits, HashMap::from([(before[0], vec![80])]));
 	assert_eq!(strip.base, 1);
 	assert_eq!([strip.at(0), strip.at(1)], before);
 	assert_eq!(strip.limit(&occupied), 2);
