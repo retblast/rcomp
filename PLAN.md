@@ -1085,17 +1085,22 @@ pending timeout as its poll deadline and checks the notifications after each
 wake. With no pending notification, there is no extra wakeup.
 
 Standalone sessions also advertise `zwp_idle_inhibit_manager_v1` version 1.
-While any inhibitor with a live surface is active, `get_idle_notification`
-stays paused while `get_input_idle_notification` continues to fire. When the
-last inhibitor or its surface is destroyed, RComp restarts only the ordinary
-idle window. Pending input-only deadlines stay unchanged.
+An inhibitor pauses `get_idle_notification` while its surface is in the
+active scene. RComp checks mapped windows, visible panels and their popups.
+During desktop lock only lock surfaces with a frame can inhibit idle.
+Requests on hidden workspaces remain registered and take effect again when
+the surface returns. RComp does not yet detect complete occlusion by
+overlapping floating windows. When the last effective inhibitor disappears,
+RComp restarts the ordinary idle window. Input-only deadlines stay unchanged.
 
 `RCOMP_TEST_IDLE=1 scripts/test-kms` binds a notifier, waits for `idled` after
 300 ms, sends a key, waits for `resumed`, and prints `IDLE_OK`.
-The same VM creates two inhibitors and checks that only the input-only
-notification fires. It drops one inhibitor and waits past the ordinary
-deadline. After the final release it requires a full 300 ms before the
-ordinary notification fires. Success prints `INHIBIT_OK`.
+The same VM creates two inhibitors on a mapped window and a third on an
+unmapped surface. Only the input-only notification may fire at first.
+The VM drops one inhibitor and waits past the ordinary
+deadline. After the last visible inhibitor is released, the ordinary
+notification must wait a full 300 ms and then fire despite the unmapped
+inhibitor. Success prints `INHIBIT_OK`.
 
 ### Locked display power
 
@@ -1111,7 +1116,9 @@ them and invalidates their scene and cursor. A failed off request disables
 sleep on that head until resume or replacement.
 
 `RCOMP_TEST_DPMS=1 scripts/test-kms` reads the virtual DRM connector state.
-It checks that an unlocked session stays on, that flips stop during sleep,
-and that keyboard input wakes the lock screen. It waits for a second sleep,
+A window keeps its inhibitors for the whole test. The VM checks that
+ordinary idle stays paused until the lock screen hides the window, that
+flips stop during sleep and that keyboard input wakes the lock screen.
+The VM waits for a second sleep,
 unlocks, and checks that the output stays on. Physical panel power and
 hardware wake latency still need hardware tests.

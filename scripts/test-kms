@@ -630,13 +630,19 @@ fi
 if test -f /dpms; then
  trap 'if [ "$?" != 0 ]; then tail -30 /run/log /run/lock; fi; poweroff -f' EXIT
  power=${connector%/status}/dpms
+ scanout_probe --keep-awake 2>/run/inhibitor &
+ inhibitor=$!
+ for i in $(seq 1 60); do grep -qs VISIBLE_INHIBITOR /run/inhibitor && break; sleep .1; done
+ grep -q VISIBLE_INHIBITOR /run/inhibitor
  sleep 2
+ if grep -q HIDDEN_IDLE /run/inhibitor; then exit 1; fi
  test "$(cat "$power")" = On
  scanout_probe --lock ff00aa00 2>/run/lock &
  locker=$!
  for i in $(seq 1 80); do test "$(cat "$power")" = Off && break; sleep .1; done
  test "$(cat "$power")" = Off
  grep -q LOCK_LOCKED /run/lock
+ grep -q HIDDEN_IDLE /run/inhibitor
  flips=$(grep -c 'KMS flip complete' /run/log)
  sleep .5
  test "$(cat "$power")" = Off
@@ -656,6 +662,9 @@ if test -f /dpms; then
  sleep 2
  test "$(cat "$power")" = On
  kill -0 "$server"
+ kill -0 "$inhibitor"
+ grep -q HIDDEN_RESUMED /run/inhibitor
+ echo DPMS_INHIBITOR_OK
  echo DPMS_OK
  exit 0
 fi

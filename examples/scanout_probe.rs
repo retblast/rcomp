@@ -176,9 +176,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		let mode = std::env::args().nth(2).unwrap_or_else(|| "full".into());
 		return screencopy::run(&mode, &card);
 	}
-	if std::env::args().nth(1).as_deref() == Some("--inhibit") {
-		return idle::inhibit();
-	}
 	if std::env::args().nth(1).as_deref() == Some("--idle") {
 		let ms = std::env::args()
 			.nth(2)
@@ -482,7 +479,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			}
 			state.cursor = Some(cursor);
 		}
-		let pixel = u32::from_str_radix(&color, 16)?.to_ne_bytes();
+		let inhibit = matches!(color.as_str(), "--inhibit" | "--keep-awake");
+		let pixel = if inhibit {
+			0xff123456u32
+		} else {
+			u32::from_str_radix(&color, 16)?
+		}
+		.to_ne_bytes();
 		// Keep pointer focus on the client at both output corners. The
 		// visible patch stays identical to the scaled 200x200 fixture.
 		if std::env::args().any(|a| a == "--cursor-canvas") {
@@ -586,6 +589,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		surface.attach(Some(&buffer), 0, 0);
 		surface.damage_buffer(0, 0, 200, 200);
 		surface.commit();
+		if inhibit {
+			queue.roundtrip(&mut state)?;
+			return idle::inhibit(&conn, &globals, &surface, color == "--keep-awake");
+		}
 		while !state.closed {
 			queue.blocking_dispatch(&mut state)?;
 			if resize && let Some(width) = state.minimum.take() {

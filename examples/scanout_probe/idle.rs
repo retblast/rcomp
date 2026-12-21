@@ -98,18 +98,23 @@ pub fn run(timeout_ms: u32) -> Result<(), Box<dyn std::error::Error>> {
 	Ok(())
 }
 
-pub fn inhibit() -> Result<(), Box<dyn std::error::Error>> {
+pub fn inhibit(
+	conn: &Connection,
+	globals: &wayland_client::globals::GlobalList,
+	surface: &wayland_client::protocol::wl_surface::WlSurface,
+	hold: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
 	use wayland_client::protocol::wl_compositor::WlCompositor;
-	let conn = Connection::connect_to_env()?;
-	let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
+	let mut queue = conn.new_event_queue::<State>();
 	let qh = queue.handle();
 	let notifier: ExtIdleNotifierV1 = globals.bind(&qh, 2..=2, ())?;
 	let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=8, ())?;
 	let compositor: WlCompositor = globals.bind(&qh, 1..=4, ())?;
 	let manager: ZwpIdleInhibitManagerV1 = globals.bind(&qh, 1..=1, ())?;
-	let surface = compositor.create_surface(&qh, ());
-	let first = manager.create_inhibitor(&surface, &qh, ());
-	let last = manager.create_inhibitor(&surface, &qh, ());
+	let unmapped = compositor.create_surface(&qh, ());
+	let _hidden = manager.create_inhibitor(&unmapped, &qh, ());
+	let first = manager.create_inhibitor(surface, &qh, ());
+	let last = manager.create_inhibitor(surface, &qh, ());
 	let mut state = State::default();
 	const MS: u32 = 300;
 	let window = Duration::from_millis(u64::from(MS));
@@ -117,6 +122,21 @@ pub fn inhibit() -> Result<(), Box<dyn std::error::Error>> {
 	let _input = notifier.get_input_idle_notification(MS, &seat, &qh, true);
 	while !state.input_idle {
 		queue.blocking_dispatch(&mut state)?;
+	}
+	if hold {
+		assert!(!state.idled);
+		eprintln!("VISIBLE_INHIBITOR");
+		while !state.idled {
+			queue.blocking_dispatch(&mut state)?;
+		}
+		eprintln!("HIDDEN_IDLE");
+		while !state.resumed {
+			queue.blocking_dispatch(&mut state)?;
+		}
+		eprintln!("HIDDEN_RESUMED");
+		loop {
+			queue.blocking_dispatch(&mut state)?;
+		}
 	}
 	first.destroy();
 	queue.roundtrip(&mut state)?;

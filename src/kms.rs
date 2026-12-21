@@ -479,7 +479,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
 		}
 		let now = Instant::now();
-		app.idle.tick(now);
+		app.tick_idle(now, active);
 		if active {
 			let sleep = matches!(app.lock.phase, crate::lock::Phase::Locked)
 				&& app.idle.power_wait(now, dpms) == Some(std::time::Duration::ZERO);

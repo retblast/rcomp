@@ -115,6 +115,7 @@ impl<T> Tracker<T> {
 pub struct Idle {
 	tracker: Tracker<ExtIdleNotificationV1>,
 	inhibitors: Vec<(ObjectId, WlSurface)>,
+	inhibited: bool,
 }
 
 impl Idle {
@@ -124,31 +125,28 @@ impl Idle {
 		Self {
 			tracker: Tracker::new(Instant::now()),
 			inhibitors: Vec::new(),
+			inhibited: false,
 		}
 	}
-	fn retain_inhibitors(&mut self, keep: impl Fn(&ObjectId) -> bool) -> bool {
-		let had_inhibitor = !self.inhibitors.is_empty();
-		self.inhibitors
-			.retain(|(id, surface)| keep(id) && surface.is_alive());
-		if had_inhibitor && self.inhibitors.is_empty() {
-			self.tracker.last_activity = Instant::now();
-		}
-		!self.inhibitors.is_empty()
-	}
-	pub fn power_wait(&mut self, now: Instant, delay: Duration) -> Option<Duration> {
-		if delay.is_zero() || self.retain_inhibitors(|_| true) {
+	pub fn power_wait(&self, now: Instant, delay: Duration) -> Option<Duration> {
+		if delay.is_zero() || self.inhibited {
 			return None;
 		}
 		Some((self.tracker.last_activity + delay).saturating_duration_since(now))
 	}
 	pub fn timeout(&mut self, now: Instant) -> Option<Duration> {
 		self.tracker.retain(Resource::is_alive);
-		let inhibited = self.retain_inhibitors(|_| true);
-		self.tracker.timeout_with_inhibit(now, inhibited)
+		self.tracker.timeout_with_inhibit(now, self.inhibited)
 	}
-	pub fn tick(&mut self, now: Instant) {
+	pub fn tick(&mut self, now: Instant, visible: impl Fn(&WlSurface) -> bool) {
 		self.tracker.retain(Resource::is_alive);
-		let inhibited = self.retain_inhibitors(|_| true);
+		self.inhibitors.retain(|(_, s)| s.is_alive());
+		// Keep hidden requests so a workspace switch can reactivate them.
+		let inhibited = self.inhibitors.iter().any(|(_, s)| visible(s));
+		if self.inhibited && !inhibited {
+			self.tracker.last_activity = now;
+		}
+		self.inhibited = inhibited;
 		self.tracker
 			.tick_with_inhibit(now, inhibited, |n| n.idled());
 	}
@@ -159,7 +157,35 @@ impl Idle {
 		self.tracker.retain(|n| n.id() != *id);
 	}
 	fn drop_inhibitor(&mut self, id: &ObjectId) {
-		self.retain_inhibitors(|item| item != id);
+		self.inhibitors.retain(|(item, _)| item != id);
+	}
+}
+
+impl App {
+	pub fn tick_idle(&mut self, now: Instant, active: bool) {
+		self.idle.tick(now, |surface| {
+			active
+				&& self.scenes.iter().any(|scene| {
+					if self.lock.is_locked() {
+						return self.lock.for_output(&scene.output).is_some_and(|entry| {
+							entry.surface == *surface && entry.frame.is_some()
+						});
+					}
+					scene.contains(surface)
+						|| scene
+							.popups
+							.iter()
+							.any(|f| f.surface == *surface && f.frame.is_some())
+						|| scene.panels.iter().any(|panel| {
+							scene.visible_panel(panel)
+								&& (panel.surface() == surface
+									|| panel
+										.popups
+										.iter()
+										.any(|f| f.surface == *surface && f.frame.is_some()))
+						})
+				})
+		});
 	}
 }
 
