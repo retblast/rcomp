@@ -81,13 +81,26 @@ def capture(session):
     finally:
         os.close(fd)
     frames = [line.split() for line in frame.decode().splitlines()]
-    assert len(frames) == 5, frames
-    for sample in frames[1:]:
-        assert sample[:3] == [color.hex()] * 3, sample
-    colors = {sample[3] for sample in frames[1:]}
-    assert all(pixel.startswith("ff00") for pixel in colors), colors
-    assert len(colors) > 1, "stale frames"
-    print(f"SCREENCAST_OK {width}x{height}")
+    # Ignore one startup frame. Require continuous delivery and motion.
+    samples = frames[1:]
+    assert len(samples) >= 30, len(samples)
+    start = previous = changed = int(samples[0][0])
+    marker = None
+    max_gap = 0
+    for timestamp, top, middle, bottom, pixel in samples:
+        now = int(timestamp)
+        assert 0 <= now - previous <= 1000, ("delivery gap", now - previous)
+        assert now - changed <= 1000, ("stale marker", now - changed)
+        max_gap = max(max_gap, now - previous)
+        previous = now
+        assert [top, middle, bottom] == [color.hex()] * 3, (top, middle, bottom)
+        assert pixel.startswith("ff00"), pixel
+        if marker != pixel:
+            marker = pixel
+            changed = now
+    assert previous - start >= 6000, previous - start
+    print(f"SCREENCAST_OK {width}x{height} frames={len(samples)} "
+          f"duration_ms={previous - start} max_gap_ms={max_gap}")
 
 
 # A regular window sits above the shell wallpaper on both logins.

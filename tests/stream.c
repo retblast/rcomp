@@ -1,13 +1,17 @@
-// Consume the portal's restricted remote. Return only the four RGB probes.
+// Consume the portal's restricted remote. Return capture times and four RGB probes.
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <inttypes.h>
+#include <time.h>
 
 struct capture {
 	struct pw_main_loop *loop;
 	struct pw_stream *stream;
 	uint32_t width, height, frames;
+	uint64_t start_ms;
+	bool complete;
 };
 
 static void process(void *data) {
@@ -15,13 +19,24 @@ static void process(void *data) {
 	struct pw_buffer *buffer = pw_stream_dequeue_buffer(c->stream);
 	if (!buffer)
 		return;
+	if (!buffer->buffer->n_datas)
+		exit(2);
 	struct spa_data *plane = &buffer->buffer->datas[0];
 	struct spa_chunk *chunk = plane->chunk;
-	if (chunk->size && !(chunk->flags & (SPA_CHUNK_FLAG_CORRUPTED | SPA_CHUNK_FLAG_EMPTY))) {
+	if (!chunk)
+		exit(2);
+	if (chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)
+		exit(2);
+	if (chunk->size && !(chunk->flags & SPA_CHUNK_FLAG_EMPTY)) {
 		if (!plane->data || chunk->stride < (int)c->width * 4 ||
 		    chunk->offset > plane->maxsize || chunk->size > plane->maxsize - chunk->offset ||
 		    (uint64_t)chunk->stride * c->height > chunk->size)
 			exit(2);
+		struct timespec now;
+		if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+			exit(2);
+		uint64_t ms = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+		printf("%" PRIu64 " ", ms);
 		uint32_t ys[] = {c->height / 3, c->height / 2, 2 * c->height / 3, c->height / 2};
 		for (unsigned i = 0; i < 4; i++) {
 			uint32_t x = c->width / (i == 3 ? 3 : 2);
@@ -30,8 +45,13 @@ static void process(void *data) {
 		}
 		puts("");
 		fflush(stdout);
-		if (++c->frames == 5)
+		// Allow one startup frame before measuring continuous delivery.
+		if (++c->frames == 2)
+			c->start_ms = ms;
+		if (c->frames >= 2 && ms - c->start_ms >= 6000) {
+			c->complete = true;
 			pw_main_loop_quit(c->loop);
+		}
 	}
 	pw_stream_queue_buffer(c->stream, buffer);
 }
@@ -76,5 +96,5 @@ int main(int argc, char **argv) {
 	pw_context_destroy(context);
 	pw_main_loop_destroy(c.loop);
 	pw_deinit();
-	return c.frames == 5 ? 0 : 1;
+	return c.complete ? 0 : 1;
 }

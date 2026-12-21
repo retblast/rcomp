@@ -214,14 +214,19 @@ and PipeWire on each login. The module sets Slurp as the default monitor
 chooser for the shared wlroots portal. Explicit NixOS chooser settings take
 precedence. Escape must cancel selection without a stream. The guest then
 requests a new session and clicks the monitor to approve capture.
-The probe checks the stream dimensions and four consecutive frames after
-one startup buffer. Each frame must show three exact RGB samples from the
-test window. A fourth sample must track a changing marker. The window color
-changes on relogin. A GStreamer client intermittently returned a black
-startup buffer or stalled. The native PipeWire probe does not cover that
-client. Investigate those failures and sustained video
-before the hardware gate.
-The native probe passed twice per VM at 1280×800 with TTY and SDDM login.
+The native PipeWire probe checks the stream dimensions and skips one
+startup buffer. It then requires at least 30 valid frames over six seconds.
+Every frame must show three exact RGB samples from the test window and a
+fourth sample from a changing marker. A delivery gap or a stale marker
+longer than one second fails the test. The window color changes on relogin.
+
+At 1280×800 with software Vulkan and the local shell adapter, TTY logins
+delivered 66 and 67 checked frames. The longest gaps were 128 and 112 ms.
+SDDM logins delivered 67 and 66 frames with gaps up to 110 and 115 ms.
+These are guest callback intervals. They do not measure hardware latency.
+A separate GStreamer client intermittently returned a black startup buffer
+or stalled. Investigate that client and long recordings before the hardware
+gate.
 
 Run `nix-build --no-out-link tests/session.nix` for the module test. It
 evaluates NixOS with SDDM, validates the generated desktop entries and
