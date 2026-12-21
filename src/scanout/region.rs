@@ -17,6 +17,13 @@ impl Region {
 			bottom: size.height,
 		}
 	}
+	pub fn footprint(self, [width, height]: [u32; 2]) -> Self {
+		Self {
+			right: self.right.min(self.x.saturating_add(width)),
+			bottom: self.bottom.min(self.y.saturating_add(height)),
+			..self
+		}
+	}
 	pub fn union(self, other: Self) -> Self {
 		Self {
 			x: self.x.min(other.x),
@@ -94,4 +101,25 @@ fn test_region_alternating_buffers_and_overlay() {
 		assert_eq!(history.advance(size, overlay), expected);
 	}
 	assert_eq!(history.advance(size, false), full);
+}
+
+#[test]
+fn test_region_tile_footprints_clip_and_clear_old_pixels() {
+	let tile = Region {
+		x: 13,
+		y: 13,
+		right: 633,
+		bottom: 787,
+	};
+	let old = tile.footprint([333, 167]);
+	let new = tile.footprint([167, 333]);
+	assert_eq!(
+		old.union(new),
+		Region {
+			right: 346,
+			bottom: 346,
+			..tile
+		}
+	);
+	assert_eq!(tile.footprint([u32::MAX; 2]), tile);
 }

@@ -19,6 +19,7 @@ pub struct Scanout {
 	preferences: meniscus_core::theme::Preferences,
 	cursor_light: Option<(f64, f64)>,
 	history: region::History,
+	tile_images: Vec<Option<region::Region>>,
 	clear: Option<blit::Clear>,
 	stats: bool,
 	overlay: Option<blit::Scaler>,
@@ -72,6 +73,7 @@ impl Scanout {
 			preferences: Default::default(),
 			cursor_light: None,
 			history: Default::default(),
+			tile_images: Vec::new(),
 			clear: None,
 			stats: std::env::var_os("RCOMP_FRAME_STATS").is_some(),
 			overlay: None,
@@ -322,10 +324,18 @@ impl Scanout {
 		scene: &crate::outputs::Scene,
 		parked: &mut [crate::outputs::Parked],
 	) {
-		let partial = !scene.has_panels()
+		let partial = !scene.floating
+			&& !scene.has_panels()
 			&& !scene.has_window_popups()
 			&& !scene.changed_tiles.is_empty()
-			&& scene.changed_tiles.len() < scene.tiles.len();
+			&& scene.changed_tiles.len() < scene.tiles.len()
+			&& self.tile_images.len() == scene.tiles.len();
+		// Layout changes invalidate the scene. Tile order is stable between
+		// full repaints, even when keyboard focus moves to another client.
+		if !partial {
+			self.tile_images.clear();
+			self.tile_images.resize(scene.tiles.len(), None);
+		}
 		if scene.tiles.is_empty() && scene.has_window_popups() {
 			// A lone window has no tile. Draw it as the base for its popups.
 			let frame = scene.frame.as_ref();
@@ -343,7 +353,7 @@ impl Scanout {
 		let mut uploads = 0;
 		let mut bytes = 0usize;
 		let physical = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
-		for (surface, rect) in &scene.tiles {
+		for (index, (surface, rect)) in scene.tiles.iter().enumerate() {
 			if partial && !scene.changed_tiles.contains(surface) {
 				continue;
 			}
@@ -358,10 +368,11 @@ impl Scanout {
 				continue;
 			}
 			if partial {
-				self.history.add(bounds);
+				let old = self.tile_images[index].take().unwrap_or(bounds);
+				self.history.add(old);
 				self.clear
 					.get_or_insert_with(|| blit::Clear::new(&self.device))
-					.draw(&self.device, &self.queue, &self.image, bounds);
+					.draw(&self.device, &self.queue, &self.image, old);
 			}
 			let frame = if scene.mapped.as_ref() == Some(surface) {
 				scene.frame.as_ref()
@@ -394,6 +405,11 @@ impl Scanout {
 				});
 			blit.origin = [x, y];
 			blit.clip = [bounds.size().width, bounds.size().height];
+			let image = bounds.footprint(blit.dst);
+			self.tile_images[index] = Some(image);
+			if partial {
+				self.history.add(image);
+			}
 			if lower_layer || (scene.floating && uploads > 0) {
 				self.backdrop(surface, blit, scene.scale.factor());
 			}

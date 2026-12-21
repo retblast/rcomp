@@ -646,14 +646,16 @@ fullscreen orders and closing a tile. The fixed-size clients keep their
 The standard strip and stationary-click suite selects the stacked layout.
 
 The Vulkan staging path retains the last tiled output. When one client
-updates, RComp clears that tile and uploads only its new image. The next
-back buffer receives the bounding rectangle of the last two updates. A
-layout change, a software cursor or a session resume forces full readback.
+updates, RComp clears its previous image and uploads only its new image.
+It clips both image rectangles to the tile. The next back buffer receives
+the bounding rectangle of the last two updates. A layout change, a software
+cursor or a session resume forces full readback.
 
 The VM shrinks the left client to 100 × 100 and restores it. It compares the
 whole output after each change. With frame statistics enabled, the two
 updates upload 40,000 and 160,000 application bytes. The second readback
-covers 620 × 774 pixels instead of the full 1280 × 800 output. These counts
+covers 333 × 333 pixels (443,556 bytes). The same test on dev.73 read
+620 × 774 pixels (1,919,520 bytes) for the whole tile. These counts
 describe the requested transfers. They do not measure latency or bandwidth.
 
 RComp collects committed XDG minimum sizes for each tiled workspace.
@@ -673,7 +675,7 @@ reserves 64 pixels of width or 48 pixels of height per side when possible.
 The VM checks that the clients receive widths of 680 and 64, that the
 resize state clears on release and that neither client receives the button.
 The clipped buffer matched the drag reference at 5/3 scale with no pixel
-differences. Damage within a tile and borders remain open.
+differences. Damage within the client image and borders remain open.
 
 ### Floating workspaces
 

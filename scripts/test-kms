@@ -841,10 +841,14 @@ if test -f /tiles; then
   for i in $(seq 1 60); do grep -q "KMS tiles uploaded=1 app_upload_bytes=$bytes$" /run/log && break; sleep .1; done
   grep -q "KMS tiles uploaded=1 app_upload_bytes=$bytes$" /run/log
   sleep .4
-  if [ "$bytes" = 40000 ]; then echo TILES_SMALL; else echo TILES_GROWN; fi
+  if [ "$bytes" = 40000 ]; then
+   echo TILES_SMALL
+  else
+   grep -E 'KMS (tiles uploaded|readback_bytes)' /run/log
+   grep 'KMS readback_bytes=' /run/log | tail -1 | grep -q 'KMS readback_bytes=443556$'
+   echo TILES_GROWN
+  fi
  done
- grep -E 'KMS (tiles uploaded|readback_bytes)' /run/log
- grep -q 'KMS readback_bytes=1919520' /run/log
  for event in INITIAL:a:30 CYCLE:b:31 MOVE:a:32 RESIZE:a:33 BACK:a:45 FULL:a:47 UNFULL:a:48 TILED:a:46; do
   stage=${event%%:*}
   rest=${event#*:}
