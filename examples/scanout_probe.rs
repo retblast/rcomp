@@ -391,9 +391,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		if std::env::args().nth(2).as_deref() == Some("--crosshair") {
 			let cursor = compositor.create_surface(q, ());
 			let mut pixels = Vec::new();
-			for y in 0..24 {
-				for x in 0..24 {
-					let pixel: u32 = if (10..14).contains(&x) || (10..14).contains(&y) {
+			let cropped = std::env::args().any(|a| a == "--cursor-viewport");
+			let (w, h) = if cropped { (32, 40) } else { (24, 24) };
+			for y in 0..h {
+				for x in 0..w {
+					let (u, v, side) = if cropped {
+						(y - 4, 31 - x - 6, 18)
+					} else {
+						(x, y, 24)
+					};
+					let line = side / 2 - 2..side / 2 + 2;
+					let pixel: u32 = if !(0..side).contains(&u) || !(0..side).contains(&v) {
+						0xffff00ff
+					} else if line.contains(&u) || line.contains(&v) {
 						0xff34cdef
 					} else {
 						0
@@ -406,11 +416,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				rustix::fs::MemfdFlags::CLOEXEC,
 			)?);
 			image.write_all(&pixels)?;
-			let pool = shm.create_pool(image.as_fd(), 2304, q, ());
-			let bitmap = pool.create_buffer(0, 24, 24, 96, wl_shm::Format::Argb8888, q, 1);
+			let pool = shm.create_pool(image.as_fd(), w * h * 4, q, ());
+			let bitmap = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Argb8888, q, 1);
 			cursor.set_buffer_scale(2);
+			if cropped {
+				cursor.set_buffer_transform(wl_output::Transform::_90);
+				let view = viewporter.get_viewport(&cursor, q, ());
+				view.set_source(2., 3., 9., 9.);
+				view.set_destination(12, 12);
+			}
 			cursor.attach(Some(&bitmap), 0, 0);
-			cursor.damage_buffer(0, 0, 24, 24);
+			cursor.damage_buffer(0, 0, w, h);
 			cursor.frame(q, ());
 			cursor.commit();
 			state.cursor = Some(cursor);

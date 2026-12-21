@@ -271,14 +271,29 @@ fn test_cursor_fractional_arrow_and_padding() {
 fn draw_client(data: &mut [u8], pitch: usize, image: &Image, scale: f64) {
 	data.fill(0);
 	let src = &image.bitmap;
-	let factor = scale / f64::from(image.scale);
-	let width = ((src.width as f64 * factor).round() as usize).clamp(1, SIDE);
-	let height = ((src.height as f64 * factor).round() as usize).clamp(1, SIDE);
-	for y in 0..height {
-		let row = ((y as f64 + 0.5) / factor) as usize;
-		for x in 0..width {
-			let column = ((x as f64 + 0.5) / factor) as usize;
-			let start = (row.min(src.height - 1) * src.width + column.min(src.width - 1)) * 4;
+	let physical = |logical: i32| (f64::from(logical) * scale).round().max(1.);
+	let width = physical(image.destination.w);
+	let height = physical(image.destination.h);
+	let area = smithay::utils::Size::<f64, smithay::utils::Buffer>::from((
+		src.width as f64,
+		src.height as f64,
+	))
+	.to_logical(f64::from(image.scale), image.transform);
+	// Sample the full destination before clipping it to the KMS plane.
+	let step_x = image.source.size.w / width;
+	let step_y = image.source.size.h / height;
+	for y in 0..(height as usize).min(SIDE) {
+		let sy = image.source.loc.y + (y as f64 + 0.5) * step_y;
+		for x in 0..(width as usize).min(SIDE) {
+			let sx = image.source.loc.x + (x as f64 + 0.5) * step_x;
+			let point = smithay::utils::Point::from((sx, sy)).to_buffer(
+				f64::from(image.scale),
+				image.transform,
+				&area,
+			);
+			let row = (point.y as usize).min(src.height - 1);
+			let column = (point.x as usize).min(src.width - 1);
+			let start = (row * src.width + column) * 4;
 			let dst = y * pitch + x * 4;
 			data[dst..dst + 4].copy_from_slice(&src.pixels[start..start + 4]);
 		}
@@ -298,6 +313,9 @@ fn test_cursor_client_scale_alpha_and_stride() {
 				.collect(),
 		}),
 		scale: 2,
+		transform: smithay::utils::Transform::Normal,
+		source: smithay::utils::Rectangle::from_size((2., 1.).into()),
+		destination: (2, 1).into(),
 		hotspot: (1, 0),
 	};
 	let mut data = vec![255; 260 * SIDE];
@@ -308,4 +326,30 @@ fn test_cursor_client_scale_alpha_and_stride() {
 	draw_client(&mut data, 260, &image, 1.);
 	assert_eq!(&data[4..8], &0xff010203u32.to_ne_bytes());
 	assert!(data[8..].iter().all(|v| *v == 0));
+}
+
+#[test]
+fn test_cursor_rotated_viewport_crop_and_plane_clip() {
+	use smithay::utils::{Rectangle, Transform};
+	let mut image = Image {
+		bitmap: std::rc::Rc::new(crate::pointer_image::Bitmap {
+			width: 3,
+			height: 2,
+			pixels: (1u8..=6).flat_map(|p| [p; 4]).collect(),
+		}),
+		scale: 1,
+		transform: Transform::_90,
+		source: Rectangle::new((0., 1.).into(), (2., 2.).into()),
+		destination: (2, 2).into(),
+		hotspot: (0, 0),
+	};
+	let mut data = vec![0; SIDE * SIDE * 4];
+	draw_client(&mut data, SIDE * 4, &image, 1.);
+	assert_eq!(
+		[data[0], data[4], data[SIDE * 4], data[SIDE * 4 + 4]],
+		[2, 5, 1, 4]
+	);
+	image.destination = (128, 2).into();
+	draw_client(&mut data, SIDE * 4, &image, 1.);
+	assert_eq!(data[(SIDE - 1) * 4], 2);
 }

@@ -5,9 +5,11 @@ use smithay::{
 		Resource,
 		protocol::{wl_buffer::WlBuffer, wl_shm::Format, wl_surface::WlSurface},
 	},
+	utils::{Buffer, Logical, Rectangle, Size, Transform},
 	wayland::{
 		compositor::{SurfaceAttributes, with_states},
 		shm::with_buffer_contents,
+		viewporter::{ViewportCachedState, ensure_viewport_valid},
 	},
 };
 use std::{cell::RefCell, rc::Rc};
@@ -52,12 +54,18 @@ pub fn commit(surface: &WlSurface, buffer: Option<&WlBuffer>) {
 pub struct Image {
 	pub bitmap: Rc<Bitmap>,
 	pub scale: i32,
+	pub transform: Transform,
+	pub source: Rectangle<f64, Logical>,
+	pub destination: Size<i32, Logical>,
 	pub hotspot: (i32, i32),
 }
 impl PartialEq for Image {
 	fn eq(&self, other: &Self) -> bool {
 		Rc::ptr_eq(&self.bitmap, &other.bitmap)
 			&& self.scale == other.scale
+			&& self.transform == other.transform
+			&& self.source == other.source
+			&& self.destination == other.destination
 			&& self.hotspot == other.hotspot
 	}
 }
@@ -82,15 +90,29 @@ impl Pointer {
 						.lock()
 						.ok()?
 						.hotspot;
-					let scale = s
-						.cached_state
-						.get::<SurfaceAttributes>()
-						.current()
-						.buffer_scale
-						.max(1);
+					let (scale, transform) = {
+						let mut attributes = s.cached_state.get::<SurfaceAttributes>();
+						let attrs = attributes.current();
+						(
+							attrs.buffer_scale.max(1),
+							Transform::from(attrs.buffer_transform),
+						)
+					};
+					let size =
+						Size::<i32, Buffer>::from((bitmap.width as i32, bitmap.height as i32))
+							.to_logical(scale, transform);
+					let viewport = *s.cached_state.get::<ViewportCachedState>().current();
+					if viewport.src.is_some() && !ensure_viewport_valid(s, size) {
+						return None;
+					}
 					Some(Image {
 						bitmap,
 						scale,
+						transform,
+						source: viewport
+							.src
+							.unwrap_or_else(|| Rectangle::from_size(size.to_f64())),
+						destination: viewport.size().unwrap_or(size),
 						hotspot: hotspot.into(),
 					})
 				});

@@ -549,7 +549,14 @@ The backend retries the hardware cursor after session resume.
 Run `RCOMP_SOFTWARE_CURSOR=1 scripts/test-kms` to force the fallback at 5/3
 scale. The test compares both corner captures with the expected pixels and
 checks that pointer motion skips the application upload. Large images can
-clip at 64 pixels. Cursor viewport transforms and DMA-BUF images remain open.
+clip at 64 pixels. DMA-BUF cursor images remain open.
+
+The SHM cursor path applies the committed buffer transform and scale before
+the viewport crop and destination size. The hotspot stays in surface units.
+The hardware cursor, Vulkan overlay and screencopy use the same sampling
+code. The capture and software cursor tests use a rotated 32 × 40 image
+with a magenta border outside the crop. Both software captures matched
+[the cursor reference](tests/cursor.html) with zero differing pixels at 5/3.
 
 ### Standalone workspace strip
 

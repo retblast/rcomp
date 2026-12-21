@@ -879,7 +879,7 @@ if test -f /tiles; then
  exit 0
 fi
 if test -f /software || test -f /capture; then
- WAYLAND_DEBUG=client scanout_probe ff123456 --crosshair --cursor-canvas 2>/run/base &
+ WAYLAND_DEBUG=client scanout_probe ff123456 --crosshair --cursor-canvas --cursor-viewport 2>/run/base &
  canvas=$!
  for i in $(seq 1 60); do grep -qs CURSOR_FRAME_DONE /run/base && break; sleep .1; done
  grep -q CURSOR_FRAME_DONE /run/base || { cat /run/log; exit 1; }

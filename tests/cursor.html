@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Cursor viewport reference</title>
+<!-- 5049155. KMS 1280x800 at scale 200/120. No text or fonts.
+     A 32x40 SHM cursor at scale 2, rotated 90 degrees. Crop (2,3,9,9)
+     and scale to 12x12 logical pixels. Hotspot (6,6). Use #end after motion. -->
+<style>
+body { margin: 0; overflow: hidden; background: black }
+#window { width: 333px; height: 333px; background: #123456 }
+#end { position: fixed; top: -10px; left: -10px; width: 20px; height: 20px }
+#end:target { left: 1268px; top: 788px }
+#end::before, #end::after { content: ""; position: absolute; background: #34cdef }
+#end::before { left: 8px; width: 4px; height: 100% }
+#end::after { top: 8px; height: 4px; width: 100% }
+</style>
+<div id="window"></div>
+<div id="end"></div>
