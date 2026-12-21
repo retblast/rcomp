@@ -178,8 +178,17 @@ to D-Bus and the user service manager. It starts the RComp graphical
 session target and requests the wlroots backend before starting RShell.
 The launcher stops the session target on exit.
 The login test checks the activation environment, the Screenshot interface
-and the wlroots ScreenCast interface on both logins. These checks do not prove
-an end-to-end PipeWire screen share.
+and the wlroots ScreenCast interface on both logins. Add `--arg screencast true`
+to the login test to capture a monitor through the public ScreenCast portal
+and PipeWire on each login. Only the guest selects Virtual-1 automatically.
+The probe checks the stream dimensions and four consecutive frames after
+one startup buffer. Each frame must show three exact RGB samples from the
+test window. A fourth sample must track a changing marker. The window color
+changes on relogin. A GStreamer client intermittently returned a black
+startup buffer or stalled. The native PipeWire probe does not cover that
+client. Investigate those failures, interactive consent and sustained video
+before the hardware gate.
+The native probe passed twice per VM at 1280×800 with TTY and SDDM login.
 
 Run `nix-build --no-out-link tests/session.nix` for the module test. It
 evaluates NixOS with SDDM, validates the generated desktop entries and

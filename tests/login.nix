@@ -4,7 +4,42 @@
   shellPackage ? pkgs.rshell,
   terminalPackage ? pkgs.rterm,
   sddm ? false,
+  screencast ? false,
 }:
+let
+  python = pkgs.python3.withPackages (ps: [
+    ps.dbus-python
+    ps.pygobject3
+    ps.pycairo
+  ]);
+  reader =
+    pkgs.runCommand "read-stream"
+      {
+        nativeBuildInputs = [
+          pkgs.stdenv.cc
+          pkgs.pkg-config
+        ];
+        buildInputs = [ pkgs.pipewire ];
+      }
+      ''
+        mkdir -p $out
+        cc -Wall -Wextra -Werror ${./stream.c} -o $out/read-stream $(pkg-config --cflags --libs libpipewire-0.3)
+      '';
+  probe = pkgs.writeShellScript "portal-probe" ''
+    export PATH=${reader}:$PATH
+    export GI_TYPELIB_PATH=${
+      pkgs.lib.makeSearchPath "lib/girepository-1.0" [
+        pkgs.gtk3
+        pkgs.gobject-introspection
+        pkgs.gdk-pixbuf
+        pkgs.pango.out
+        pkgs.atk
+        pkgs.harfbuzz
+      ]
+    }
+    exec ${python}/bin/python ${./screencast.py} "$@"
+  '';
+in
 pkgs.testers.runNixOSTest {
   name = if sddm then "rcomp-sddm" else "rcomp-login";
   enableOCR = sddm;
@@ -17,6 +52,11 @@ pkgs.testers.runNixOSTest {
     in
     {
       imports = [ ../nixos-module.nix ];
+      # Automatic selection is restricted to this disposable guest.
+      xdg.portal.wlr.settings.screencast = lib.mkIf screencast {
+        chooser_type = "none";
+        output_name = "Virtual-1";
+      };
       programs.rcomp = {
         enable = true;
         inherit shellPackage terminalPackage;
@@ -72,6 +112,12 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(user + "systemctl --user is-active xdg-desktop-portal-wlr.service", timeout=deadline)
         machine.succeed(user + "busctl --user get-property org.freedesktop.impl.portal.desktop.wlr /org/freedesktop/portal/desktop org.freedesktop.impl.portal.ScreenCast version")
 
+    ${pkgs.lib.optionalString screencast ''
+      def check_stream(output: dict, color: str) -> None:
+          print(machine.succeed(user + f"timeout 30 ${probe} {output['width']} {output['height']} {color}"))
+          machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"windows\":[]'", timeout=deadline)
+    ''}
+
     def unlock(generation: str, workspace: int, wait: timedelta) -> None:
         probe = user + f"rcomp --focus-workspace {generation} {workspace} 87"
         machine.wait_until_succeeds("pgrep -u alice -x 'swaylock|[.]swaylock-wrapp'", timeout=wait)
@@ -91,6 +137,7 @@ pkgs.testers.runNixOSTest {
         state = json.loads(machine.succeed(user + "rcomp --snapshot"))
         assert len(state["outputs"]) == 1
         assert not state["windows"]
+        ${pkgs.lib.optionalString screencast "check_stream(state[\"outputs\"][0], '2468ac')"}
         machine.send_key("meta_l-ret")
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -i rterm", timeout=deadline)
         terminal, = json.loads(machine.succeed(user + "rcomp --snapshot"))["windows"]
@@ -117,6 +164,7 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -F '\"work_area\":{\"x\":0,\"y\":36,'", timeout=deadline)
         fresh = json.loads(machine.succeed(user + "rcomp --snapshot"))
         assert fresh["generation"] != generation and not fresh["windows"]
+        ${pkgs.lib.optionalString screencast "check_stream(fresh[\"outputs\"][0], 'ac6824')"}
         status, reply = machine.execute(user + f"rcomp --logout {generation} confirm 81")
         assert status != 0 and json.loads(reply)["result"] == "stale_session"
         assert json.loads(machine.succeed(user + "rcomp --snapshot"))["generation"] == fresh["generation"]
