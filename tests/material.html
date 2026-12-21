@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>RComp material reference</title>
+<!-- 7162cee, KMS stack, 1280x800, scale 200/120, no text or fonts.
+     A transparent top panel marks a frost region over a white 200x200
+     logical window. Use #none for the unfiltered state. -->
+<style>body{margin:0;background:black}canvas{display:block}</style>
+<canvas id="output" width="1280" height="800"></canvas>
+<script>
+const ctx = document.getElementById("output").getContext("2d");
+ctx.fillStyle = "white";
+ctx.fillRect(0,0,333,333);
+// The edge is vertical throughout the kernel's support. Integrate along x.
+function level(source, down) {
+    const sample = x => {
+        const i = Math.floor(x);
+        const at = j => source[Math.max(0,Math.min(source.length-1,j))];
+        return at(i) + (at(i+1)-at(i))*(x-i);
+    };
+    return Array.from({length:source.length*(down ? .5 : 2)}, (_,i) => {
+        const x = (i+.5)*(down ? 2 : .5)-.5;
+        return Math.round(down
+            ? (2*sample(x)+sample(x-1)+sample(x+1))/4
+            : (sample(x-2)+sample(x+2)+4*(sample(x-1)+sample(x+1))+2*sample(x))/12);
+    });
+}
+let edge = Array.from({length:1280}, (_,i) => i<333 ? 255 : 0);
+if (location.hash !== "#none") {
+    for(const down of [true,true,false,false]) edge = level(edge,down);
+    for(let x=267;x<400;x++){
+        ctx.fillStyle = "rgb("+Array(3).fill(edge[x]).join(",")+")";
+        ctx.fillRect(x,10,1,40);
+    }
+}
+</script>

@@ -9,6 +9,7 @@ mod keyboard;
 mod kms;
 mod layers;
 mod lock;
+mod material;
 mod outputs;
 mod pointer_image;
 mod preferences;

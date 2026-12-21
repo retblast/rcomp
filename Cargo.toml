@@ -1,9 +1,11 @@
 [package]
 name = "rcomp"
-version = "0.2.0-dev.50"
+version = "0.2.0-dev.51"
 edition = "2024"
 
 [dependencies]
+meniscus-core = { git = "https://github.com/retblast/meniscus.git", rev = "8f1b29c53f131d7994a3058292df08cb48325e4b" }
+wayland-scanner = "0.31.11"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 udev = "0.9"

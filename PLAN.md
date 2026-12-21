@@ -1,6 +1,6 @@
 # rcomp Architecture and Roadmap
 
-Status: nested single-window prototype and experimental standalone multi-output KMS backend. Phases 0 through 4 are in progress. The v0.5 target is a full workday on the standalone desktop.
+Status: nested single-window prototype and experimental standalone multi-output KMS backend. Phase 5 includes opt-in Vulkan backdrop blur. The v0.5 target is a full workday on the standalone desktop.
 
 ## 1. Goal
 
@@ -638,7 +638,47 @@ checks unconstrained configure geometry, exact popup pixels, pointer and
 keyboard routing while grabbed, outside-click dismissal, reopening, and
 cleanup when the parent panel closes. Popup textures use the same per-output
 cache with separate keys so they do not clip to the panel rectangle.
-The complete RShell session and blur remain open.
+
+### Meniscus backdrop materials
+
+Standalone RComp advertises [meniscus_material_manager_v1](src/meniscus-v1.xml).
+Clients can call `set_material(surface, role, x, y, width, height)` before
+`wl_surface.commit` on a layer surface or XDG popup. The rectangle uses
+surface-local logical pixels. The last request replaces the previous hint.
+It persists across commits and belongs to the surface. Omit shadows and
+clear margins from the rectangle. Keep the client tint and text in the
+premultiplied client buffer. If the global is absent, use a legible fallback.
+
+The compositor uses Meniscus core's `SurfaceTag` wire names and policy.
+`glass` uses half resolution. `frost` and `dark-frost` use half and quarter
+resolution. The client chooses the light or dark tint. `none`, `paper`,
+unknown roles and empty rectangles disable the effect. Opaque buffer
+formats bypass blur. RShell's `appearance.reduced_transparency` and
+`appearance.power_saver` also bypass it. The corresponding Meniscus policy
+keys `reducedTransparency` and `powerSaver` take precedence.
+
+The Vulkan passes sample the current output before drawing each tagged
+surface. They share two lazy RGBA16F textures per output. At 3840×2160 these
+levels use about 19.8 MiB together. Scissors bound
+the filter footprint and the final write. Cursor-only updates reuse the
+composed image. The compositor does not receive app-internal drawing
+layers. It cannot blur content hidden inside a flattened client buffer.
+
+Run `RCOMP_TEST_MATERIAL=1 scripts/test-kms` for the fractional-scale
+fixture in [the reference](tests/material.html). The VM checks a tagged
+region, the sharp pixels outside it and live preference changes. The
+1280×800 llvmpipe capture matched the browser reference byte for byte. Use
+`#none` for the unfiltered reference. Toolkit adoption, rounded masks,
+projective tilt, and reuse of unchanged backdrop regions between scene
+updates remain open. Measure GPU time and copies before claiming a speedup.
+
+For tilt, keep the backdrop in output coordinates. Project the panel face,
+its rounded mask and its content together. Map input through the inverse
+transform. Keep solid button tilt in the toolkit. A translucent control
+over app content needs a separate layer or local filtering. Test motion
+with a fixed background grid and with reduced motion enabled. Reuse a
+filtered region only while its sampled backdrop and filter settings match.
+Invalidate it on lock, output changes and damage inside the filter margin.
 
 Toplevel `xdg_popup` surfaces reuse the same popup manager and texture cache.
 Popups unconstrain against the owning output using the window's tile or

@@ -5,6 +5,8 @@ mod idle;
 mod lock;
 #[path = "scanout_probe/management.rs"]
 mod management;
+#[path = "scanout_probe/material.rs"]
+mod material;
 #[path = "scanout_probe/screencopy.rs"]
 mod screencopy;
 #[path = "scanout_probe/toplevel_popup.rs"]
@@ -201,11 +203,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	if std::env::args().nth(1).as_deref() == Some("--bar") {
 		let layers: layer::ZwlrLayerShellV1 = globals.bind(q, 4..=4, ())?;
 		let mode = std::env::args().nth(2);
+		let frost = mode.as_deref() == Some("frost");
 		let exclusive = mode.as_deref() == Some("exclusive");
 		let (width, height, color) = if exclusive {
 			(200, 100, 0x00654321u32)
 		} else {
-			(768, 36, 0xff34cdefu32)
+			(768, 36, if frost { 0 } else { 0xff34cdefu32 })
 		};
 		let level = if exclusive {
 			layer::Layer::Overlay
@@ -221,7 +224,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		} else {
 			bar.set_anchor(panel::Anchor::Top | panel::Anchor::Left | panel::Anchor::Right);
 			bar.set_size(0, height);
-			bar.set_exclusive_zone(height as i32);
+			if frost {
+				let manager: material::Manager = globals.bind(q, 1..=1, ())?;
+				manager.set_material(
+					&surface,
+					meniscus_core::theme::SurfaceTag::Frost.as_str().into(),
+					160,
+					6,
+					80,
+					24,
+				);
+				manager.destroy();
+			} else {
+				bar.set_exclusive_zone(height as i32);
+			}
 			if mode.as_deref() == Some("demand") {
 				bar.set_keyboard_interactivity(panel::KeyboardInteractivity::OnDemand);
 			}

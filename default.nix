@@ -19,6 +19,7 @@ pkgs.rustPlatform.buildRustPackage {
     ];
   };
   cargoLock.lockFile = ./Cargo.lock;
+  cargoLock.outputHashes."meniscus-core-0.1.0" = "sha256-9OPrg4PPGUA/apwk2xe/aC1s86tEFQOplgtIGE+XnZo=";
 
   nativeBuildInputs = [ pkgs.pkg-config ];
   buildInputs = with pkgs; [

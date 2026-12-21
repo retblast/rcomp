@@ -266,9 +266,11 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 	let mut input = crate::devices::open(devices, session.clone())?;
 	let (mut display, mut app, listener) = server::init(true)?;
 	let mut feed = crate::ipc::Feed::bind(listener.socket_name().ok_or("missing socket")?)?;
-	let _preferences = crate::preferences::start(app.reduced_motion.clone());
+	let effects = std::sync::Arc::new(std::sync::atomic::AtomicU8::default());
+	let mut preferences = crate::preferences::start(app.reduced_motion.clone(), effects.clone());
 	smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<server::App>(&app.dh);
 	smithay::wayland::viewporter::ViewporterState::new::<server::App>(&app.dh);
+	crate::material::init(&app.dh);
 	crate::screencopy::Screencopy::init(&app.dh, true);
 	app.dmabuf
 		.create_global::<server::App>(&app.dh, [crate::direct::FORMAT]);
@@ -305,6 +307,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			PollFd::new(&input, device_events),
 			PollFd::new(&sessions, PollFlags::IN),
 			PollFd::new(&monitor, PollFlags::IN),
+			preferences.as_ref().map_or_else(
+				|| PollFd::new(&listener, PollFlags::empty()),
+				|stream| PollFd::new(stream, PollFlags::IN),
+			),
 		];
 		let awake = active && heads.iter().any(|h| !h.asleep);
 		let animation_wait = if awake { animation.timeout() } else { None };
@@ -342,6 +348,19 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			Err(e) => return Err(e.into()),
 			Ok(incoming) => incoming,
 		};
+		if !ready[6].is_empty()
+			&& let Some(stream) = preferences.as_mut()
+		{
+			use std::io::Read;
+			if !matches!(stream.read(&mut [0; 256]), Ok(n) if n > 0) {
+				preferences = None;
+			}
+			for scene in &mut app.scenes {
+				if scene.has_panels() || scene.has_window_popups() {
+					scene.invalidate();
+				}
+			}
+		}
 		if ready[4].intersects(PollFlags::ERR | PollFlags::HUP) {
 			return Err("seat connection lost".into());
 		}
@@ -548,6 +567,13 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					}
 					let scene = &mut app.scenes[i];
 					let lock_view = locked.then(|| app.lock.for_output(&scene.output));
+					let flags = effects.load(std::sync::atomic::Ordering::Acquire);
+					head.renderer
+						.set_preferences(meniscus_core::theme::Preferences {
+							reduced_transparency: flags & 1 != 0,
+							power_saver: flags & 2 != 0,
+							..Default::default()
+						});
 					head.submit(
 						&card,
 						scene,

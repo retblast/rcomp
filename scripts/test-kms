@@ -374,6 +374,32 @@ if test -x /bin/rshell-probe; then
  echo RSHELL_DONE
  exit 0
 fi
+if test -f /material; then
+ trap 'if [ "$?" != 0 ]; then tail -40 /run/log /run/panel; fi; poweroff -f' EXIT
+ scanout_probe ffffffff --hide-cursor 2>/run/app &
+ sleep .6
+ scanout_probe --bar frost 2>/run/panel &
+ for i in $(seq 1 100); do grep -qs BAR_FRAME_DONE /run/panel && break; sleep .1; done
+ grep -q BAR_FRAME_DONE /run/panel
+ grep -q 'KMS material=frost bounds=267,10,400,50' /run/log
+ sleep .4
+ echo MATERIAL_FROST
+ sleep .8
+ mkdir -p /tmp/.config/rshell
+ for setting in reduced_transparency power_saver; do
+  printf '{"appearance":{"%s":true}}' "$setting" >/tmp/.config/rshell/shell.json
+  sleep .6
+  echo "MATERIAL_$setting"
+  sleep .7
+  rm /tmp/.config/rshell/shell.json
+  sleep .6
+  echo "RESTORE_$setting"
+  sleep .7
+ done
+ kill -0 "$server"
+ echo MATERIAL_DONE
+ exit 0
+fi
 if test -f /layer; then
  trap 'if [ "$?" != 0 ]; then tail -30 /run/log /run/app /run/panel /run/popup; fi; poweroff -f' EXIT
  WAYLAND_DEBUG=client scanout_probe ff123456 2>/run/app &
@@ -996,6 +1022,10 @@ if [[ ${RCOMP_SOFTWARE_CURSOR:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
  touch "$root/software"
 fi
+if [[ ${RCOMP_TEST_MATERIAL:-0} == 1 ]]; then
+ test "$RCOMP_SCALE_120" = 200
+ touch "$root/material"
+fi
 if [[ ${RCOMP_TEST_LAYER:-0} == 1 ]]; then
  test "$RCOMP_SCALE_120" = 200
  touch "$root/tiles" "$root/layer"
@@ -1138,6 +1168,16 @@ if [[ -f root/lock ]]; then
     esac
     break
    fi
+   sleep .1
+  done
+ done
+ exit 0
+fi
+if [[ -f root/material ]]; then
+ for state in MATERIAL_FROST MATERIAL_reduced_transparency RESTORE_reduced_transparency MATERIAL_power_saver RESTORE_power_saver; do
+  for _ in {1..200}; do
+   grep -qs 'Power down' console && exit 1
+   if grep -qs "$state" console; then echo "screendump $state.ppm"; break; fi
    sleep .1
   done
  done
@@ -1438,6 +1478,36 @@ if [[ -x "$root/bin/rshell-probe" ]]; then
  grep -q 'layer control click output=.* count=1' "$work/console"
  grep -q 'underlay click count=1' "$work/console"
  test -s "$work/RSHELL.ppm"
+ exit 0
+fi
+if [[ -f "$root/material" ]]; then
+ grep -q MATERIAL_DONE "$work/console"
+ cmp "$work/MATERIAL_reduced_transparency.ppm" "$work/MATERIAL_power_saver.ppm"
+ for setting in reduced_transparency power_saver; do
+  cmp "$work/MATERIAL_FROST.ppm" "$work/RESTORE_$setting.ppm"
+ done
+ perl -e '
+  sub frame {
+   open my $fh, "<", shift or die $!;
+   local $/;
+   my $image=<$fh>;
+   $image =~ s/\AP6\n1280 800\n255\n// or die "header";
+   return $image;
+  }
+  my ($plain,$blur)=map {frame($_)} @ARGV;
+  my $row="\xff" x (333*3) . "\0" x ((1280-333)*3);
+  die "plain" unless $plain eq $row x 333 . "\0" x (1280*(800-333)*3);
+  # Exact RGB row from tests/material.html at 200/120.
+  my @gradient=(254,254,252,250,247,243,236,228,218,207,194,181,166,151,135,
+                120,104,89,75,61,48,37,27,19,13,9,5,3,2,1);
+  my $expected="\xff" x (51*3) . join("",map {chr($_) x 3} @gradient) . "\0" x (52*3);
+  for my $y (10..49) {
+   my $offset=($y*1280+267)*3;
+   my $edge=substr($blur,$offset,133*3,substr($plain,$offset,133*3));
+   die "incorrect frost gradient at row $y" unless $edge eq $expected;
+  }
+  die "blur escaped region" unless $blur eq $plain;
+ ' "$work/MATERIAL_reduced_transparency.ppm" "$work/MATERIAL_FROST.ppm"
  exit 0
 fi
 if [[ -f "$root/layer" ]]; then

@@ -1,5 +1,6 @@
 //! Vulkan staging path for KMS devices without shared render buffers.
 mod blit;
+mod kawase;
 mod panels;
 mod region;
 pub(crate) mod slide;
@@ -14,6 +15,8 @@ pub struct Overlay {
 pub struct Scanout {
 	pub previews: slide::Cache,
 	panels: panels::Cache,
+	pyramid: Option<kawase::Pyramid>,
+	preferences: meniscus_core::theme::Preferences,
 	history: region::History,
 	clear: Option<blit::Clear>,
 	stats: bool,
@@ -46,7 +49,10 @@ impl Scanout {
 			sample_count: 1,
 			dimension: gpu::TextureDimension::D2,
 			format: gpu::TextureFormat::Bgra8Unorm,
-			usage: Usage::COPY_SRC | Usage::COPY_DST | Usage::RENDER_ATTACHMENT,
+			usage: Usage::COPY_SRC
+				| Usage::COPY_DST
+				| Usage::RENDER_ATTACHMENT
+				| Usage::TEXTURE_BINDING,
 			view_formats: &[],
 		});
 		let stride = (width * 4).next_multiple_of(gpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -60,6 +66,8 @@ impl Scanout {
 			scaler: None,
 			previews: Default::default(),
 			panels: Default::default(),
+			pyramid: None,
+			preferences: Default::default(),
 			history: Default::default(),
 			clear: None,
 			stats: std::env::var_os("RCOMP_FRAME_STATS").is_some(),
@@ -361,6 +369,7 @@ impl Scanout {
 				(px(r.x + r.w) - px(r.x)) as u32,
 				(px(r.y + r.h) - px(r.y)) as u32,
 			];
+			self.backdrop(panel.surface(), blit, scene.scale.factor());
 			let scaler = self
 				.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
@@ -414,6 +423,7 @@ impl Scanout {
 				clip: [w, h],
 			});
 		blit.origin = [px(base.0 + popup.origin.0), px(base.1 + popup.origin.1)];
+		self.backdrop(surface, blit, scene.scale.factor());
 		let scaler = self
 			.overlay
 			.get_or_insert_with(|| blit::Scaler::new(&self.device, true));

@@ -137,7 +137,7 @@ fn name(display: &OsStr) -> OsString {
 }
 
 const MAX_CLIENTS: usize = u32::BITS as usize;
-const SOURCES: usize = 6;
+const SOURCES: usize = 7;
 const FIRST_CLIENT: usize = SOURCES + 1;
 
 struct Peer {

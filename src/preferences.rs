@@ -1,4 +1,4 @@
-//! Read the shared motion preference without file I/O on the render path.
+//! Read the shared motion and material preferences without file I/O on the render path.
 use rustix::{
 	event::{PollFd, PollFlags, poll},
 	fs::inotify::{self, CreateFlags, WatchFlags},
@@ -13,7 +13,7 @@ use std::{
 	path::{Path, PathBuf},
 	sync::{
 		Arc,
-		atomic::{AtomicBool, Ordering},
+		atomic::{AtomicBool, AtomicU8, Ordering},
 	},
 };
 
@@ -26,11 +26,15 @@ struct Shell {
 #[serde(default)]
 struct Appearance {
 	reduced_motion: bool,
+	reduced_transparency: bool,
+	power_saver: bool,
 }
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Policy {
 	reduced_motion: Option<bool>,
+	reduced_transparency: Option<bool>,
+	power_saver: Option<bool>,
 }
 
 fn read<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
@@ -62,6 +66,15 @@ struct Settings {
 	session: Option<bool>,
 }
 impl Settings {
+	fn effects(&self) -> u8 {
+		let a = &self.shell.appearance;
+		u8::from(
+			self.policy
+				.reduced_transparency
+				.unwrap_or(a.reduced_transparency),
+		) | (u8::from(self.policy.power_saver.unwrap_or(a.power_saver)) << 1)
+	}
+
 	fn refresh(&mut self, paths: &[PathBuf; 2]) -> bool {
 		if let Ok(local) = read(&paths[0]) {
 			self.shell = local;
@@ -86,7 +99,8 @@ fn monitor(
 	paths: [PathBuf; 2],
 	mut settings: Settings,
 	value: Arc<AtomicBool>,
-	stop: UnixStream,
+	effects: Arc<AtomicU8>,
+	mut stop: UnixStream,
 ) -> io::Result<()> {
 	loop {
 		let fd = inotify::init(CreateFlags::CLOEXEC)?;
@@ -113,6 +127,15 @@ fn monitor(
 			}
 		}
 		value.store(settings.refresh(&paths), Ordering::Relaxed);
+		let next = settings.effects();
+		if effects.swap(next, Ordering::Release) != next {
+			use std::io::Write;
+			if let Err(e) = stop.write_all(&[1])
+				&& e.kind() != io::ErrorKind::WouldBlock
+			{
+				return Err(e);
+			}
+		}
 		if names.is_empty() {
 			return Err(io::Error::other("no readable settings directories"));
 		}
@@ -152,7 +175,7 @@ fn monitor(
 	}
 }
 
-pub fn start(value: Arc<AtomicBool>) -> Option<UnixStream> {
+pub fn start(value: Arc<AtomicBool>, effects: Arc<AtomicU8>) -> Option<UnixStream> {
 	let dir = env::var_os("XDG_CONFIG_HOME")
 		.map(PathBuf::from)
 		.or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
@@ -171,14 +194,16 @@ pub fn start(value: Arc<AtomicBool>) -> Option<UnixStream> {
 		..Default::default()
 	};
 	value.store(settings.refresh(&paths), Ordering::Relaxed);
+	effects.store(settings.effects(), Ordering::Release);
 	let (owner, stop) = UnixStream::pair()
-		.map_err(|e| eprintln!("Cannot monitor motion preferences: {e}"))
+		.map_err(|e| eprintln!("Cannot monitor appearance preferences: {e}"))
 		.ok()?;
+	stop.set_nonblocking(true).ok()?;
 	std::thread::Builder::new()
 		.name("preferences".into())
 		.spawn(move || {
-			if let Err(err) = monitor(paths, settings, value, stop) {
-				eprintln!("Motion preference updates stopped: {err}");
+			if let Err(err) = monitor(paths, settings, value, effects, stop) {
+				eprintln!("Appearance preference updates stopped: {err}");
 			}
 		})
 		.map_err(|e| eprintln!("Cannot start preference updates: {e}"))
