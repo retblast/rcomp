@@ -1,0 +1,13 @@
+name: Agent docs
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  agent-docs:
+    uses: retblast/meniscus/.github/workflows/agent-docs.yml@main
