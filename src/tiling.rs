@@ -320,6 +320,9 @@ impl Scene {
 		let offset = f64::from(self.output.current_location().x);
 		if self.tiles.is_empty() {
 			let surface = self.mapped.as_ref()?;
+			if let Some(hit) = self.subsurface_hit(surface, (offset, 0.), x, y) {
+				return Some(hit);
+			}
 			if let Some((w, h, _)) = &self.frame
 				&& self.direct.is_none()
 			{
@@ -344,20 +347,20 @@ impl Scene {
 			return crate::layers::popups::accepts(surface, local)
 				.then(|| (surface.clone(), (offset, 0.)));
 		}
-		self.tiles
-			.iter()
-			.rev()
-			.find(|(s, r)| {
-				r.contains(x - offset, y)
-					&& crate::layers::popups::accepts(
-						s,
-						(
-							(x - offset - f64::from(r.x)).floor() as i32,
-							(y - f64::from(r.y)).floor() as i32,
-						),
-					)
-			})
-			.map(|(s, r)| (s.clone(), (offset + f64::from(r.x), f64::from(r.y))))
+		self.tiles.iter().rev().find_map(|(s, r)| {
+			if !r.contains(x - offset, y) {
+				return None;
+			}
+			let origin = (offset + f64::from(r.x), f64::from(r.y));
+			if let Some(hit) = self.subsurface_hit(s, origin, x, y) {
+				return Some(hit);
+			}
+			crate::layers::popups::accepts(
+				s,
+				((x - origin.0).floor() as i32, (y - origin.1).floor() as i32),
+			)
+			.then(|| (s.clone(), origin))
+		})
 	}
 }
 

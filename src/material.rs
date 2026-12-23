@@ -22,12 +22,17 @@ mod wire {
 }
 use wire::meniscus_material_manager_v1::{MeniscusMaterialManagerV1 as Manager, Request};
 
+const MAX_REGIONS: usize = 64;
+const LEGACY_RADIUS: f64 = 12.0;
+
 #[derive(Default)]
 pub struct Light {
 	managers: std::collections::HashMap<ObjectId, Manager>,
 	last: Option<(ObjectId, f64, f64)>,
 }
 impl Light {
+	/// Publish the cursor light in compositor-global logical coordinates to
+	/// the focused client. The coordinates are not window-local.
 	pub fn publish(&mut self, focus: Option<WlSurface>, x: f64, y: f64) {
 		let Some(surface) = focus else {
 			self.last = None;
@@ -48,7 +53,7 @@ impl Light {
 
 pub fn init(dh: &DisplayHandle) {
 	background::init(dh);
-	dh.create_global::<App, Manager, _>(2, ());
+	dh.create_global::<App, Manager, _>(3, ());
 }
 impl GlobalDispatch<Manager, ()> for App {
 	fn bind(
@@ -65,22 +70,103 @@ impl GlobalDispatch<Manager, ()> for App {
 		}
 	}
 }
-#[derive(Clone, Copy, Default)]
-struct Hint(Option<Material>);
+
+#[derive(Clone, Default)]
+struct Hint {
+	material: Option<Material>,
+	regions: Vec<RegionHint>,
+}
+#[derive(Clone, Copy)]
+struct RegionHint {
+	tag: SurfaceTag,
+	rect: [f64; 4],
+	radius: f64,
+}
 #[derive(Clone, Copy)]
 pub struct Material {
 	pub tag: SurfaceTag,
 	pub rect: [i32; 4],
 	pub optics: bool,
 }
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placement {
+	pub tag: SurfaceTag,
+	/// Clipped rectangle in output pixels.
+	pub rect: [i32; 4],
+	/// Clamped corner radius in logical surface pixels.
+	pub radius: f32,
+	pub optics: bool,
+	pub mask: Vec<[i32; 4]>,
+}
+
 impl Cacheable for Hint {
 	fn commit(&mut self, _: &DisplayHandle) -> Self {
-		*self
+		self.clone()
 	}
 	fn merge_into(self, into: &mut Self, _: &DisplayHandle) {
 		*into = self;
 	}
 }
+
+impl Hint {
+	fn set_material(&mut self, tag: Option<SurfaceTag>, rect: [i32; 4], optics: bool) {
+		*self = Hint::default();
+		if let Some(tag) = tag.filter(|_| rect[2] > 0 && rect[3] > 0) {
+			self.material = Some(Material { tag, rect, optics });
+		}
+	}
+	fn clear_regions(&mut self) {
+		*self = Hint::default();
+	}
+	fn add_region(&mut self, tag: &str, rect: [f64; 4], radius: f64) {
+		// add_region always replaces the legacy single-rectangle hint.
+		self.material = None;
+		let Some(tag) = parse_tag(tag).filter(|tag| tag.wants_blur()) else {
+			return;
+		};
+		let [x, y, width, height] = rect;
+		if !(x.is_finite() && y.is_finite() && width.is_finite() && height.is_finite())
+			|| width <= 0.
+			|| height <= 0.
+		{
+			return;
+		}
+		if self.regions.len() >= MAX_REGIONS {
+			return;
+		}
+		let radius = if radius.is_finite() {
+			radius.max(0.)
+		} else {
+			0.
+		};
+		self.regions.push(RegionHint { tag, rect, radius });
+	}
+}
+
+fn parse_tag(role: &str) -> Option<SurfaceTag> {
+	[
+		SurfaceTag::None,
+		SurfaceTag::Glass,
+		SurfaceTag::Frost,
+		SurfaceTag::DarkFrost,
+		SurfaceTag::Paper,
+	]
+	.into_iter()
+	.find(|tag| tag.as_str() == role)
+}
+
+fn effective_tag(tag: SurfaceTag, preferences: Preferences) -> SurfaceTag {
+	if preferences.high_contrast {
+		SurfaceTag::None
+	} else {
+		tag.effective(preferences)
+	}
+}
+
+fn effects_allowed(preferences: Preferences) -> bool {
+	!(preferences.reduced_transparency || preferences.power_saver || preferences.high_contrast)
+}
+
 impl Dispatch<Manager, ()> for App {
 	fn destroyed(app: &mut Self, _: ClientId, manager: &Manager, _: &()) {
 		app.light.managers.remove(&manager.id());
@@ -95,64 +181,171 @@ impl Dispatch<Manager, ()> for App {
 		_: &DisplayHandle,
 		_: &mut DataInit<'_, Self>,
 	) {
-		if let Request::SetMaterial {
-			surface,
-			role,
-			x,
-			y,
-			width,
-			height,
-		} = request
-		{
-			let tag = [SurfaceTag::Glass, SurfaceTag::Frost, SurfaceTag::DarkFrost]
-				.into_iter()
-				.find(|t| t.as_str() == role);
-			with_states(&surface, |s| {
-				s.cached_state.get::<Hint>().pending().0 =
-					tag.filter(|_| width > 0 && height > 0).map(|tag| Material {
+		match request {
+			Request::SetMaterial {
+				surface,
+				role,
+				x,
+				y,
+				width,
+				height,
+			} => {
+				let tag = [SurfaceTag::Glass, SurfaceTag::Frost, SurfaceTag::DarkFrost]
+					.into_iter()
+					.find(|t| t.as_str() == role);
+				with_states(&surface, |s| {
+					s.cached_state.get::<Hint>().pending().set_material(
 						tag,
-						rect: [x, y, width, height],
-						optics: manager.version() >= 2,
-					});
-			});
+						[x, y, width, height],
+						manager.version() >= 2,
+					);
+				});
+			}
+			Request::ClearRegions { surface } => {
+				with_states(&surface, |s| {
+					s.cached_state.get::<Hint>().pending().clear_regions();
+				});
+			}
+			Request::AddRegion {
+				surface,
+				tag,
+				x,
+				y,
+				width,
+				height,
+				radius,
+			} => {
+				with_states(&surface, |s| {
+					s.cached_state.get::<Hint>().pending().add_region(
+						&tag,
+						[x, y, width, height],
+						radius,
+					);
+				});
+			}
+			Request::Destroy => {}
 		}
 	}
 }
 
-pub fn region(
+pub fn active(surface: &WlSurface) -> bool {
+	let hinted = with_states(surface, |s| {
+		let mut state = s.cached_state.get::<Hint>();
+		let hint = state.current();
+		!hint.regions.is_empty() || hint.material.is_some()
+	});
+	hinted || background::active(surface)
+}
+
+pub fn regions(
 	surface: &WlSurface,
 	blit: Blit,
 	scale: f64,
 	preferences: Preferences,
-) -> Option<(Material, Vec<[i32; 4]>)> {
-	if blit.opaque || !SurfaceTag::Frost.effective(preferences).wants_blur() {
-		return None;
+) -> Vec<Placement> {
+	if blit.opaque || !effects_allowed(preferences) {
+		return Vec::new();
 	}
-	let Some(mut material) = with_states(surface, |s| s.cached_state.get::<Hint>().current().0)
-	else {
-		return background::region(surface, blit, scale);
+	let hint = with_states(surface, |s| s.cached_state.get::<Hint>().current().clone());
+	let background = if hint.regions.is_empty() && hint.material.is_none() {
+		background::region(surface, blit, scale)
+	} else {
+		None
 	};
-	material.tag = material.tag.effective(preferences);
-	if !material.tag.wants_blur() {
+	resolve(&hint, background, blit, scale, preferences)
+}
+
+fn resolve(
+	hint: &Hint,
+	background: Option<(Material, Vec<[i32; 4]>)>,
+	blit: Blit,
+	scale: f64,
+	preferences: Preferences,
+) -> Vec<Placement> {
+	if blit.opaque || !effects_allowed(preferences) {
+		return Vec::new();
+	}
+	if !hint.regions.is_empty() {
+		return hint
+			.regions
+			.iter()
+			.take(MAX_REGIONS)
+			.filter_map(|region| {
+				let tag = effective_tag(region.tag, preferences);
+				if !tag.wants_blur() {
+					return None;
+				}
+				let rect = clip_f64(region.rect, blit, scale)?;
+				Some(Placement {
+					tag,
+					rect,
+					radius: clamp_radius(region.radius, rect, scale),
+					optics: true,
+					mask: Vec::new(),
+				})
+			})
+			.collect();
+	}
+	if let Some(material) = hint.material {
+		let tag = effective_tag(material.tag, preferences);
+		if !tag.wants_blur() {
+			return Vec::new();
+		}
+		let Some(rect) = clip(material.rect, blit, scale) else {
+			return Vec::new();
+		};
+		return vec![Placement {
+			tag,
+			rect,
+			radius: clamp_radius(LEGACY_RADIUS, rect, scale),
+			optics: material.optics,
+			mask: Vec::new(),
+		}];
+	}
+	let Some((material, mask)) = background else {
+		return Vec::new();
+	};
+	let tag = effective_tag(material.tag, preferences);
+	if !tag.wants_blur() {
+		return Vec::new();
+	}
+	vec![Placement {
+		tag,
+		rect: material.rect,
+		radius: clamp_radius(LEGACY_RADIUS, material.rect, scale),
+		optics: false,
+		mask,
+	}]
+}
+
+fn clamp_radius(radius: f64, [l, t, r, b]: [i32; 4], scale: f64) -> f32 {
+	if !radius.is_finite() || radius <= 0. || scale <= 0. {
+		return 0.;
+	}
+	let width = f64::from(r.saturating_sub(l)) / scale;
+	let height = f64::from(b.saturating_sub(t)) / scale;
+	radius.min(width.min(height) * 0.5) as f32
+}
+
+fn clip_f64([x, y, w, h]: [f64; 4], blit: Blit, scale: f64) -> Option<[i32; 4]> {
+	if ![x, y, w, h].into_iter().all(f64::is_finite) || w <= 0. || h <= 0. {
 		return None;
 	}
-	material.rect = clip(material.rect, blit, scale)?;
-	Some((material, Vec::new()))
+	let edge = |axis: usize, n: f64| {
+		let limit = blit.dst[axis].min(blit.clip[axis]);
+		let px = (n * scale).round().clamp(0., f64::from(limit));
+		blit.origin[axis].saturating_add(px as i32)
+	};
+	let r = [edge(0, x), edge(1, y), edge(0, x + w), edge(1, y + h)];
+	(r[2] > r[0] && r[3] > r[1]).then_some(r)
 }
 
 fn clip([x, y, w, h]: [i32; 4], blit: Blit, scale: f64) -> Option<[i32; 4]> {
-	let edge = |axis: usize, n: i32| {
-		let limit = blit.dst[axis].min(blit.clip[axis]);
-		let px = (f64::from(n) * scale).round().clamp(0., f64::from(limit));
-		blit.origin[axis].saturating_add(px as i32)
-	};
-	let r = [
-		edge(0, x),
-		edge(1, y),
-		edge(0, x.saturating_add(w)),
-		edge(1, y.saturating_add(h)),
-	];
-	(r[2] > r[0] && r[3] > r[1]).then_some(r)
+	clip_f64(
+		[f64::from(x), f64::from(y), f64::from(w), f64::from(h)],
+		blit,
+		scale,
+	)
 }
 
 #[test]
@@ -174,4 +367,143 @@ fn test_material_clip_fractional_edges_and_extreme_requests() {
 	);
 	assert_eq!(clip([i32::MIN, 0, i32::MAX, 1], blit, 1.), None);
 	assert_eq!(clip([100, 0, 5, 5], blit, 1.), None);
+}
+
+#[test]
+fn test_material_tag_names_and_unknown_roles() {
+	for (name, tag) in [
+		("none", SurfaceTag::None),
+		("glass", SurfaceTag::Glass),
+		("frost", SurfaceTag::Frost),
+		("dark-frost", SurfaceTag::DarkFrost),
+		("paper", SurfaceTag::Paper),
+	] {
+		assert_eq!(parse_tag(name), Some(tag));
+	}
+	assert_eq!(parse_tag("unknown"), None);
+	assert_eq!(parse_tag("GLASS"), None);
+}
+
+#[test]
+fn test_material_hint_set_clear_add_and_limit() {
+	let mut hint = Hint::default();
+	hint.set_material(Some(SurfaceTag::Glass), [1, 2, 30, 40], true);
+	hint.add_region("frost", [0., 0., 20., 10.], 5.);
+	assert!(hint.material.is_none());
+	assert_eq!(hint.regions.len(), 1);
+	assert_eq!(hint.regions[0].tag, SurfaceTag::Frost);
+	hint.set_material(Some(SurfaceTag::DarkFrost), [1, 2, 30, 40], false);
+	assert!(hint.regions.is_empty());
+	assert_eq!(hint.material.map(|m| m.tag), Some(SurfaceTag::DarkFrost));
+	hint.clear_regions();
+	assert!(hint.material.is_none() && hint.regions.is_empty());
+
+	// Invalid and non-blur tags are dropped after clearing the legacy hint.
+	hint.set_material(Some(SurfaceTag::Glass), [0, 0, 10, 10], true);
+	hint.add_region("frost", [0., 0., 0., 10.], 5.);
+	hint.add_region("unknown", [0., 0., 20., 10.], 5.);
+	hint.add_region("none", [0., 0., 20., 10.], 5.);
+	assert!(hint.material.is_none());
+	assert!(hint.regions.is_empty());
+	for i in 0..(MAX_REGIONS + 8) {
+		hint.add_region("frost", [i as f64, 0., 20., 10.], 5.);
+	}
+	assert_eq!(hint.regions.len(), MAX_REGIONS);
+	assert_eq!(hint.regions[0].rect[0], 0.);
+	assert_eq!(
+		hint.regions[MAX_REGIONS - 1].rect[0],
+		MAX_REGIONS as f64 - 1.
+	);
+}
+
+#[test]
+fn test_material_region_clipping_radius_clamp_and_preference_gate() {
+	let blit = Blit {
+		opaque: false,
+		origin: [10, 20],
+		clip: [100, 100],
+		dst: [200, 200],
+		src: [0.; 4],
+	};
+	let mut hint = Hint::default();
+	hint.add_region("glass", [0., 0., 80., 40.], 40.);
+	let normal = Preferences::default();
+	let list = resolve(&hint, None, blit, 2., normal);
+	assert_eq!(list.len(), 1);
+	assert_eq!(list[0].rect, [10, 20, 110, 100]);
+	// The clipped physical height is 80 px; half is 40 px and the logical
+	// radius is clamped to 20 logical pixels at scale 2.
+	assert_eq!(list[0].radius, 20.);
+	assert_eq!(list[0].tag, SurfaceTag::Glass);
+	assert!(list[0].optics);
+
+	// Smaller output clip further bounds the radius.
+	let small = Blit {
+		clip: [40, 100],
+		..blit
+	};
+	let list = resolve(&hint, None, small, 2., normal);
+	assert_eq!(list[0].rect, [10, 20, 50, 100]);
+	assert_eq!(list[0].radius, 10.);
+
+	for prefs in [
+		Preferences {
+			high_contrast: true,
+			..normal
+		},
+		Preferences {
+			reduced_transparency: true,
+			..normal
+		},
+		Preferences {
+			power_saver: true,
+			..normal
+		},
+	] {
+		assert!(resolve(&hint, None, blit, 2., prefs).is_empty());
+	}
+}
+
+#[test]
+fn test_material_legacy_fallback_and_radius() {
+	let blit = Blit {
+		opaque: false,
+		origin: [0, 0],
+		clip: [200, 200],
+		dst: [200, 200],
+		src: [0.; 4],
+	};
+	let mut hint = Hint::default();
+	hint.set_material(Some(SurfaceTag::Frost), [10, 20, 80, 24], true);
+	let list = resolve(&hint, None, blit, 200. / 120., Preferences::default());
+	assert_eq!(list.len(), 1);
+	assert_eq!(list[0].tag, SurfaceTag::Frost);
+	assert!(list[0].optics);
+	assert!((list[0].radius - 12.).abs() < 1e-6);
+	// v1 material keeps plain blur.
+	hint.set_material(Some(SurfaceTag::Frost), [10, 20, 80, 24], false);
+	assert!(!resolve(&hint, None, blit, 200. / 120., Preferences::default())[0].optics);
+	// Unknown/cleared legacy material has no region.
+	hint.set_material(None, [10, 20, 80, 24], true);
+	assert!(resolve(&hint, None, blit, 1., Preferences::default()).is_empty());
+
+	// Background effects remain a fallback when no Meniscus hint is present.
+	let background = (
+		Material {
+			tag: SurfaceTag::Frost,
+			rect: [10, 20, 90, 44],
+			optics: false,
+		},
+		vec![[10, 20, 90, 44]],
+	);
+	let list = resolve(
+		&Hint::default(),
+		Some(background),
+		blit,
+		1.,
+		Preferences::default(),
+	);
+	assert_eq!(list.len(), 1);
+	assert_eq!(list[0].mask, vec![[10, 20, 90, 44]]);
+	assert!(!list[0].optics);
 }

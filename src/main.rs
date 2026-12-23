@@ -22,6 +22,7 @@ mod screencopy;
 mod scroll;
 mod server;
 mod shortcuts;
+mod subsurface;
 mod swipe;
 mod tiling;
 mod windows;

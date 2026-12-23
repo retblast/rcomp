@@ -882,35 +882,66 @@ clear margins from the rectangle. Keep the client tint and text in the
 premultiplied client buffer. If the global is absent, use a legible fallback.
 
 Bind version 1 for plain blur. Version 2 also requests bevel optics on each
-tagged rectangle. The hint keeps the version used at set time, including
-after the manager is destroyed. RComp uses one cursor light across outputs.
-Only the pointer-focused client receives `cursor_light` events. Binding
-does not replay coordinates. Session lock suppresses delivery. The lock VM
-moves the pointer while locked and checks delivery resumes after unlock.
+tagged rectangle. Version 3 adds `clear_regions` and `add_region` for an
+ordered region list with a per-region tag and corner radius. `set_material`
+clears the pending list and keeps one legacy rectangle. `clear_regions`
+clears both the legacy hint and the list. `add_region` appends one region and
+clears the legacy hint. All hint requests stay double-buffered with the target
+surface commit. The server caps the list at 64 entries, drops invalid or
+non-positive entries, clips each region to the surface and output, and clamps
+the radius to half the shorter clipped side. The hint keeps the version used
+at set time, including after the manager is destroyed. RComp uses one cursor
+light across outputs. Only the pointer-focused client receives `cursor_light`
+events. Binding does not replay coordinates. Coordinates are compositor-global
+logical coordinates, including when pointer focus is on a base surface below
+an overlay. Session lock suppresses delivery. The lock VM moves the pointer
+while locked and checks delivery resumes after unlock.
 
 The compositor uses Meniscus core's `SurfaceTag` wire names and policy.
 `glass` uses half resolution. `frost` and `dark-frost` use half and quarter
 resolution. The client chooses the light or dark tint. `none`, `paper`,
 unknown roles and empty rectangles disable the effect. Opaque buffer
-formats bypass blur. RShell's `appearance.reduced_transparency` and
-`appearance.power_saver` also bypass it. The corresponding Meniscus policy
-keys `reducedTransparency` and `powerSaver` take precedence.
+formats bypass blur. RShell's `appearance.reduced_transparency`,
+`appearance.high_contrast` and `appearance.power_saver` also bypass blur and
+optics. The corresponding Meniscus policy keys `reducedTransparency`,
+`highContrast` and `powerSaver` take precedence.
 
 The Vulkan passes sample the current output before drawing each tagged
-surface. They share two RGBA16F textures per output. Grow the scratch area in
-128-pixel steps around the filter footprint. Keep the sampling grid
-aligned to four output pixels. Expand each source pass by the maximum
-refracted offset, including the outer color channel. At scale 200/120
-glass needs 39 pixels of padding and frost needs 31 pixels at the first
-pass. Keep the final write inside the tagged rectangle.
+surface. A multi-region list shares one blur scratch and one command encoder
+per output. The blur source covers the union of all region bounds and the
+maximum filter padding. Each region then applies its own radius and bevel
+optics once over the shared blurred source. A nested region reuses that source
+with a stronger bevel instead of blurring or tinting twice. Regions are
+scissored individually for their final write. The scratch area grows in
+128-pixel steps around the filter footprint. Keep the sampling grid aligned to
+four output pixels. Expand each source pass by the maximum refracted offset,
+including the outer color channel. At scale 200/120 glass needs 39 pixels of
+padding and frost needs 31 pixels at the first pass. Keep the final write
+inside the tagged rectangle.
 Drop the textures on lock or when preferences disable blur. Also drop them
-when there are no panels, popups or stacked floating windows.
-The VM fixture requests 81,920 bytes of texture data instead of 2,560,000
-for full-output intermediates. This excludes driver overhead and padding.
-A full 3840×2160 effect still needs about 19.8 MiB. Scissors bound
-the filter footprint and the final write. Cursor-only updates reuse the
-composed image. The compositor does not receive app-internal drawing
-layers. It cannot blur content hidden inside a flattened client buffer.
+when there are no panels, popups, overlays, material hints or stacked floating
+windows. The VM fixture requests 81,920 bytes of texture data instead of
+2,560,000 for full-output intermediates. This excludes driver overhead and
+padding. A full 3840×2160 effect still needs about 19.8 MiB. Scissors bound
+the filter footprint and the final write. `RCOMP_FRAME_STATS=1` reports scratch
+bytes, material bounds with radius, per-frame material time and region count.
+Cursor-only updates reuse the composed image. The compositor does not receive
+app-internal drawing layers. It cannot blur content hidden inside a flattened
+client buffer.
+
+Layer-split clients create a `wl_subsurface` child above their base surface.
+The compositor renders base content first, then each subsurface in surface
+tree order. The backdrop source for an overlay surface includes the base
+surface drawn below it. Synchronized subsurface commits apply with the parent
+commit. Pointer hit testing checks subsurface input regions in reverse stack
+order: an empty overlay input region passes pointer input to the base surface,
+and an interactive overlay receives it normally while keyboard focus stays on
+the root toplevel or panel. Subsurface frames update on scale and resize
+commits, invalidate damage, and are removed on surface destruction or loss.
+`RCOMP_TEST_MATERIAL=1 scripts/test-kms` also exercises v3 multi-region,
+nested and radius-clamped regions, live high-contrast toggles, and a patterned
+base window with an overlay subsurface. The VM checks that hover focus changes
+between base and overlay surfaces according to the overlay input region.
 
 Run `RCOMP_TEST_MATERIAL=1 scripts/test-kms` for the fractional-scale
 fixture in [the reference](tests/material.html). The VM checks a tagged

@@ -394,7 +394,11 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				preferences = None;
 			}
 			for scene in &mut app.scenes {
-				if scene.has_panels() || scene.has_window_popups() {
+				if scene.has_panels()
+					|| scene.has_window_popups()
+					|| scene.has_subsurfaces()
+					|| scene.has_material()
+				{
 					scene.invalidate();
 				}
 			}
@@ -610,6 +614,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						.set_preferences(meniscus_core::theme::Preferences {
 							reduced_transparency: flags & 1 != 0,
 							power_saver: flags & 2 != 0,
+							high_contrast: flags & 4 != 0,
 							..Default::default()
 						});
 					let origin = scene.output.current_location();

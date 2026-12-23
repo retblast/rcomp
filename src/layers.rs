@@ -191,11 +191,17 @@ impl Scene {
 					origin.0 + f64::from(popup.origin.0),
 					origin.1 + f64::from(popup.origin.1),
 				);
+				if let Some(hit) = self.subsurface_hit(&popup.frame.surface, at, x, y) {
+					return Some(hit);
+				}
 				if popups::local_point(at, popup.frame.size, x, y)
 					.is_some_and(|point| popups::accepts(&popup.frame.surface, point))
 				{
 					return Some((popup.frame.surface.clone(), at));
 				}
+			}
+			if let Some(hit) = self.subsurface_hit(p.surface(), origin, x, y) {
+				return Some(hit);
 			}
 			let point = ((x - origin.0).floor() as i32, (y - origin.1).floor() as i32);
 			if (0..p.rect.w).contains(&point.0)

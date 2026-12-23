@@ -5,6 +5,7 @@ mod panels;
 mod region;
 pub(crate) mod slide;
 use crate::Result;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use wgpu::{self as gpu, TextureUsages as Usage};
 
 pub struct Overlay {
@@ -327,6 +328,8 @@ impl Scanout {
 		let partial = !scene.floating
 			&& !scene.has_panels()
 			&& !scene.has_window_popups()
+			&& !scene.has_subsurfaces()
+			&& !scene.has_material()
 			&& !scene.changed_tiles.is_empty()
 			&& scene.changed_tiles.len() < scene.tiles.len()
 			&& self.tile_images.len() == scene.tiles.len();
@@ -335,16 +338,33 @@ impl Scanout {
 		if !partial {
 			self.tile_images.clear();
 			self.tile_images.resize(scene.tiles.len(), None);
-		}
-		if scene.tiles.is_empty() && scene.has_window_popups() {
-			// A lone window has no tile. Draw it as the base for its popups.
-			let frame = scene.frame.as_ref();
-			let blit = frame.and_then(|(w, h, _)| scene.blit(*w, *h));
-			self.upload(frame, blit);
-		} else if !partial {
 			self.upload(None, None);
 		}
 		self.paint_panels(scene, false);
+		if scene.tiles.is_empty()
+			&& let Some(surface) = scene.mapped.clone()
+			&& let Some(frame) = scene.frame.as_ref()
+		{
+			// A lone window has no tile. Draw it as the base for popups,
+			// overlays, or material effects.
+			let (w, h, _) = frame;
+			let mut blit = scene
+				.surface_blit(&surface, *w, *h)
+				.unwrap_or(crate::scale::Blit {
+					opaque: false,
+					src: [0., 0., *w as f32, *h as f32],
+					dst: [*w, *h],
+					origin: [0, 0],
+					clip: [*w, *h],
+				});
+			blit.origin = [0, 0];
+			let scale = scene.scale.factor();
+			self.backdrop(&surface, blit, scale);
+			self.overlay
+				.get_or_insert_with(|| blit::Scaler::new(&self.device, true))
+				.draw(&self.device, &self.queue, &self.image, frame, blit);
+			self.paint_children(scene, &surface, blit, scale);
+		}
 		// Non-overlapping tiles without a lower layer only cover the clear color.
 		let lower_layer = scene
 			.panels
@@ -418,6 +438,7 @@ impl Scanout {
 			self.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true))
 				.draw(&self.device, &self.queue, &self.image, frame, blit);
+			self.paint_children(scene, surface, blit, scene.scale.factor());
 		}
 		self.paint_window_popups(scene);
 		self.paint_panels(scene, true);
@@ -470,6 +491,7 @@ impl Scanout {
 			{
 				scaler.paint(&self.device, &self.queue, &self.image, &group, blit);
 			}
+			self.paint_children(scene, panel.surface(), blit, scene.scale.factor());
 			// Popups draw right after their panel. They are not clipped to it.
 			for popup in crate::layers::popups::placed(panel.surface(), &panel.popups, (0, 0))
 				.iter()
@@ -523,6 +545,45 @@ impl Scanout {
 				.texture(source, scaler, &self.device, &self.queue, self.stats)
 		{
 			scaler.paint(&self.device, &self.queue, &self.image, &group, blit);
+		}
+		self.paint_children(scene, surface, blit, scene.scale.factor());
+	}
+	fn paint_children(
+		&mut self,
+		scene: &crate::outputs::Scene,
+		root: &WlSurface,
+		root_blit: crate::scale::Blit,
+		scale: f64,
+	) {
+		let px = |n: i32| (f64::from(n) * scale).round() as i32;
+		for (surface, offset) in crate::subsurface::children(root) {
+			let Some(entry) = scene.subsurfaces.get(&surface) else {
+				continue;
+			};
+			let Some(frame) = entry.frame.as_ref() else {
+				continue;
+			};
+			let (w, h, _) = frame;
+			let mut blit = scene
+				.surface_blit(&surface, *w, *h)
+				.unwrap_or(crate::scale::Blit {
+					opaque: false,
+					src: [0., 0., *w as f32, *h as f32],
+					dst: [*w, *h],
+					origin: [0, 0],
+					clip: [*w, *h],
+				});
+			blit.origin = [
+				root_blit.origin[0] + px(offset.0),
+				root_blit.origin[1] + px(offset.1),
+			];
+			blit.clip = root_blit.clip;
+			// The backdrop source already contains the base surface drawn
+			// immediately below this overlay surface.
+			self.backdrop(&surface, blit, scale);
+			self.overlay
+				.get_or_insert_with(|| blit::Scaler::new(&self.device, true))
+				.draw(&self.device, &self.queue, &self.image, frame, blit);
 		}
 	}
 	pub fn prune_panels(&mut self, scene: &crate::outputs::Scene) {
