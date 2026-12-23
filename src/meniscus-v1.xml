@@ -1,20 +1,28 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="meniscus_v1">
-  <interface name="meniscus_material_manager_v1" version="2">
-    <description summary="optional backdrop material for a surface">
-      Set one surface-local material rectangle on a layer surface, xdg_popup or xdg_toplevel.
-      The last request takes effect with the next wl_surface.commit and persists
-      until replaced. The client draws its premultiplied tint and content.
-      The compositor may omit blur for accessibility, power or resource limits.
-      Destroying the manager does not clear existing hints.
+  <interface name="meniscus_material_manager_v1" version="3">
+    <description summary="optional backdrop material and region hints for a surface">
+      Version 1 sets one surface-local material rectangle on a layer surface,
+      xdg_popup or xdg_toplevel. Version 2 adds cursor_light and plain bevel
+      optics. Version 3 adds an ordered, double-buffered region list with a
+      corner radius and an opaque semantic tag per region.
+
+      Hints are double-buffered with the target wl_surface. Replacing a hint
+      request updates pending state. The last pending state takes effect with
+      the next wl_surface.commit and persists until replaced. The client draws
+      its premultiplied tint and content. The compositor may omit blur or
+      optics for accessibility, power or resource limits. Destroying the
+      manager does not clear existing hints. The compositor may ignore unknown
+      tags and cap the region list; clients should keep it bounded (64 entries).
     </description>
     <request name="destroy" type="destructor"/>
     <request name="set_material">
-      <description summary="replace the pending hint">
+      <description summary="replace the pending hint with one legacy rectangle">
         Use glass, frost or dark-frost to request backdrop blur. Use none or
         paper to clear it. Unknown roles and nonpositive extents clear the hint.
         Coordinates are logical pixels clipped to the surface and output.
-        Version 1 requests plain blur. Version 2 also requests bevel optics.
+        This request works for all versions and clears any pending region list.
+        Version 2 also requests bevel optics.
       </description>
       <arg name="surface" type="object" interface="wl_surface"/>
       <arg name="role" type="string"/>
@@ -32,5 +40,32 @@
       <arg name="x" type="fixed"/>
       <arg name="y" type="fixed"/>
     </event>
+    <request name="clear_regions" since="3">
+      <description summary="replace the pending hint with an empty region list">
+        Clears both the legacy single-rectangle hint and the pending region list
+        for surface. Taking effect requires the next wl_surface.commit.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+    <request name="add_region" since="3">
+      <description summary="append one rounded tagged region to the pending list">
+        Appends a region to the pending region list and clears any legacy
+        single-rectangle hint. All fields are surface-local logical pixels;
+        radius is the corner radius and is clamped by the compositor to half the
+        shorter side. The tag is an opaque semantic key. The list order is the
+        order the client supplied. The pending list takes effect on the next
+        wl_surface.commit and persists until replaced. A client that wants to
+        replace a list calls clear_regions, then add_region for each entry,
+        then commits the surface. Requesting more than 64 regions may be
+        truncated by the compositor.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="tag" type="string"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+      <arg name="width" type="fixed"/>
+      <arg name="height" type="fixed"/>
+      <arg name="radius" type="fixed"/>
+    </request>
   </interface>
 </protocol>

@@ -70,25 +70,26 @@ impl App {
 			self.sync_focus();
 			return;
 		};
-		if let Some(panel) = scene.panels.iter().find(|p| p.owns(&surface)) {
+		let root = self.popup_root_of(&surface);
+		if let Some(panel) = scene.panels.iter().find(|p| p.owns(&root)) {
 			if panel.state.keyboard_interactivity == Keys::OnDemand {
 				self.focus.demand = Some(panel.surface().clone());
 				self.sync_focus();
 			}
 		} else {
-			// A popup click focuses the window that owns the popup.
-			let root = self.popup_root_of(&surface);
+			// A popup or overlay click focuses the window that owns it.
 			self.focus_window(Some(root));
 		}
 	}
 	pub fn follow_window(&mut self, surface: &WlSurface) {
+		let root = self.popup_root_of(surface);
 		if !self.is_locked()
 			&& self.focus.demand.is_none()
-			&& self.focus.window.as_ref() != Some(surface)
-			&& self.scenes.iter().any(|s| s.contains(surface))
+			&& self.focus.window.as_ref() != Some(&root)
+			&& self.scenes.iter().any(|s| s.contains(&root))
 			&& self.exclusive_panel().is_none()
 		{
-			self.focus_window(Some(surface.clone()));
+			self.focus_window(Some(root));
 		}
 	}
 }

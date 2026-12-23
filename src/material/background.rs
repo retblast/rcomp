@@ -60,6 +60,10 @@ pub(super) fn init(dh: &DisplayHandle) {
 	dh.create_global::<App, Manager, _>(1, ());
 }
 
+pub(super) fn active(surface: &WlSurface) -> bool {
+	with_states(surface, |s| s.data_map.get::<Attached>().is_some())
+}
+
 impl GlobalDispatch<Manager, ()> for App {
 	fn bind(
 		_: &mut Self,

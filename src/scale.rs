@@ -73,8 +73,10 @@ impl Scale {
 		((n * 120 + self.0 / 2) / self.0) as i32
 	}
 	pub fn notify(self, surface: &WlSurface) {
-		with_states(surface, |s| {
-			with_fractional_scale(s, |f| f.set_preferred_scale(self.factor()))
+		crate::subsurface::for_each(surface, |surface| {
+			with_states(surface, |s| {
+				with_fractional_scale(s, |f| f.set_preferred_scale(self.factor()))
+			});
 		});
 	}
 }

@@ -145,6 +145,9 @@ impl Scene {
 				offset + f64::from(popup.origin.0),
 				f64::from(popup.origin.1),
 			);
+			if let Some(hit) = self.subsurface_hit(&popup.frame.surface, at, x, y) {
+				return Some(hit);
+			}
 			local_point(at, popup.frame.size, x, y)
 				.is_some_and(|point| accepts(&popup.frame.surface, point))
 				.then(|| (popup.frame.surface.clone(), at))
@@ -240,12 +243,13 @@ impl App {
 			.position(|scene| scene.contains(root))
 			.map(Owner::Window)
 	}
-	/// Root surface of a popup tree. Other surfaces return themselves.
+	/// Root surface of a popup or subsurface tree. Other surfaces return themselves.
 	pub fn popup_root_of(&self, surface: &WlSurface) -> WlSurface {
+		let surface = crate::subsurface::root(surface);
 		self.popups
-			.find_popup(surface)
+			.find_popup(&surface)
 			.and_then(|kind| find_popup_root_surface(&kind).ok())
-			.unwrap_or_else(|| surface.clone())
+			.unwrap_or(surface)
 	}
 	/// Place a popup inside its output and report the geometry to the client.
 	fn popup_geometry(

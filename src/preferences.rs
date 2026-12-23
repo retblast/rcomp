@@ -115,7 +115,9 @@ impl Settings {
 }
 
 fn flags(snapshot: AppearanceSnapshot) -> u8 {
-	u8::from(snapshot.reduced_transparency) | (u8::from(snapshot.power_saver) << 1)
+	u8::from(snapshot.reduced_transparency)
+		| (u8::from(snapshot.power_saver) << 1)
+		| (u8::from(snapshot.high_contrast) << 2)
 }
 
 // Watch directory entries so atomic replacement and first-time creation both

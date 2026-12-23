@@ -25,6 +25,7 @@ pub struct Scene {
 	pub frame: Option<(u32, u32, Vec<u8>)>,
 	pub dirty: bool,
 	pub changed_tiles: Vec<WlSurface>,
+	pub subsurfaces: std::collections::HashMap<WlSurface, crate::subsurface::Frame>,
 }
 impl Scene {
 	pub fn new(dh: &DisplayHandle, name: &str) -> Self {
@@ -53,6 +54,7 @@ impl Scene {
 			frame: None,
 			dirty: false,
 			changed_tiles: Vec::new(),
+			subsurfaces: Default::default(),
 		}
 	}
 	pub fn configure(&mut self, mode: Mode, scale: Scale, x: i32) {
@@ -126,14 +128,26 @@ impl Scene {
 		callbacks
 	}
 }
+impl Scene {
+	pub fn has_material(&self) -> bool {
+		self.mapped.as_ref().is_some_and(crate::material::active)
+			|| self
+				.tiles
+				.iter()
+				.any(|(surface, _)| crate::material::active(surface))
+			|| self.subsurfaces.keys().any(crate::material::active)
+	}
+}
+
 impl App {
 	pub fn scene_index(&self, surface: &WlSurface) -> usize {
+		let root = crate::subsurface::root(surface);
 		self.scenes
 			.iter()
 			.position(|s| {
-				s.contains(surface)
-					|| s.owns_window_popup(surface)
-					|| s.panels.iter().any(|p| p.owns(surface))
+				s.contains(&root)
+					|| s.owns_window_popup(&root)
+					|| s.panels.iter().any(|p| p.owns(&root))
 			})
 			.or_else(|| self.scenes.iter().position(|s| s.mapped.is_none()))
 			.unwrap_or(0)

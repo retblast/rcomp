@@ -9,6 +9,8 @@ mod lock;
 mod management;
 #[path = "scanout_probe/material.rs"]
 mod material;
+#[path = "scanout_probe/overlay.rs"]
+mod overlay;
 #[path = "scanout_probe/presentation.rs"]
 mod presentation;
 #[path = "scanout_probe/screencopy.rs"]
@@ -29,7 +31,10 @@ use std::{
 use wayland_client::{
 	Connection, Dispatch, QueueHandle, delegate_noop,
 	globals::{GlobalListContents, registry_queue_init},
-	protocol::{wl_buffer, wl_callback, wl_compositor, wl_registry, wl_surface},
+	protocol::{
+		wl_buffer, wl_callback, wl_compositor, wl_registry, wl_subcompositor, wl_subsurface,
+		wl_surface,
+	},
 };
 use wayland_protocols::{
 	wp::linux_dmabuf::zv1::client::{
@@ -73,6 +78,7 @@ struct State {
 	presented: bool,
 	released: [bool; 4],
 	popup: Popup,
+	overlay_surface: Option<wl_surface::WlSurface>,
 }
 /// Pointer and popup bookkeeping for `--bar popup`.
 #[derive(Default)]
@@ -87,6 +93,8 @@ struct Popup {
 }
 delegate_noop!(State: ignore wl_surface::WlSurface);
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
+delegate_noop!(State: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(State: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(State: ignore linux::ZwpLinuxDmabufV1);
 delegate_noop!(State: ignore params::ZwpLinuxBufferParamsV1);
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
@@ -198,6 +206,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		}
 		return Ok(());
 	}
+	if matches!(
+		std::env::args().nth(1).as_deref(),
+		Some("--overlay" | "--overlay-interactive")
+	) {
+		let interactive = std::env::args().nth(1).as_deref() == Some("--overlay-interactive");
+		return overlay::run(&mut state, &mut queue, &globals, interactive);
+	}
 	let compositor: wl_compositor::WlCompositor = globals.bind(q, 4..=4, ())?;
 	let shell: xdg_wm_base::XdgWmBase = globals.bind(q, 1..=1, ())?;
 	let dma: linux::ZwpLinuxDmabufV1 = globals.bind(q, 3..=3, ())?;
@@ -211,17 +226,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		let mode = std::env::args().nth(2);
 		let glass = mode.as_deref() == Some("glass");
 		let corner = mode.as_deref() == Some("corner");
-		let optics = glass || corner || mode.as_deref() == Some("optics");
+		let v3 = matches!(mode.as_deref(), Some("v3" | "nested" | "radius"));
+		let optics = glass || corner || mode.as_deref() == Some("optics") || v3;
 		let standard = mode.as_deref() == Some("region");
-		let material_panel = standard || optics || mode.as_deref() == Some("frost");
+		let material_panel = standard || optics || mode.as_deref() == Some("frost") || v3;
 		let background = mode.as_deref() == Some("background");
 		let exclusive = mode.as_deref() == Some("exclusive");
+		let panel_height = if v3 { 80 } else { 36 };
 		let (width, height, color) = if background {
 			(200, 200, 0xffffffffu32)
 		} else if exclusive {
 			(200, 100, 0x00654321u32)
 		} else {
-			(768, 36, if material_panel { 0 } else { 0xff34cdefu32 })
+			(
+				768,
+				panel_height,
+				if material_panel { 0 } else { 0xff34cdefu32 },
+			)
 		};
 		let level = if background {
 			layer::Layer::Background
@@ -243,18 +264,116 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			bar.set_anchor(panel::Anchor::Top | panel::Anchor::Left | panel::Anchor::Right);
 			bar.set_size(0, height);
 			if material_panel && !standard {
-				let version = if optics { 2 } else { 1 };
-				let manager: material::Manager = globals.bind(q, version..=version, ())?;
-				use meniscus_core::theme::SurfaceTag;
-				let (tag, x) = if glass {
-					(SurfaceTag::Glass, 60)
-				} else if corner {
-					(SurfaceTag::Frost, 190)
+				if v3 {
+					let manager: material::Manager = globals.bind(q, 3..=3, ())?;
+					manager.clear_regions(&surface);
+					match mode.as_deref() {
+						Some("v3") => {
+							manager.add_region(
+								&surface,
+								"glass".into(),
+								24.0,
+								8.0,
+								720.0,
+								64.0,
+								32.0,
+							);
+							manager.add_region(
+								&surface,
+								"frost".into(),
+								48.0,
+								24.0,
+								112.0,
+								32.0,
+								16.0,
+							);
+							manager.add_region(
+								&surface,
+								"dark-frost".into(),
+								176.0,
+								24.0,
+								112.0,
+								32.0,
+								16.0,
+							);
+							manager.add_region(
+								&surface,
+								"glass".into(),
+								480.0,
+								16.0,
+								180.0,
+								48.0,
+								100.0,
+							);
+						}
+						Some("nested") => {
+							manager.add_region(
+								&surface,
+								"glass".into(),
+								24.0,
+								8.0,
+								720.0,
+								64.0,
+								32.0,
+							);
+							for x in [48.0, 176.0, 304.0] {
+								manager.add_region(
+									&surface,
+									"frost".into(),
+									x,
+									24.0,
+									112.0,
+									32.0,
+									16.0,
+								);
+							}
+						}
+						Some("radius") => {
+							manager.add_region(
+								&surface,
+								"frost".into(),
+								48.0,
+								8.0,
+								180.0,
+								64.0,
+								4.0,
+							);
+							manager.add_region(
+								&surface,
+								"frost".into(),
+								252.0,
+								8.0,
+								180.0,
+								64.0,
+								20.0,
+							);
+							manager.add_region(
+								&surface,
+								"glass".into(),
+								456.0,
+								8.0,
+								180.0,
+								64.0,
+								100.0,
+							);
+						}
+						_ => {}
+					}
+					manager.destroy();
 				} else {
-					(SurfaceTag::Frost, 160)
-				};
-				manager.set_material(&surface, tag.as_str().into(), x, 6, 80, 24);
-				manager.destroy();
+					let version = if optics { 2 } else { 1 };
+					let manager: material::Manager = globals.bind(q, version..=version, ())?;
+					use meniscus_core::theme::SurfaceTag;
+					let (tag, x) = if glass {
+						(SurfaceTag::Glass, 60)
+					} else if corner {
+						(SurfaceTag::Frost, 190)
+					} else {
+						(SurfaceTag::Frost, 160)
+					};
+					manager.set_material(&surface, tag.as_str().into(), x, 6, 80, 24);
+					manager.destroy();
+				}
 			} else if !standard {
 				bar.set_exclusive_zone(height as i32);
 			}

@@ -85,6 +85,8 @@ impl DisplayHead {
 			self.renderer.prune_panels(app);
 			if !app.has_panels()
 				&& !app.has_window_popups()
+				&& !app.has_subsurfaces()
+				&& !app.has_material()
 				&& (!app.floating || app.tiles.len() < 2)
 			{
 				self.renderer.release_blur();
@@ -95,6 +97,8 @@ impl DisplayHead {
 			let (w, h) = self.output.mode.size();
 			if !app.has_panels()
 				&& !app.has_window_popups()
+				&& !app.has_subsurfaces()
+				&& !app.has_material()
 				&& app.tiles.is_empty()
 				&& self.cursor.overlay.is_none()
 				&& frame.plain
@@ -126,7 +130,11 @@ impl DisplayHead {
 		if stats && !refresh {
 			eprintln!("KMS cursor-only app_upload_bytes=0");
 		}
-		let composed = app.has_panels() || !app.tiles.is_empty() || app.has_window_popups();
+		let composed = app.has_panels()
+			|| !app.tiles.is_empty()
+			|| app.has_window_popups()
+			|| app.has_subsurfaces()
+			|| app.has_material();
 		if !sliding && refresh && composed {
 			self.renderer.compose_tiles(app, parked);
 		}

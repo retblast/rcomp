@@ -165,9 +165,21 @@ impl CompositorHandler for App {
 		self.lock_forget(surface);
 		self.popup_forget(surface);
 		self.remove_panel(surface);
+		crate::subsurface::forget(self, surface);
 	}
 	fn commit(&mut self, surface: &WlSurface) {
+		if self.standalone {
+			crate::subsurface::prune(self);
+		}
 		if self.lock_commit(surface) || self.popup_commit(surface) || self.panel_commit(surface) {
+			return;
+		}
+		if self.standalone && crate::subsurface::commit(self, surface) {
+			if self.swipe.progress() != 0. {
+				for scene in &mut self.scenes {
+					scene.invalidate();
+				}
+			}
 			return;
 		}
 		let changed = self.standalone && crate::tiling::minimum_changed(surface);
