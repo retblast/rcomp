@@ -957,9 +957,10 @@ straight rim must preserve the gradient. The 266 previously changed pixels
 came from insufficient filter padding. Glass over solid white now matches
 the plain frame exactly. Moving the curved frost rim across the contrast
 edge changed 454 pixels, all inside the bevel.
-Toolkit adoption, rounded masks, projective tilt, and reuse of unchanged
-backdrop regions between scene updates remain open. Measure GPU time
-and copies before claiming a speedup.
+Toolkit adoption and projective tilt remain open. Reuse of unchanged
+backdrop regions between scene updates remains open; measure GPU time and
+copies before claiming a speedup. Hardware GPU KMS timing and physical
+display acceptance remain open; the VM material checks use llvmpipe.
 
 For tilt, keep the backdrop in output coordinates. Project the panel face,
 its rounded mask and its content together. Map input through the inverse

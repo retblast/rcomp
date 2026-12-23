@@ -5,6 +5,10 @@ export RCOMP_SCALE_120=${RCOMP_SCALE_120:-200}
 case "$RCOMP_SCALE_120" in 120|160|200) ;; *) exit 2;; esac
 work=$(mktemp -d "$PWD/target/kms.XXXXXX")
 root=$work/root
+# Resolve guest libraries from the binary RUNPATH, not the caller's environment.
+ldd_clean() {
+	env -u LD_LIBRARY_PATH ldd "$@"
+}
 cleanup_guest() {
  local status=$?
  if [[ -f $work/initrd ]]; then rm -- "$work/initrd"; fi
@@ -33,12 +37,12 @@ cp "${deps[5]}/bin/weston-flower" "$root/bin/"
 cp "${deps[6]}/bin/seatd" "$root/bin/"
 cp "${RCOMP_BINARY:-target/debug/rcomp}" "$root/bin/"
 cp target/debug/examples/scanout_probe "$root/bin/"
-cp -L "$(ldd "$root/bin/weston-flower" | awk '$1=="libwayland-client.so.0"{print $3}')" "$root/lib/"
+cp -L "$(ldd_clean "$root/bin/weston-flower" | awk '$1=="libwayland-client.so.0"{print $3}')" "$root/lib/"
 cp -L "$(command -v udevadm)" "$root/bin/udevadm"
 ln -s udevadm "$root/bin/systemd-udevd"
 mkdir -p "$root/etc/udev/rules.d"
 echo 'SUBSYSTEM=="input", KERNEL=="event*", IMPORT{builtin}="input_id"' > "$root/etc/udev/rules.d/60-input.rules"
-input_lib=$(ldd "$root/bin/rcomp" | awk '$1=="libinput.so.10"{print $3}')
+input_lib=$(ldd_clean "$root/bin/rcomp" | awk '$1=="libinput.so.10"{print $3}')
 quirks=${input_lib%/lib/*}/share/libinput
 mkdir -p "$root$quirks"
 cp "$quirks"/*.quirks "$root$quirks/"
@@ -83,14 +87,17 @@ cp "$(fc-match -f '%{file}' 'DejaVu Sans')" "$root/fonts/"
 cat >"$root/etc/fonts/fonts.conf" <<'XML'
 <fontconfig><dir>/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>
 XML
-cp -L "$(ldd "$(command -v fc-match)" | awk '$1=="libfontconfig.so.1"{print $3}')" "$root/lib/"
-cp -L "$(ldd "$root/bin/rcomp" | awk '$1=="libxkbcommon.so.0"{print $3}')" "$root/lib/"
-ldd "$shell" | awk '/=> \//{print $3}' | xargs -I{} cp --update=none -L {} "$root/lib/"
+cp -L "$(ldd_clean "$(command -v fc-match)" | awk '$1=="libfontconfig.so.1"{print $3}')" "$root/lib/"
+cp -L "$(ldd_clean "$root/bin/rcomp" | awk '$1=="libxkbcommon.so.0"{print $3}')" "$root/lib/"
+ldd_clean "$shell" | awk '/=> \//{print $3}' | xargs -I{} cp --update=none -L {} "$root/lib/"
 extra_libs+=("$root"/lib/*.so* "$root/bin/rshell-probe")
 fi
 for exe in "${extra_libs[@]}" "$root"/bin/{rcomp,scanout_probe,weston-flower,udevadm,seatd} "$driver" "${deps[3]}/lib/libvulkan.so.1"; do
-	ldd "$exe" | awk '/=> \//{print $3} /^\s*\/nix/{print $1} $1 ~ /^\/nix/{print $1}'
-done | sort -u | while read -r lib; do install -D -m 755 "$lib" "$root$lib"; done
+	ldd_clean "$exe" | awk '/=> \//{print $3} /^\s*\/nix/{print $1} $1 ~ /^\/nix/{print $1}'
+done | sort -u | while read -r lib; do
+	mkdir -p "$root$(dirname "$lib")"
+	cp -L "$(readlink -f "$lib")" "$root$lib"
+done
 extra_modules=()
 if [[ ${RCOMP_TEST_SWIPE:-0} == 1 ]]; then
  extra_modules+=(uinput)
