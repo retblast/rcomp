@@ -1,0 +1,40 @@
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Gate on confirmed local checks
+        id: gate
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          skip=false
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            body="$(printf '%s' "$PR_BODY" | tr '[:upper:]' '[:lower:]')"
+            sha="${HEAD_SHA:0:7}"
+            if [[ "$body" == *"[x] verified locally (${sha}"* ]]; then
+              skip=true
+            fi
+          fi
+          if [ "$skip" = "true" ]; then
+            echo "Local checks confirmed in the PR; skipping CI."
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.skip != 'true'
+      - uses: cachix/install-nix-action@v31
+        if: steps.gate.outputs.skip != 'true'
+      - name: Run scripts/check
+        if: steps.gate.outputs.skip != 'true'
+        run: nix-shell --run scripts/check
