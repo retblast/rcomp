@@ -197,6 +197,7 @@ impl Scanout {
 		let size = self.image.size();
 		if refresh {
 			self.upload(frame, blit);
+			self.history.add(region::Region::full(size));
 		}
 		// Save only the covered rectangle. Restore it after the staging copy so
 		// cursor-only frames can reuse the clean application texture.

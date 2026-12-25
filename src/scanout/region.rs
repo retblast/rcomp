@@ -75,7 +75,9 @@ impl History {
 		self.overlay_history = [overlay, self.overlay_history[0]];
 		if !self.primed {
 			self.primed = true;
-			self.previous = current;
+			// Both KMS back buffers start uninitialized; force full damage on the
+			// second call as well so the alternate buffer is fully populated.
+			self.previous = Some(full);
 			return full;
 		}
 		if current.is_none() && overlay.is_none() && old_overlay.is_none() {
@@ -123,7 +125,9 @@ fn test_region_alternating_buffers_and_overlay() {
 		right: 142,
 		bottom: 137,
 	};
-	// First frame returns full.
+	// First two frames return full so both alternating KMS buffers are initialized.
+	history.add(left);
+	assert_eq!(history.advance(size, None), full);
 	history.add(left);
 	assert_eq!(history.advance(size, None), full);
 	// Alternating left/right app damage with no overlay.
@@ -139,6 +143,8 @@ fn test_region_alternating_buffers_and_overlay() {
 	assert_eq!(history.advance(size, Some(cur_a)), cur_a);
 	// Empty advance (no damage, no overlay, no old overlay) returns full.
 	history.invalidate();
+	assert_eq!(history.advance(size, None), full);
+	history.add(left);
 	assert_eq!(history.advance(size, None), full);
 	history.add(left);
 	assert_eq!(history.advance(size, None), left);
