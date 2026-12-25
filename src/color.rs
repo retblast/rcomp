@@ -161,9 +161,6 @@ impl SceneColor {
 		backend: &mut dyn link::KmsBackend,
 	) -> Result<link::CommitOutcome, link::LinkError> {
 		let desired = KmsColorState::from_plan(connector, &self.plan, buffer_format_fourcc);
-		if let Some(meta) = desired.hdr_metadata {
-			let _blob = meta.to_drm_blob();
-		}
 		self.tx.apply(backend, desired)
 	}
 }

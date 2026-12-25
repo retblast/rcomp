@@ -47,6 +47,7 @@ struct Output {
 	mode: Mode,
 	edid_caps: crate::color::EdidCapabilities,
 	plane_caps: crate::color::KmsPlaneCaps,
+	dpms_prop: Option<drm::control::property::Handle>,
 }
 
 impl Card {
@@ -56,33 +57,27 @@ impl Card {
 	) -> Result<(
 		DisplayProfile,
 		crate::color::EdidCapabilities,
-		crate::color::KmsPlaneCaps,
+		Option<drm::control::property::Handle>,
 	)> {
 		let panel = info.interface() == connector::Interface::EmbeddedDisplayPort
 			&& info.interface_id() == 1;
 		let mut edid_bytes = Vec::new();
-		let mut plane_caps = crate::color::KmsPlaneCaps::default();
+		let mut dpms_prop = None;
 		for (&key, &value) in self.get_properties(info.handle())?.iter() {
 			let prop = self.get_property(key)?;
 			match prop.name().to_bytes() {
 				b"EDID" if value != 0 => {
 					edid_bytes = self.get_property_blob(value).unwrap_or_default();
 				}
-				b"max bpc" => {
-					plane_caps.has_max_bpc_prop = true;
-				}
-				b"Colorspace" => {
-					plane_caps.has_colorspace_prop = true;
-				}
-				b"HDR_OUTPUT_METADATA" => {
-					plane_caps.has_hdr_metadata_prop = true;
+				b"DPMS" => {
+					dpms_prop = Some(key);
 				}
 				_ => {}
 			}
 		}
 		let profile = DisplayProfile::detect(panel, &edid_bytes);
 		let edid_caps = crate::color::EdidCapabilities::parse(&edid_bytes);
-		Ok((profile, edid_caps, plane_caps))
+		Ok((profile, edid_caps, dpms_prop))
 	}
 	fn scale(info: &connector::Info, profile: DisplayProfile) -> Result<Scale> {
 		if let Ok(value) = std::env::var("RCOMP_SCALE_120") {
@@ -123,7 +118,7 @@ impl Card {
 					}
 				}
 			}
-			let (profile, edid_caps, _) = self.edid_and_profile(&info)?;
+			let (profile, edid_caps, dpms_prop) = self.edid_and_profile(&info)?;
 			let scale = Self::scale(&info, profile)?;
 			candidates.push((
 				info.to_string(),
@@ -133,9 +128,10 @@ impl Card {
 				choices,
 				profile,
 				edid_caps,
+				dpms_prop,
 			));
 		}
-		candidates.sort_by_key(|(name, _, _, _, _, profile, _)| {
+		candidates.sort_by_key(|(name, _, _, _, _, profile, _, _)| {
 			(
 				*profile != DisplayProfile::CrtHdmi,
 				name.starts_with("eDP-"),
@@ -148,19 +144,22 @@ impl Card {
 		Ok(candidates
 			.into_iter()
 			.zip(routes::assign(&choices))
-			.filter_map(|((name, scale, connector, mode, _, _, edid_caps), crtc)| {
-				let crtc = crtc?;
-				let plane_caps = atomic::probe_plane_caps(self, connector, Some(crtc));
-				Some(Output {
-					name,
-					scale,
-					connector,
-					mode,
-					crtc,
-					edid_caps,
-					plane_caps,
-				})
-			})
+			.filter_map(
+				|((name, scale, connector, mode, _, _, edid_caps, dpms_prop), crtc)| {
+					let crtc = crtc?;
+					let plane_caps = atomic::probe_plane_caps(self, connector, Some(crtc));
+					Some(Output {
+						name,
+						scale,
+						connector,
+						mode,
+						crtc,
+						edid_caps,
+						plane_caps,
+						dpms_prop,
+					})
+				},
+			)
 			.collect())
 	}
 	fn buffer(&self, size: (u32, u32)) -> Result<(DumbBuffer, framebuffer::Handle)> {
@@ -189,6 +188,7 @@ struct DisplayHead {
 	front: Option<prime::ScanoutBuffer>,
 	retired: Option<prime::ScanoutBuffer>,
 	output: Output,
+	color_props: atomic::ColorProps,
 	renderer: Scanout,
 	buffers: [(DumbBuffer, framebuffer::Handle); 2],
 	back: usize,
@@ -236,7 +236,9 @@ impl DisplayHead {
 			app.color.plan.wire_bpc.bits(),
 			app.color.plan.dither_mode,
 		);
-		let mut backend = atomic::DrmColorBackend::new(card, output.connector);
+		let mut color_props = atomic::ColorProps::new(card, output.connector);
+		let mut backend =
+			atomic::DrmColorBackend::with_props(card, output.connector, &mut color_props);
 		if let Err(err) = app
 			.color
 			.commit_kms_state(output.name.clone(), 0x3432_5258, &mut backend)
@@ -268,6 +270,7 @@ impl DisplayHead {
 			front: None,
 			retired: None,
 			output,
+			color_props,
 			renderer,
 			buffers,
 			back: 1,
@@ -679,7 +682,11 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						scene.color.plan.wire_bpc.bits(),
 						scene.color.plan.dither_mode,
 					);
-					let mut backend = atomic::DrmColorBackend::new(&card, head.output.connector);
+					let mut backend = atomic::DrmColorBackend::with_props(
+						&card,
+						head.output.connector,
+						&mut head.color_props,
+					);
 					if let Err(err) = scene.color.commit_kms_state(
 						head.output.name.clone(),
 						0x3432_5258,

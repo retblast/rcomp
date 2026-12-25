@@ -44,12 +44,14 @@ pub(super) fn dispatch(app: &mut App, card: &Card, heads: &mut [DisplayHead], ac
 		if !req.live() {
 			return false;
 		}
-		let head = app
-			.scenes
-			.iter()
-			.position(|s| s.output.owns(&req.output))
-			.and_then(|i| heads.get_mut(i));
-		let Some(head) = head.filter(|h| active && !locked && !h.asleep) else {
+		let Some(scene_idx) = app.scenes.iter().position(|s| s.output.owns(&req.output)) else {
+			req.frame.failed();
+			return false;
+		};
+		let Some(head) = heads
+			.get_mut(scene_idx)
+			.filter(|h| active && !locked && !h.asleep)
+		else {
 			req.frame.failed();
 			return false;
 		};
@@ -58,13 +60,7 @@ pub(super) fn dispatch(app: &mut App, card: &Card, heads: &mut [DisplayHead], ac
 			return true;
 		}
 		req.wait_or_copy(head.capture.scene, head.capture.cursor, || {
-			let _capture_color = app.scenes[app
-				.scenes
-				.iter()
-				.position(|s| s.output.owns(&req.output))
-				.unwrap_or(0)]
-			.color
-			.capture_info();
+			let _capture_color = app.scenes[scene_idx].color.capture_info();
 			head.copy_to(card, req.region, &req.buffer, req.overlay_cursor)
 		})
 	});
