@@ -14,13 +14,14 @@ use wgpu::*;
 /// Cached GPU resources for the final FP16 -> output encode pass.
 pub(super) struct ColorPass {
 	pipeline: RenderPipeline,
-	sampler: Sampler,
 	uniform: Buffer,
-	shaper: Texture,
-	lut3d: Texture,
+	bind_group: BindGroup,
 	frame_index: u32,
 	last_hash: Option<u64>,
+	target_format: TextureFormat,
 	pub intermediate: Texture,
+	output: Option<Texture>,
+	output_view: Option<TextureView>,
 }
 
 /// Inputs for a single FP16 -> output encode dispatch.
@@ -91,15 +92,28 @@ impl ColorPass {
 		});
 		let shaper = create_shaper_texture(device, queue, &Shaper1D::identity(2));
 		let lut3d = create_lut3d_texture(device, queue, &Lut3D::identity(2));
+		let src_view = intermediate.create_view(&Default::default());
+		let shaper_view = shaper.create_view(&Default::default());
+		let lut_view = lut3d.create_view(&Default::default());
+		let bind_group = create_bind_group(
+			device,
+			&pipeline,
+			&src_view,
+			&sampler,
+			&shaper_view,
+			&lut_view,
+			&uniform,
+		);
 		Self {
 			pipeline,
-			sampler,
 			uniform,
-			shaper,
-			lut3d,
+			bind_group,
 			frame_index: 0,
 			last_hash: None,
+			target_format,
 			intermediate,
+			output: None,
+			output_view: None,
 		}
 	}
 
@@ -111,18 +125,29 @@ impl ColorPass {
 		shaper: &Shaper1D,
 		lut: &Lut3D,
 	) {
-		self.shaper = create_shaper_texture(device, queue, shaper);
-		self.lut3d = create_lut3d_texture(device, queue, lut);
+		let sampler = device.create_sampler(&SamplerDescriptor {
+			mag_filter: FilterMode::Linear,
+			min_filter: FilterMode::Linear,
+			..Default::default()
+		});
+		let shaper = create_shaper_texture(device, queue, shaper);
+		let shaper_view = shaper.create_view(&Default::default());
+		let lut3d = create_lut3d_texture(device, queue, lut);
+		let lut_view = lut3d.create_view(&Default::default());
+		let src_view = self.intermediate.create_view(&Default::default());
+		self.bind_group = create_bind_group(
+			device,
+			&self.pipeline,
+			&src_view,
+			&sampler,
+			&shaper_view,
+			&lut_view,
+			&self.uniform,
+		);
 		self.last_hash = None;
 	}
 
-	pub(super) fn encode(
-		&mut self,
-		device: &Device,
-		queue: &Queue,
-		target: &Texture,
-		req: EncodeRequest<'_>,
-	) {
+	fn prepare_uniform(&mut self, queue: &Queue, req: EncodeRequest<'_>) {
 		let primaries = primaries_matrix(req.source_state.primaries, req.output_state.primaries);
 		let night = night_light_matrix(
 			req.output_state.night_light_kelvin,
@@ -132,6 +157,13 @@ impl ColorPass {
 		let src_peak = (req.source_state.luminance.max_nits.get() * lum).max(1.0);
 		let dst_peak = req.output_state.luminance().max_nits.get().max(1.0);
 		let src_peak_ratio = src_peak / dst_peak;
+		let frame_index = if req.dither == DitherMode::ShaderTemporal {
+			let idx = self.frame_index;
+			self.frame_index = self.frame_index.wrapping_add(1);
+			idx
+		} else {
+			0
+		};
 		let bytes = ColorUniform {
 			primaries,
 			night,
@@ -143,66 +175,136 @@ impl ColorPass {
 			src_peak_ratio,
 			dst_peak_ratio: 1.0,
 			target_bpc: f32::from(req.target_bpc),
-			frame_index: self.frame_index,
+			frame_index,
 			apply_calibration: req.output_state.calibration.enabled,
 		}
 		.pack();
-		self.frame_index = self.frame_index.wrapping_add(1);
 		let hash = fnv1a(&bytes);
 		if self.last_hash != Some(hash) {
 			queue.write_buffer(&self.uniform, 0, &bytes);
 			self.last_hash = Some(hash);
 		}
-		let src_view = self.intermediate.create_view(&Default::default());
-		let shaper_view = self.shaper.create_view(&Default::default());
-		let lut_view = self.lut3d.create_view(&Default::default());
-		let dst_view = target.create_view(&Default::default());
-		let group = device.create_bind_group(&BindGroupDescriptor {
-			label: Some("Color pass bind group"),
-			layout: &self.pipeline.get_bind_group_layout(0),
-			entries: &[
-				BindGroupEntry {
-					binding: 0,
-					resource: BindingResource::TextureView(&src_view),
-				},
-				BindGroupEntry {
-					binding: 1,
-					resource: BindingResource::Sampler(&self.sampler),
-				},
-				BindGroupEntry {
-					binding: 2,
-					resource: BindingResource::TextureView(&shaper_view),
-				},
-				BindGroupEntry {
-					binding: 3,
-					resource: BindingResource::TextureView(&lut_view),
-				},
-				BindGroupEntry {
-					binding: 4,
-					resource: self.uniform.as_entire_binding(),
-				},
-			],
-		});
-		let mut encoder = device.create_command_encoder(&Default::default());
-		{
-			let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-				color_attachments: &[Some(RenderPassColorAttachment {
-					view: &dst_view,
-					depth_slice: None,
-					resolve_target: None,
-					ops: Operations {
-						load: LoadOp::Clear(Color::BLACK),
-						store: StoreOp::Store,
-					},
-				})],
-				..Default::default()
-			});
-			pass.set_pipeline(&self.pipeline);
-			pass.set_bind_group(0, &group, &[]);
-			pass.draw(0..3, 0..1);
-		}
-		queue.submit([encoder.finish()]);
 	}
+
+	fn draw_pass(
+		pipeline: &RenderPipeline,
+		bind_group: &BindGroup,
+		encoder: &mut CommandEncoder,
+		dst_view: &TextureView,
+		scissor: Option<super::region::Region>,
+	) {
+		let load = if scissor.is_some() {
+			LoadOp::Load
+		} else {
+			LoadOp::Clear(Color::BLACK)
+		};
+		let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+			color_attachments: &[Some(RenderPassColorAttachment {
+				view: dst_view,
+				depth_slice: None,
+				resolve_target: None,
+				ops: Operations {
+					load,
+					store: StoreOp::Store,
+				},
+			})],
+			..Default::default()
+		});
+		pass.set_pipeline(pipeline);
+		pass.set_bind_group(0, bind_group, &[]);
+		if let Some(r) = scissor {
+			let extent = r.size();
+			pass.set_scissor_rect(r.x, r.y, extent.width, extent.height);
+		}
+		pass.draw(0..3, 0..1);
+	}
+
+	pub(super) fn encode_to_output(
+		&mut self,
+		encoder: &mut CommandEncoder,
+		device: &Device,
+		queue: &Queue,
+		scissor: Option<super::region::Region>,
+		req: EncodeRequest<'_>,
+	) -> &Texture {
+		self.prepare_uniform(queue, req);
+		let size = self.intermediate.size();
+		let format = self.target_format;
+		let created = self.output.is_none();
+		let output = self.output.get_or_insert_with(|| {
+			device.create_texture(&TextureDescriptor {
+				label: Some("Color pass output"),
+				size,
+				mip_level_count: 1,
+				sample_count: 1,
+				dimension: TextureDimension::D2,
+				format,
+				usage: TextureUsages::COPY_SRC | TextureUsages::RENDER_ATTACHMENT,
+				view_formats: &[],
+			})
+		});
+		let dst_view = self
+			.output_view
+			.get_or_insert_with(|| output.create_view(&Default::default()));
+		Self::draw_pass(
+			&self.pipeline,
+			&self.bind_group,
+			encoder,
+			dst_view,
+			scissor.filter(|_| !created),
+		);
+		output
+	}
+
+	#[cfg(test)]
+	pub(super) fn encode(
+		&mut self,
+		encoder: &mut CommandEncoder,
+		queue: &Queue,
+		dst_view: &TextureView,
+		scissor: Option<super::region::Region>,
+		req: EncodeRequest<'_>,
+	) {
+		self.prepare_uniform(queue, req);
+		Self::draw_pass(&self.pipeline, &self.bind_group, encoder, dst_view, scissor);
+	}
+}
+
+fn create_bind_group(
+	device: &Device,
+	pipeline: &RenderPipeline,
+	src_view: &TextureView,
+	sampler: &Sampler,
+	shaper_view: &TextureView,
+	lut_view: &TextureView,
+	uniform: &Buffer,
+) -> BindGroup {
+	device.create_bind_group(&BindGroupDescriptor {
+		label: Some("Color pass bind group"),
+		layout: &pipeline.get_bind_group_layout(0),
+		entries: &[
+			BindGroupEntry {
+				binding: 0,
+				resource: BindingResource::TextureView(src_view),
+			},
+			BindGroupEntry {
+				binding: 1,
+				resource: BindingResource::Sampler(sampler),
+			},
+			BindGroupEntry {
+				binding: 2,
+				resource: BindingResource::TextureView(shaper_view),
+			},
+			BindGroupEntry {
+				binding: 3,
+				resource: BindingResource::TextureView(lut_view),
+			},
+			BindGroupEntry {
+				binding: 4,
+				resource: uniform.as_entire_binding(),
+			},
+		],
+	})
 }
 
 fn transfer_id(tf: TransferFunction) -> u32 {
@@ -458,10 +560,13 @@ mod tests {
 				view_formats: &[],
 			});
 			pass.upload_calibration(&device, &queue, &Shaper1D::identity(4), &Lut3D::identity(2));
+			let target_view = target.create_view(&Default::default());
+			let mut enc = device.create_command_encoder(&Default::default());
 			pass.encode(
-				&device,
+				&mut enc,
 				&queue,
-				&target,
+				&target_view,
+				None,
 				EncodeRequest {
 					source_state: &SourceColorState::srgb_default(),
 					output_state: &OutputColorState::sdr_default(),
@@ -469,6 +574,7 @@ mod tests {
 					dither: DitherMode::ShaderBlueNoise,
 				},
 			);
+			queue.submit([enc.finish()]);
 		}
 	}
 
@@ -531,10 +637,13 @@ mod tests {
 			usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
 			view_formats: &[],
 		});
+		let target_view = target.create_view(&Default::default());
+		let mut enc = device.create_command_encoder(&Default::default());
 		pass.encode(
-			device,
+			&mut enc,
 			queue,
-			&target,
+			&target_view,
+			None,
 			EncodeRequest {
 				source_state,
 				output_state,
@@ -549,7 +658,6 @@ mod tests {
 			usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
 			mapped_at_creation: false,
 		});
-		let mut enc = device.create_command_encoder(&Default::default());
 		enc.copy_texture_to_buffer(
 			target.as_image_copy(),
 			TexelCopyBufferInfo {

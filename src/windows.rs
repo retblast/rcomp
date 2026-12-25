@@ -85,6 +85,9 @@ impl Windows {
 			return;
 		};
 		let (title, app_id) = properties(surface);
+		if entry.metadata.title == title && entry.metadata.app_id == app_id {
+			return;
+		}
 		entry.handle.send_title(&title);
 		entry.handle.send_app_id(&app_id);
 		entry.handle.send_done();

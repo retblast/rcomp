@@ -113,10 +113,8 @@ pub(super) fn probe_plane_caps(
 	caps
 }
 
-/// Resolves connector color properties and executes atomic `TEST_ONLY` + commit.
-pub(super) struct DrmColorBackend<'a> {
-	card: &'a Card,
-	connector: connector::Handle,
+/// Cached connector color property handles and active HDR metadata blob ID.
+pub(super) struct ColorProps {
 	max_bpc_prop: Option<property::Handle>,
 	colorspace_prop: Option<(property::Handle, Option<u64>, Option<u64>)>,
 	hdr_metadata_prop: Option<property::Handle>,
@@ -124,8 +122,16 @@ pub(super) struct DrmColorBackend<'a> {
 	previous_blob: Option<u64>,
 }
 
-impl<'a> DrmColorBackend<'a> {
-	pub(super) fn new(card: &'a Card, connector: connector::Handle) -> Self {
+impl ColorProps {
+	pub(super) fn destroy_previous_blob(&mut self, card: &Card) {
+		if let Some(id) = self.previous_blob.take()
+			&& id != 0
+		{
+			let _ = card.destroy_property_blob(id);
+		}
+	}
+
+	pub(super) fn new(card: &Card, connector: connector::Handle) -> Self {
 		let atomic_enabled =
 			drm::Device::set_client_capability(card, ClientCapability::Atomic, true).is_ok();
 		let mut max_bpc_prop = None;
@@ -158,8 +164,6 @@ impl<'a> DrmColorBackend<'a> {
 			}
 		}
 		Self {
-			card,
-			connector,
 			max_bpc_prop,
 			colorspace_prop,
 			hdr_metadata_prop,
@@ -167,17 +171,38 @@ impl<'a> DrmColorBackend<'a> {
 			previous_blob: None,
 		}
 	}
+}
+
+/// Resolves connector color properties and executes atomic `TEST_ONLY` + commit.
+pub(super) struct DrmColorBackend<'a> {
+	card: &'a Card,
+	connector: connector::Handle,
+	props: &'a mut ColorProps,
+}
+
+impl<'a> DrmColorBackend<'a> {
+	pub(super) fn with_props(
+		card: &'a Card,
+		connector: connector::Handle,
+		props: &'a mut ColorProps,
+	) -> Self {
+		Self {
+			card,
+			connector,
+			props,
+		}
+	}
 
 	fn build_request(&self, state: &KmsColorState, blob_id: u64) -> AtomicModeReq {
 		let mut req = AtomicModeReq::new();
-		if let Some(prop) = self.max_bpc_prop {
+		if let Some(prop) = self.props.max_bpc_prop {
 			req.add_property(
 				self.connector,
 				prop,
 				property::Value::UnsignedRange(u64::from(state.max_bpc)),
 			);
 		}
-		if let Some((prop, default_val, bt2020_val)) = self.colorspace_prop {
+		if let Some((prop, default_val, bt2020_val)) = self.props.colorspace_prop {
 			let value = match state.colorspace {
 				ConnectorColorspace::Bt2020Rgb => bt2020_val.or(default_val),
 				ConnectorColorspace::Default => default_val,
@@ -186,7 +211,7 @@ impl<'a> DrmColorBackend<'a> {
 				req.add_property(self.connector, prop, property::Value::Unknown(v));
 			}
 		}
-		if let Some(prop) = self.hdr_metadata_prop {
+		if let Some(prop) = self.props.hdr_metadata_prop {
 			req.add_property(self.connector, prop, property::Value::Blob(blob_id));
 		}
 		req
@@ -196,7 +221,7 @@ impl<'a> DrmColorBackend<'a> {
 		let Some(meta) = state.hdr_metadata else {
 			return Ok(None);
 		};
-		if self.hdr_metadata_prop.is_none() {
+		if self.props.hdr_metadata_prop.is_none() {
 			return Ok(None);
 		}
 		let bytes = meta.to_drm_blob();
@@ -221,7 +246,7 @@ impl<'a> DrmColorBackend<'a> {
 
 impl KmsBackend for DrmColorBackend<'_> {
 	fn test_atomic(&self, state: &KmsColorState) -> Result<(), LinkError> {
-		if !self.atomic_enabled {
+		if !self.props.atomic_enabled {
 			return Ok(());
 		}
 		let blob = self.create_blob(state)?;
@@ -244,7 +269,7 @@ impl KmsBackend for DrmColorBackend<'_> {
 	fn commit_atomic(&mut self, state: &KmsColorState) -> Result<(), LinkError> {
 		let blob = self.create_blob(state)?;
 		let blob_id = blob.unwrap_or(0);
-		if self.atomic_enabled {
+		if self.props.atomic_enabled {
 			let req = self.build_request(state, blob_id);
 			let res = self
 				.card
@@ -259,7 +284,7 @@ impl KmsBackend for DrmColorBackend<'_> {
 				return res;
 			}
 		} else {
-			if let Some(prop) = self.max_bpc_prop
+			if let Some(prop) = self.props.max_bpc_prop
 				&& let Err(e) =
 					self.card
 						.set_property(self.connector, prop, u64::from(state.max_bpc))
@@ -271,7 +296,7 @@ impl KmsBackend for DrmColorBackend<'_> {
 					message: format!("set max bpc failed: {e}"),
 				});
 			}
-			if let Some((prop, default_val, bt2020_val)) = self.colorspace_prop {
+			if let Some((prop, default_val, bt2020_val)) = self.props.colorspace_prop {
 				let value = match state.colorspace {
 					ConnectorColorspace::Bt2020Rgb => bt2020_val.or(default_val),
 					ConnectorColorspace::Default => default_val,
@@ -287,7 +312,7 @@ impl KmsBackend for DrmColorBackend<'_> {
 					});
 				}
 			}
-			if let Some(prop) = self.hdr_metadata_prop
+			if let Some(prop) = self.props.hdr_metadata_prop
 				&& let Err(e) = self.card.set_property(self.connector, prop, blob_id)
 			{
 				if let Some(id) = blob {
@@ -298,7 +323,7 @@ impl KmsBackend for DrmColorBackend<'_> {
 				});
 			}
 		}
-		if let Some(old) = self.previous_blob.replace(blob_id) {
+		if let Some(old) = self.props.previous_blob.replace(blob_id) {
 			self.destroy_blob(old);
 		}
 		Ok(())

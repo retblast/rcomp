@@ -55,17 +55,21 @@ impl Scaler {
 			input: None,
 		}
 	}
+	/// Uploads `frame` and records a draw. Callers must submit before calling
+	/// `draw` or `paint` again on the same `Scaler` because `uniform` and
+	/// `input` are updated through `queue.write_*`.
 	pub fn draw(
 		&mut self,
+		encoder: &mut CommandEncoder,
 		device: &Device,
 		queue: &Queue,
-		target: &Texture,
+		target: (&TextureView, (u32, u32)),
 		frame: &(u32, u32, Vec<u8>),
 		blit: Blit,
 	) {
 		self.upload(device, queue, frame);
 		if let Some((_, group)) = &self.input {
-			self.paint(device, queue, target, group, blit);
+			self.paint(encoder, queue, target.0, target.1, group, blit);
 		}
 	}
 	pub(super) fn take_group(&mut self) -> Option<BindGroup> {
@@ -126,9 +130,10 @@ impl Scaler {
 	}
 	pub(super) fn paint(
 		&self,
-		device: &Device,
+		encoder: &mut CommandEncoder,
 		queue: &Queue,
-		target: &Texture,
+		target_view: &TextureView,
+		target_size: (u32, u32),
 		group: &BindGroup,
 		blit: Blit,
 	) {
@@ -146,38 +151,33 @@ impl Scaler {
 		]
 		.map(f32::to_ne_bytes);
 		queue.write_buffer(&self.uniform, 0, values.as_flattened());
-		let mut encoder = device.create_command_encoder(&Default::default());
-		let view = target.create_view(&Default::default());
-		{
-			let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-				color_attachments: &[Some(RenderPassColorAttachment {
-					view: &view,
-					depth_slice: None,
-					resolve_target: None,
-					ops: Operations {
-						load: if self.overlay {
-							LoadOp::Load
-						} else {
-							LoadOp::Clear(Color::BLACK)
-						},
-						store: StoreOp::Store,
+		let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+			color_attachments: &[Some(RenderPassColorAttachment {
+				view: target_view,
+				depth_slice: None,
+				resolve_target: None,
+				ops: Operations {
+					load: if self.overlay {
+						LoadOp::Load
+					} else {
+						LoadOp::Clear(Color::BLACK)
 					},
-				})],
-				..Default::default()
-			});
-			pass.set_pipeline(&self.pipeline);
-			pass.set_bind_group(0, group, &[]);
-			let x0 = left.max(0);
-			let y0 = top.max(0);
-			let x1 = (left + i64::from(dw.min(blit.clip[0]))).min(i64::from(target.width()));
-			let y1 = (top + i64::from(dh.min(blit.clip[1]))).min(i64::from(target.height()));
-			if x0 >= x1 || y0 >= y1 {
-				return;
-			}
-			pass.set_scissor_rect(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
-			pass.draw(0..3, 0..1);
+					store: StoreOp::Store,
+				},
+			})],
+			..Default::default()
+		});
+		pass.set_pipeline(&self.pipeline);
+		pass.set_bind_group(0, group, &[]);
+		let x0 = left.max(0);
+		let y0 = top.max(0);
+		let x1 = (left + i64::from(dw.min(blit.clip[0]))).min(i64::from(target_size.0));
+		let y1 = (top + i64::from(dh.min(blit.clip[1]))).min(i64::from(target_size.1));
+		if x0 >= x1 || y0 >= y1 {
+			return;
 		}
-		queue.submit([encoder.finish()]);
+		pass.set_scissor_rect(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
+		pass.draw(0..3, 0..1);
 	}
 }
 
@@ -209,30 +209,24 @@ impl Clear {
 	}
 	pub fn draw(
 		&self,
-		device: &Device,
-		queue: &Queue,
-		target: &Texture,
+		encoder: &mut CommandEncoder,
+		target_view: &TextureView,
 		rect: super::region::Region,
 	) {
-		let mut encoder = device.create_command_encoder(&Default::default());
-		let view = target.create_view(&Default::default());
-		{
-			let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-				color_attachments: &[Some(RenderPassColorAttachment {
-					view: &view,
-					depth_slice: None,
-					resolve_target: None,
-					ops: Operations {
-						load: LoadOp::Load,
-						store: StoreOp::Store,
-					},
-				})],
-				..Default::default()
-			});
-			pass.set_pipeline(&self.0);
-			pass.set_scissor_rect(rect.x, rect.y, rect.size().width, rect.size().height);
-			pass.draw(0..3, 0..1);
-		}
-		queue.submit([encoder.finish()]);
+		let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+			color_attachments: &[Some(RenderPassColorAttachment {
+				view: target_view,
+				depth_slice: None,
+				resolve_target: None,
+				ops: Operations {
+					load: LoadOp::Load,
+					store: StoreOp::Store,
+				},
+			})],
+			..Default::default()
+		});
+		pass.set_pipeline(&self.0);
+		pass.set_scissor_rect(rect.x, rect.y, rect.size().width, rect.size().height);
+		pass.draw(0..3, 0..1);
 	}
 }

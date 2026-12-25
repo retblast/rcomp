@@ -366,6 +366,18 @@ impl App {
 		if !self.standalone {
 			return;
 		}
+		let order: std::collections::HashMap<_, _> = self
+			.xdg_shell_state
+			.toplevel_surfaces()
+			.iter()
+			.enumerate()
+			.map(|(idx, t)| (t.wl_surface(), idx))
+			.collect();
+		let parked_frames: std::collections::HashMap<_, _> = self
+			.parked
+			.iter()
+			.map(|p| (&p.surface, p.frame.as_ref()))
+			.collect();
 		for (i, scene) in self.scenes.iter_mut().enumerate() {
 			let id = self.strip.at(i);
 			let mut surfaces: Vec<_> = self
@@ -382,12 +394,7 @@ impl App {
 			}
 			// Fullscreen changes which buffer owns the primary slot. Keep the
 			// tile order independent of that temporary change in ownership.
-			surfaces.sort_by_cached_key(|surface| {
-				self.xdg_shell_state
-					.toplevel_surfaces()
-					.iter()
-					.position(|t| t.wl_surface() == surface)
-			});
+			surfaces.sort_by_cached_key(|surface| order.get(surface).copied());
 			let full = scene
 				.mapped
 				.as_ref()
@@ -408,10 +415,7 @@ impl App {
 					let frame = if scene.mapped.as_ref() == Some(surface) {
 						scene.frame.as_ref()
 					} else {
-						self.parked
-							.iter()
-							.find(|p| p.surface == *surface)
-							.and_then(|p| p.frame.as_ref())
+						parked_frames.get(surface).copied().flatten()
 					};
 					self.floating.remember(
 						surface,
