@@ -240,6 +240,7 @@ fn main() -> Result<()> {
 			desktop.app.connect_client(stream)?;
 		}
 		display.dispatch_clients(&mut desktop.app)?;
+		crate::color::protocol::flush_pending_info(&mut desktop.app.pending_color_info);
 		if let Some(r) = &mut desktop.app.relay
 			&& r.pump()?
 		{

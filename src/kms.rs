@@ -589,6 +589,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		}
 		let input_ready = ready[3].contains(PollFlags::IN);
 		display.dispatch_clients(&mut app)?;
+		crate::color::protocol::flush_pending_info(&mut app.pending_color_info);
 		if ready[2].contains(PollFlags::IN) {
 			feed.mark_dirty();
 		}

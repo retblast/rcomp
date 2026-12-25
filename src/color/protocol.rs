@@ -434,9 +434,45 @@ impl Dispatch<WpImageDescriptionCreatorParamsV1, ParamsBuilder> for App {
 	}
 }
 
+/// Queued `wp_image_description_info_v1` emission deferred until after client dispatch.
+pub struct PendingImageInfo {
+	info: WpImageDescriptionInfoV1,
+	state: SourceColorState,
+}
+
+/// Emit queued image description info events outside `dispatch_clients`.
+/// `wp_image_description_info_v1::done` is a destructor event, so sending it inside
+/// `get_information` removes the child ID before wayland-backend finishes attaching user data.
+pub fn flush_pending_info(pending: &mut Vec<PendingImageInfo>) {
+	for item in pending.drain(..) {
+		if !item.info.is_alive() {
+			continue;
+		}
+		let c = item.state.primaries.chromaticities();
+		let (r, g, b, w) = c.as_f32();
+		let s = |v: f32| (v * 1_000_000.0).round() as i32;
+		item.info.primaries(
+			s(r[0]),
+			s(r[1]),
+			s(g[0]),
+			s(g[1]),
+			s(b[0]),
+			s(b[1]),
+			s(w[0]),
+			s(w[1]),
+		);
+		item.info.luminances(
+			(item.state.luminance.min_nits.get() * 10000.0).round() as u32,
+			item.state.luminance.max_nits.get().round() as u32,
+			item.state.luminance.reference_nits.get().round() as u32,
+		);
+		item.info.done();
+	}
+}
+
 impl Dispatch<WpImageDescriptionV1, ImageDescriptionData> for App {
 	fn request(
-		_state: &mut Self,
+		state: &mut Self,
 		_client: &Client,
 		_resource: &WpImageDescriptionV1,
 		request: wp_image_description_v1::Request,
@@ -446,25 +482,10 @@ impl Dispatch<WpImageDescriptionV1, ImageDescriptionData> for App {
 	) {
 		if let wp_image_description_v1::Request::GetInformation { information } = request {
 			let info = data_init.init(information, ());
-			let c = data.state.primaries.chromaticities();
-			let (r, g, b, w) = c.as_f32();
-			let s = |v: f32| (v * 1_000_000.0).round() as i32;
-			info.primaries(
-				s(r[0]),
-				s(r[1]),
-				s(g[0]),
-				s(g[1]),
-				s(b[0]),
-				s(b[1]),
-				s(w[0]),
-				s(w[1]),
-			);
-			info.luminances(
-				(data.state.luminance.min_nits.get() * 10000.0).round() as u32,
-				data.state.luminance.max_nits.get().round() as u32,
-				data.state.luminance.reference_nits.get().round() as u32,
-			);
-			info.done();
+			state.pending_color_info.push(PendingImageInfo {
+				info,
+				state: data.state,
+			});
 		}
 	}
 }
