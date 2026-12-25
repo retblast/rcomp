@@ -471,4 +471,248 @@ mod tests {
 			);
 		}
 	}
+
+	struct ReadbackCase<'a> {
+		width: u32,
+		height: u32,
+		input_rgba16f: [u16; 4],
+		source_state: &'a SourceColorState,
+		output_state: &'a OutputColorState,
+		target_bpc: u8,
+		dither: DitherMode,
+	}
+
+	fn run_color_pass_readback(
+		device: &Device,
+		queue: &Queue,
+		case: ReadbackCase<'_>,
+	) -> Vec<[u8; 4]> {
+		let ReadbackCase {
+			width,
+			height,
+			input_rgba16f,
+			source_state,
+			output_state,
+			target_bpc,
+			dither,
+		} = case;
+		let mut pass = ColorPass::new(device, queue, width, height, TextureFormat::Rgba8Unorm);
+		let mut src_bytes = Vec::with_capacity((width * height * 8) as usize);
+		for _ in 0..(width * height) {
+			for ch in input_rgba16f {
+				src_bytes.extend_from_slice(&ch.to_le_bytes());
+			}
+		}
+		queue.write_texture(
+			pass.intermediate.as_image_copy(),
+			&src_bytes,
+			TexelCopyBufferLayout {
+				offset: 0,
+				bytes_per_row: Some(width * 8),
+				rows_per_image: None,
+			},
+			Extent3d {
+				width,
+				height,
+				depth_or_array_layers: 1,
+			},
+		);
+		let target = device.create_texture(&TextureDescriptor {
+			label: Some("Color pass readback target"),
+			size: Extent3d {
+				width,
+				height,
+				depth_or_array_layers: 1,
+			},
+			mip_level_count: 1,
+			sample_count: 1,
+			dimension: TextureDimension::D2,
+			format: TextureFormat::Rgba8Unorm,
+			usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+			view_formats: &[],
+		});
+		pass.encode(
+			device,
+			queue,
+			&target,
+			EncodeRequest {
+				source_state,
+				output_state,
+				target_bpc,
+				dither,
+			},
+		);
+		let stride = (width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
+		let staging = device.create_buffer(&BufferDescriptor {
+			label: Some("Color pass staging"),
+			size: u64::from(stride) * u64::from(height),
+			usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+			mapped_at_creation: false,
+		});
+		let mut enc = device.create_command_encoder(&Default::default());
+		enc.copy_texture_to_buffer(
+			target.as_image_copy(),
+			TexelCopyBufferInfo {
+				buffer: &staging,
+				layout: TexelCopyBufferLayout {
+					offset: 0,
+					bytes_per_row: Some(stride),
+					rows_per_image: None,
+				},
+			},
+			Extent3d {
+				width,
+				height,
+				depth_or_array_layers: 1,
+			},
+		);
+		queue.submit([enc.finish()]);
+		let slice = staging.slice(..);
+		let (tx, rx) = std::sync::mpsc::sync_channel(1);
+		slice.map_async(MapMode::Read, move |res| {
+			let _ = tx.send(res);
+		});
+		let _ = device.poll(PollType::wait_indefinitely());
+		assert!(rx.recv().is_ok_and(|r| r.is_ok()));
+		let mapped = slice.get_mapped_range();
+		assert!(mapped.is_ok());
+		let mut out = Vec::with_capacity((width * height) as usize);
+		if let Ok(view) = mapped {
+			for row in view.chunks_exact(stride as usize).take(height as usize) {
+				for px in row[..(width * 4) as usize].as_chunks::<4>().0 {
+					out.push(*px);
+				}
+			}
+		}
+		staging.unmap();
+		out
+	}
+
+	#[test]
+	fn test_color_pass_gpu_night_light_pq_and_dither() {
+		let mut desc = InstanceDescriptor::new_without_display_handle();
+		desc.backends = Backends::VULKAN;
+		let instance = Instance::new(desc);
+		let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+			return;
+		};
+		let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
+		else {
+			return;
+		};
+
+		let gray = [
+			f32_to_f16(0.5),
+			f32_to_f16(0.5),
+			f32_to_f16(0.5),
+			f32_to_f16(1.0),
+		];
+		let white = [
+			f32_to_f16(1.0),
+			f32_to_f16(1.0),
+			f32_to_f16(1.0),
+			f32_to_f16(1.0),
+		];
+		let sdr_src = SourceColorState::srgb_default();
+
+		// 1. Neutral 6500K stays neutral (R == G == B).
+		let neutral = run_color_pass_readback(
+			&device,
+			&queue,
+			ReadbackCase {
+				width: 4,
+				height: 4,
+				input_rgba16f: gray,
+				source_state: &sdr_src,
+				output_state: &OutputColorState::sdr_default(),
+				target_bpc: 8,
+				dither: DitherMode::None,
+			},
+		);
+		let n0 = neutral[0];
+		assert!(
+			n0[0].abs_diff(n0[2]) <= 1,
+			"6500K should be neutral: {n0:?}"
+		);
+
+		// 2. Warm 3000K night light shifts R > B strictly in linear light.
+		let mut warm_out = OutputColorState::sdr_default();
+		warm_out.night_light_kelvin = 3000;
+		let warm = run_color_pass_readback(
+			&device,
+			&queue,
+			ReadbackCase {
+				width: 4,
+				height: 4,
+				input_rgba16f: gray,
+				source_state: &sdr_src,
+				output_state: &warm_out,
+				target_bpc: 8,
+				dither: DitherMode::None,
+			},
+		);
+		let w0 = warm[0];
+		assert!(
+			w0[0] > w0[2].saturating_add(10),
+			"3000K must be warmer (R>B): {w0:?}"
+		);
+
+		// 3. SDR white (80/80) into PQ (203/10000) maps to 203 nits (~0.5807 -> ~148/255).
+		let pq_out = OutputColorState::bt2100_pq(203.0, 10000.0);
+		let pq_px = run_color_pass_readback(
+			&device,
+			&queue,
+			ReadbackCase {
+				width: 4,
+				height: 4,
+				input_rgba16f: white,
+				source_state: &sdr_src,
+				output_state: &pq_out,
+				target_bpc: 8,
+				dither: DitherMode::None,
+			},
+		);
+		let p0 = pq_px[0];
+		let expected_pq = crate::color::math::pq_oetf(0.0203) * 255.0;
+		assert!(
+			(f32::from(p0[0]) - expected_pq).abs() <= 3.0,
+			"SDR white in PQ should be ~{expected_pq:.1}, got {p0:?}"
+		);
+
+		// 4. Deterministic blue-noise dither breaks banding on fractional code value.
+		let frac = [
+			f32_to_f16(0.501_96),
+			f32_to_f16(0.501_96),
+			f32_to_f16(0.501_96),
+			f32_to_f16(1.0),
+		];
+		let lin_src = SourceColorState {
+			primaries: ColorPrimaries::Bt2020,
+			transfer: TransferFunction::Linear,
+			..SourceColorState::srgb_opaque()
+		};
+		let lin_out = OutputColorState {
+			primaries: ColorPrimaries::Bt2020,
+			transfer: TransferFunction::Linear,
+			..OutputColorState::sdr_default()
+		};
+		let dithered = run_color_pass_readback(
+			&device,
+			&queue,
+			ReadbackCase {
+				width: 16,
+				height: 16,
+				input_rgba16f: frac,
+				source_state: &lin_src,
+				output_state: &lin_out,
+				target_bpc: 8,
+				dither: DitherMode::ShaderBlueNoise,
+			},
+		);
+		let unique: std::collections::HashSet<u8> = dithered.iter().map(|p| p[0]).collect();
+		assert!(
+			unique.len() >= 2,
+			"GPU dither should break banding: {unique:?}"
+		);
+	}
 }
