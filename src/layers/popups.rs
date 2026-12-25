@@ -117,24 +117,32 @@ impl Scene {
 		if self.popups.is_empty() {
 			return Vec::new();
 		}
-		let roots: Vec<&WlSurface> = if self.tiles.is_empty() {
-			self.mapped.iter().collect()
-		} else {
-			self.tiles.iter().map(|(s, _)| s).collect()
-		};
-		roots
-			.into_iter()
-			.rev()
-			.filter_map(|root| Some((root, self.window_origin(root)?)))
-			.flat_map(|(root, at)| {
+		let collect = |root: &WlSurface| {
+			let at = self.window_origin(root)?;
+			Some(
 				placed(root, &self.popups, geometry_shift(root))
 					.into_iter()
 					.map(move |p| Placed {
 						frame: p.frame,
 						origin: (p.origin.0 + at.0, p.origin.1 + at.1),
-					})
-			})
-			.collect()
+					}),
+			)
+		};
+		if self.tiles.is_empty() {
+			self.mapped
+				.iter()
+				.rev()
+				.filter_map(collect)
+				.flatten()
+				.collect()
+		} else {
+			self.tiles
+				.iter()
+				.rev()
+				.filter_map(|(s, _)| collect(s))
+				.flatten()
+				.collect()
+		}
 	}
 	/// Topmost toplevel popup under the point and its origin in global logical
 	/// coordinates.

@@ -74,7 +74,8 @@ impl Management {
 	}
 	pub fn sync(&mut self, focused: Option<&WlSurface>, fullscreen: &[WlSurface]) {
 		for (surface, previous) in &mut self.flags {
-			let next = (focused == Some(surface), fullscreen.contains(surface));
+			let is_fullscreen = !fullscreen.is_empty() && fullscreen.contains(surface);
+			let next = (focused == Some(surface), is_fullscreen);
 			if *previous == next {
 				continue;
 			}

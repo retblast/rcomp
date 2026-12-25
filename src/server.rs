@@ -230,14 +230,21 @@ impl SeatHandler for App {
 		let focused = owner.as_ref().or(focused);
 		self.windows.sync_management(focused, &self.fullscreen);
 		for top in self.xdg_shell_state.toplevel_surfaces() {
+			let mut changed = false;
 			top.with_pending_state(|state| {
-				if focused == Some(top.wl_surface()) {
+				let want = focused == Some(top.wl_surface());
+				let has = state.states.contains(xdg_toplevel::State::Activated);
+				if want && !has {
 					state.states.set(xdg_toplevel::State::Activated);
-				} else {
+					changed = true;
+				} else if !want && has {
 					state.states.unset(xdg_toplevel::State::Activated);
+					changed = true;
 				}
 			});
-			top.send_pending_configure();
+			if changed {
+				top.send_pending_configure();
+			}
 		}
 	}
 	fn cursor_image(
@@ -466,7 +473,6 @@ impl App {
 		}
 	}
 	fn attach(&mut self, surface: &WlSurface) {
-		let i = self.scene_index(surface);
 		let (buffer, damage, plain) = with_states(surface, |s| {
 			let mut cached = s.cached_state.get::<SurfaceAttributes>();
 			let current = cached.current();
@@ -484,16 +490,17 @@ impl App {
 					crate::pointer_image::commit(surface, None);
 				}
 				self.unmap(surface);
-			} else if self.scenes[i].contains(surface) {
-				self.scenes[i].damage_surface(surface);
+			} else {
+				let i = self.scene_index(surface);
+				if self.scenes[i].contains(surface) {
+					self.scenes[i].damage_surface(surface);
+				}
 			}
 			return;
 		};
-		let top = self
-			.xdg_shell_state
-			.toplevel_surfaces()
-			.iter()
-			.any(|t| t.wl_surface() == surface);
+		let i = self.scene_index(surface);
+		let top = smithay::wayland::compositor::get_role(surface)
+			== Some(smithay::wayland::shell::xdg::XDG_TOPLEVEL_ROLE);
 		if top {
 			if self.standalone {
 				crate::scanout::slide::new_buffer(surface);
@@ -575,17 +582,17 @@ impl App {
 	pub(crate) fn configure_windows(&mut self) {
 		self.reflow();
 		self.popups_dismiss_hidden();
+		let parked: std::collections::HashSet<_> = self.parked.iter().map(|p| &p.surface).collect();
 		for t in self.xdg_shell_state.toplevel_surfaces() {
-			let scene = &self.scenes[self.scene_index(t.wl_surface())];
-			if !scene.contains(t.wl_surface())
-				&& self.parked.iter().any(|p| p.surface == *t.wl_surface())
-			{
+			let surface = t.wl_surface();
+			let scene = &self.scenes[self.scene_index(surface)];
+			if !scene.contains(surface) && parked.contains(surface) {
 				continue;
 			}
 			let size = scene
 				.tiles
 				.iter()
-				.find(|(s, _)| s == t.wl_surface())
+				.find(|(s, _)| s == surface)
 				.map_or(scene.size, |(_, r)| (r.w, r.h));
 			t.with_pending_state(|s| s.size = Some(size.into()));
 			t.send_pending_configure();
@@ -759,15 +766,19 @@ impl App {
 		let Some(p) = self.seat.get_pointer() else {
 			return;
 		};
-		let position = position.map(|(x, y)| (x, y.min(f64::from(self.at_x(x).size.1 - 1))));
-		let focus = position.and_then(|(x, y)| {
-			let hit = if self.is_locked() {
-				self.lock_hit(x, y)
-			} else {
-				self.at_x(x).hit(x, y)
-			};
-			hit.map(|(s, origin)| (s, origin.into()))
-		});
+		let (position, focus) = match position {
+			Some((x, y)) => {
+				let scene = self.at_x(x);
+				let y = y.min(f64::from(scene.size.1 - 1));
+				let hit = if self.is_locked() {
+					self.lock_hit(x, y)
+				} else {
+					scene.hit(x, y)
+				};
+				(Some((x, y)), hit.map(|(s, origin)| (s, origin.into())))
+			}
+			None => (None, None),
+		};
 		if self.standalone
 			&& follow && let Some((surface, _)) = &focus
 		{

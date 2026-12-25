@@ -28,6 +28,7 @@ struct State {
 	formats: Vec<Format>,
 	pending: HashMap<wayland_backend::client::ObjectId, ImportNotifier>,
 	buffers: HashMap<wayland_backend::client::ObjectId, (Guest, Host)>,
+	guest_index: HashMap<wayland_backend::server::ObjectId, wayland_backend::client::ObjectId>,
 	done: bool,
 }
 pub struct Relay {
@@ -37,6 +38,7 @@ pub struct Relay {
 	child: wl_surface::WlSurface,
 	sub: wl_subsurface::WlSubsurface,
 	active: Option<(i32, i32)>,
+	stats: bool,
 	_window: Arc<Window>,
 }
 impl Relay {
@@ -83,6 +85,7 @@ impl Relay {
 			sub,
 			linux,
 			active: None,
+			stats: std::env::var_os("RCOMP_FRAME_STATS").is_some(),
 			_window: window,
 		})
 	}
@@ -110,7 +113,10 @@ impl Relay {
 		damage: &[smithay::wayland::compositor::Damage],
 		plain: bool,
 	) -> bool {
-		let Some((_, host)) = self.state.buffers.values().find(|(g, _)| g == guest) else {
+		let Some(host_id) = self.state.guest_index.get(&guest.id()) else {
+			return false;
+		};
+		let Some((_, host)) = self.state.buffers.get(host_id) else {
 			return false;
 		};
 		self.child.attach(Some(host), 0, 0);
@@ -126,20 +132,17 @@ impl Relay {
 		self.child.frame(&self.queue.handle(), ());
 		self.child.commit();
 		self.active = Some(size);
-		if std::env::var_os("RCOMP_FRAME_STATS").is_some() {
+		if self.stats {
 			eprintln!("relay upload_bytes=0")
 		}
 		true
 	}
 	pub fn forget(&mut self, guest: &Guest) {
-		self.state.buffers.retain(|_, (g, h)| {
-			if g == guest {
-				h.destroy();
-				false
-			} else {
-				true
-			}
-		});
+		if let Some(host_id) = self.state.guest_index.remove(&guest.id())
+			&& let Some((_, host)) = self.state.buffers.remove(&host_id)
+		{
+			host.destroy();
+		}
 	}
 }
 impl Drop for Relay {
@@ -202,7 +205,9 @@ impl Dispatch<params::ZwpLinuxBufferParamsV1, ()> for State {
 		match e {
 			params::Event::Created { buffer } => match n.successful::<App>() {
 				Ok(g) => {
-					s.buffers.insert(buffer.id(), (g, buffer));
+					let host_id = buffer.id();
+					s.guest_index.insert(g.id(), host_id.clone());
+					s.buffers.insert(host_id, (g, buffer));
 				}
 				Err(_) => buffer.destroy(),
 			},

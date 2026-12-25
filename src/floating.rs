@@ -525,7 +525,19 @@ impl App {
 			if resize {
 				self.configure_windows();
 			} else {
-				self.reflow();
+				let placed = Rect {
+					x: next.x + area.x,
+					y: next.y + area.y,
+					..next
+				};
+				if let Some((_, tile)) = self.scenes[i]
+					.tiles
+					.iter_mut()
+					.find(|(s, _)| *s == drag.surface)
+				{
+					*tile = placed;
+					self.scenes[i].invalidate();
+				}
 			}
 		}
 		true

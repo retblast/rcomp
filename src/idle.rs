@@ -136,7 +136,6 @@ impl Idle {
 		Some((self.tracker.last_activity + delay).saturating_duration_since(now))
 	}
 	pub fn timeout(&mut self, now: Instant) -> Option<Duration> {
-		self.tracker.retain(Resource::is_alive);
 		self.tracker.timeout_with_inhibit(now, self.inhibited)
 	}
 	pub fn tick(&mut self, now: Instant, visible: impl Fn(&WlSurface) -> bool) {
