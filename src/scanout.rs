@@ -35,6 +35,7 @@ pub struct Scanout {
 	device: gpu::Device,
 	queue: gpu::Queue,
 	image: gpu::Texture,
+	image_view: gpu::TextureView,
 	staging: gpu::Buffer,
 	stride: u32,
 }
@@ -64,6 +65,7 @@ impl Scanout {
 				| Usage::TEXTURE_BINDING,
 			view_formats: &[],
 		});
+		let image_view = image.create_view(&Default::default());
 		let stride = (width * 4).next_multiple_of(gpu::COPY_BYTES_PER_ROW_ALIGNMENT);
 		let staging = device.create_buffer(&gpu::BufferDescriptor {
 			label: Some("KMS readback"),
@@ -100,6 +102,7 @@ impl Scanout {
 			device,
 			queue,
 			image,
+			image_view,
 			staging,
 			stride,
 		})
@@ -218,6 +221,13 @@ impl Scanout {
 				height,
 				depth_or_array_layers: 1,
 			};
+			if self
+				.underlay
+				.as_ref()
+				.is_some_and(|tex| tex.width() < *w || tex.height() < *h)
+			{
+				self.underlay = None;
+			}
 			let backup = self.underlay.get_or_insert_with(|| {
 				self.device.create_texture(&gpu::TextureDescriptor {
 					label: Some("Cursor background"),
@@ -242,10 +252,6 @@ impl Scanout {
 		self.saved = covered
 			.as_ref()
 			.map(|(region, _, size)| (region.origin, *size));
-		if covered.is_some() {
-			self.queue.submit([encoder.finish()]);
-			encoder = self.device.create_command_encoder(&Default::default());
-		}
 		if let Some(layer) = overlay {
 			let (w, h, _) = &layer.frame;
 			let (x, y) = layer.origin;
@@ -258,7 +264,14 @@ impl Scanout {
 			};
 			self.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true))
-				.draw(&self.device, &self.queue, &self.image, &layer.frame, blit);
+				.draw(
+					&mut encoder,
+					&self.device,
+					&self.queue,
+					(&self.image_view, (size.width, size.height)),
+					&layer.frame,
+					blit,
+				);
 		}
 
 		let rect = self.history.advance(size, overlay.is_some());
@@ -268,17 +281,15 @@ impl Scanout {
 			|| self.color_output.calibration.enabled
 			|| self.color_dither.uses_shader_dither();
 		if apply_color {
-			let mut copy_enc = self.device.create_command_encoder(&Default::default());
-			copy_enc.copy_texture_to_texture(
+			encoder.copy_texture_to_texture(
 				self.image.as_image_copy(),
 				self.color_pass.intermediate.as_image_copy(),
 				size,
 			);
-			self.queue.submit([copy_enc.finish()]);
 			self.color_pass.encode(
-				&self.device,
+				&mut encoder,
 				&self.queue,
-				&self.image,
+				&self.image_view,
 				color_pass::EncodeRequest {
 					source_state: &self.color_source,
 					output_state: &self.color_output,
@@ -333,16 +344,24 @@ impl Scanout {
 	fn upload(&mut self, frame: Option<&(u32, u32, Vec<u8>)>, blit: Option<crate::scale::Blit>) {
 		let size = self.image.size();
 		if let (Some(frame), Some(blit)) = (frame, blit) {
+			let mut encoder = self.device.create_command_encoder(&Default::default());
 			self.scaler
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, false))
-				.draw(&self.device, &self.queue, &self.image, frame, blit);
+				.draw(
+					&mut encoder,
+					&self.device,
+					&self.queue,
+					(&self.image_view, (size.width, size.height)),
+					frame,
+					blit,
+				);
+			self.queue.submit([encoder.finish()]);
 		} else {
 			if frame.is_none_or(|(w, h, _)| *w < size.width || *h < size.height) {
 				let mut clear = self.device.create_command_encoder(&Default::default());
-				let view = self.image.create_view(&Default::default());
 				clear.begin_render_pass(&gpu::RenderPassDescriptor {
 					color_attachments: &[Some(gpu::RenderPassColorAttachment {
-						view: &view,
+						view: &self.image_view,
 						resolve_target: None,
 						depth_slice: None,
 						ops: gpu::Operations {
@@ -426,9 +445,11 @@ impl Scanout {
 			if partial {
 				let old = self.tile_images[index].take().unwrap_or(bounds);
 				self.history.add(old);
+				let mut encoder = self.device.create_command_encoder(&Default::default());
 				self.clear
 					.get_or_insert_with(|| blit::Clear::new(&self.device))
-					.draw(&self.device, &self.queue, &self.image, old);
+					.draw(&mut encoder, &self.image_view, old);
+				self.queue.submit([encoder.finish()]);
 			}
 			let frame = if scene.mapped.as_ref() == Some(surface) {
 				scene.frame.as_ref()
@@ -466,14 +487,23 @@ impl Scanout {
 			if partial {
 				self.history.add(image);
 			}
+			let mut encoder = self.device.create_command_encoder(&Default::default());
 			if lower_layer || (scene.floating && uploads > 0) {
-				self.backdrop(surface, blit, scene.scale.factor());
+				self.backdrop(&mut encoder, surface, blit, scene.scale.factor());
 			}
 			uploads += 1;
 			bytes += frame.2.len();
 			self.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true))
-				.draw(&self.device, &self.queue, &self.image, frame, blit);
+				.draw(
+					&mut encoder,
+					&self.device,
+					&self.queue,
+					(&self.image_view, (self.image.width(), self.image.height())),
+					frame,
+					blit,
+				);
+			self.queue.submit([encoder.finish()]);
 		}
 		self.paint_window_popups(scene);
 		self.paint_panels(scene, true);
@@ -511,7 +541,8 @@ impl Scanout {
 				(px(r.x + r.w) - px(r.x)) as u32,
 				(px(r.y + r.h) - px(r.y)) as u32,
 			];
-			self.backdrop(panel.surface(), blit, scene.scale.factor());
+			let mut encoder = self.device.create_command_encoder(&Default::default());
+			self.backdrop(&mut encoder, panel.surface(), blit, scene.scale.factor());
 			let scaler = self
 				.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
@@ -524,8 +555,16 @@ impl Scanout {
 				self.panels
 					.texture(source, scaler, &self.device, &self.queue, self.stats)
 			{
-				scaler.paint(&self.device, &self.queue, &self.image, &group, blit);
+				scaler.paint(
+					&mut encoder,
+					&self.queue,
+					&self.image_view,
+					(self.image.width(), self.image.height()),
+					&group,
+					blit,
+				);
 			}
+			self.queue.submit([encoder.finish()]);
 			// Popups draw right after their panel. They are not clipped to it.
 			for popup in crate::layers::popups::placed(panel.surface(), &panel.popups, (0, 0))
 				.iter()
@@ -565,7 +604,8 @@ impl Scanout {
 				clip: [w, h],
 			});
 		blit.origin = [px(base.0 + popup.origin.0), px(base.1 + popup.origin.1)];
-		self.backdrop(surface, blit, scene.scale.factor());
+		let mut encoder = self.device.create_command_encoder(&Default::default());
+		self.backdrop(&mut encoder, surface, blit, scene.scale.factor());
 		let scaler = self
 			.overlay
 			.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
@@ -578,8 +618,16 @@ impl Scanout {
 			self.panels
 				.texture(source, scaler, &self.device, &self.queue, self.stats)
 		{
-			scaler.paint(&self.device, &self.queue, &self.image, &group, blit);
+			scaler.paint(
+				&mut encoder,
+				&self.queue,
+				&self.image_view,
+				(self.image.width(), self.image.height()),
+				&group,
+				blit,
+			);
 		}
+		self.queue.submit([encoder.finish()]);
 	}
 	pub fn prune_panels(&mut self, scene: &crate::outputs::Scene) {
 		self.panels.prune(scene);

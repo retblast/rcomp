@@ -100,12 +100,14 @@ impl App {
 		if windows.len() == 1 {
 			return vec![(top.clone(), full)];
 		}
-		windows.sort_by_cached_key(|s| {
-			self.xdg_shell_state
-				.toplevel_surfaces()
-				.iter()
-				.position(|t| t.wl_surface() == s)
-		});
+		let positions: HashMap<_, _> = self
+			.xdg_shell_state
+			.toplevel_surfaces()
+			.iter()
+			.enumerate()
+			.map(|(i, t)| (t.wl_surface(), i))
+			.collect();
+		windows.sort_by_cached_key(|s| positions.get(s).copied());
 		let slots = layout(
 			size,
 			&windows,
@@ -191,7 +193,16 @@ impl Scanout {
 				let y = physical(rect.y);
 				blit.origin = [x, y];
 				blit.clip = [(right - x) as u32, (physical(rect.y + rect.h) - y) as u32];
-				scaler.paint(&self.device, &self.queue, &self.image, &preview.group, blit);
+				let mut encoder = self.device.create_command_encoder(&Default::default());
+				scaler.paint(
+					&mut encoder,
+					&self.queue,
+					&self.image_view,
+					(self.image.width(), self.image.height()),
+					&preview.group,
+					blit,
+				);
+				self.queue.submit([encoder.finish()]);
 				if let Some(entry) = fresh {
 					self.previews.retain(surface, entry);
 				}

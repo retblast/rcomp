@@ -10,7 +10,9 @@ pub(super) struct Pyramid {
 	down: RenderPipeline,
 	up: RenderPipeline,
 	finish: RenderPipeline,
+	sampler: Sampler,
 	optics: Buffer,
+	last_optics: Option<[u8; 48]>,
 	scratch: Option<Scratch>,
 }
 struct Scratch {
@@ -49,6 +51,11 @@ impl Pyramid {
 		let down = pipeline("down", intermediate);
 		let up = pipeline("up", intermediate);
 		let finish = pipeline("finish", output.format());
+		let sampler = device.create_sampler(&SamplerDescriptor {
+			mag_filter: FilterMode::Linear,
+			min_filter: FilterMode::Linear,
+			..Default::default()
+		});
 		let optics = device.create_buffer(&BufferDescriptor {
 			label: Some("Meniscus optics"),
 			size: (std::mem::size_of::<f32>() * 12) as u64,
@@ -60,17 +67,15 @@ impl Pyramid {
 			down,
 			up,
 			finish,
+			sampler,
 			optics,
+			last_optics: None,
 			scratch: None,
 		}
 	}
 	fn allocate(&self, device: &Device, output: &Texture, extent: [u32; 2]) -> Scratch {
 		let intermediate = TextureFormat::Rgba16Float;
-		let sampler = device.create_sampler(&SamplerDescriptor {
-			mag_filter: FilterMode::Linear,
-			min_filter: FilterMode::Linear,
-			..Default::default()
-		});
+		let sampler = &self.sampler;
 		let level = |divisor| {
 			device
 				.create_texture(&TextureDescriptor {
@@ -101,7 +106,7 @@ impl Pyramid {
 					},
 					BindGroupEntry {
 						binding: 1,
-						resource: BindingResource::Sampler(&sampler),
+						resource: BindingResource::Sampler(sampler),
 					},
 				],
 			})
@@ -120,7 +125,7 @@ impl Pyramid {
 					},
 					BindGroupEntry {
 						binding: 1,
-						resource: BindingResource::Sampler(&sampler),
+						resource: BindingResource::Sampler(sampler),
 					},
 					BindGroupEntry {
 						binding: 2,
@@ -217,7 +222,13 @@ fn optics_bytes(values: [f32; 12]) -> [u8; 48] {
 }
 
 impl Scanout {
-	pub(super) fn backdrop(&mut self, surface: &WlSurface, blit: crate::scale::Blit, scale: f64) {
+	pub(super) fn backdrop(
+		&mut self,
+		encoder: &mut CommandEncoder,
+		surface: &WlSurface,
+		blit: crate::scale::Blit,
+		scale: f64,
+	) {
 		let Some((crate::material::Material { rect, tag, optics }, mask)) =
 			crate::material::region(surface, blit, scale, self.preferences)
 		else {
@@ -253,11 +264,13 @@ impl Scanout {
 		let Some(scratch) = &pyramid.scratch else {
 			return;
 		};
-		self.queue
-			.write_buffer(&pyramid.optics, 0, &optics_bytes(params));
+		let bytes = optics_bytes(params);
+		if pyramid.last_optics != Some(bytes) {
+			self.queue.write_buffer(&pyramid.optics, 0, &bytes);
+			pyramid.last_optics = Some(bytes);
+		}
 		// The instance index carries the aligned origin in quarter pixels.
 		let origin = (ox / 4) | ((oy / 4) << 16);
-		let mut encoder = self.device.create_command_encoder(&Default::default());
 		for (i, (target, pad)) in [1, 2, 1, 0].into_iter().zip(pads).enumerate() {
 			if glass && (i == 1 || i == 2) {
 				continue;
@@ -306,7 +319,6 @@ impl Scanout {
 			pass.set_scissor_rect(x - dx, y - dy, right - x, bottom - y);
 			pass.draw(0..3, origin..origin + 1);
 		}
-		self.queue.submit([encoder.finish()]);
 		if self.stats {
 			eprintln!("KMS material={} bounds={l},{t},{r},{b}", tag.as_str());
 		}
