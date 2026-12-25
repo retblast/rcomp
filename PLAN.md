@@ -1275,9 +1275,16 @@ authentication agent.
 
 On `0.2.0-dev.94` (`c1e8775`), `tests/session.nix`, `direnv exec . scripts/check`,
 `nix-build --no-out-link`, `scripts/test-package`, and the assertions in
-`RCOMP_TEST_LOCK=1 scripts/test-kms` passed. The `tests/login.nix` VM test
-confirmed `rcomp-polkit.service` starts, but could not reach `check_agent`
-because both packaged `rshell-0.25.0` and `rshell-0.25.2` failed to enumerate
-a Vulkan adapter inside QEMU (`No GPU adapters found`). Prompt cancellation,
-approval, and logout exit checks remain open pending a VM-compatible `rshell`
-build or hardware run.
+`RCOMP_TEST_LOCK=1 scripts/test-kms` passed. All five standalone KMS VM test
+modes (`LOCK`, `DPMS`, `IDLE`, `CAPTURE`, `SOFTWARE_CURSOR`) passed on
+`0.2.0-dev.94` after fixing interactive `rm` cleanup in `scripts/test-kms`
+(`805e5a1`).
+
+With `rshell-0.26.3` plus the RComp session adapter (`d4a6a4b`, cherry-picked
+from `feat/rcomp-session-replace`), `tests/login.nix` passed end-to-end
+(`6ab5b5f`, 146.59s): bar readiness on `Virtual-1`, Nautilus launch/close,
+Polkit prompt cancel (`Escape`, exit 1) and approval (`guest`, exit 0),
+`rterm` launch, `rshell` `SIGKILL` recovery, bidirectional workspace switches
+(including clicking workspace chip 1 in the restarted bar), logout teardown of
+`rcomp`/`rshell`/`rterm`/`rcomp-idle`/`rcomp-polkit`, relogin, stale-session
+rejection, DPMS sleep/wake, and unlock.
