@@ -12,6 +12,8 @@ mod kms;
 mod layers;
 mod lock;
 mod material;
+mod output_management;
+mod output_power;
 mod outputs;
 mod pointer_image;
 mod preferences;

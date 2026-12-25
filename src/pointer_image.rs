@@ -97,6 +97,7 @@ impl Pointer {
 		};
 		match status {
 			CursorImageStatus::Hidden => pointer.position = None,
+			CursorImageStatus::Named(icon) => pointer.image = named_image(*icon),
 			CursorImageStatus::Surface(surface) if surface.is_alive() => {
 				pointer.image = with_states(surface, |s| {
 					let bitmap = s.data_map.get::<Cache>()?.borrow().clone()?;
@@ -137,6 +138,86 @@ impl Pointer {
 		}
 		pointer
 	}
+}
+
+fn named_image(icon: smithay::input::pointer::CursorIcon) -> Option<Image> {
+	use std::collections::HashMap;
+	thread_local! {
+		static CACHE: RefCell<HashMap<smithay::input::pointer::CursorIcon, Option<Image>>> =
+			RefCell::new(HashMap::new());
+	}
+	CACHE.with(|cache| {
+		let mut cache = cache.borrow_mut();
+		if let Some(entry) = cache.get(&icon) {
+			return entry.clone();
+		}
+		let loaded = load_named_cursor(icon);
+		cache.insert(icon, loaded.clone());
+		loaded
+	})
+}
+
+fn load_named_cursor(icon: smithay::input::pointer::CursorIcon) -> Option<Image> {
+	let target_size = std::env::var("XCURSOR_SIZE")
+		.ok()
+		.and_then(|s| s.parse::<u32>().ok())
+		.filter(|s| *s > 0)
+		.unwrap_or(24);
+	let env_theme = std::env::var("XCURSOR_THEME")
+		.ok()
+		.filter(|s| !s.is_empty());
+	let mut themes: Vec<&str> = Vec::new();
+	if let Some(name) = env_theme.as_deref() {
+		themes.push(name);
+	}
+	for fallback in ["default", "Adwaita", "breeze_cursors", "Bibata-Modern-Classic"] {
+		if !themes.contains(&fallback) {
+			themes.push(fallback);
+		}
+	}
+	for theme_name in themes {
+		let theme = xcursor::CursorTheme::load(theme_name);
+		for name in std::iter::once(icon.name()).chain(icon.alt_names().iter().copied()) {
+			let Some(path) = theme.load_icon(name) else {
+				continue;
+			};
+			let Ok(bytes) = std::fs::read(path) else {
+				continue;
+			};
+			let Some(images) = xcursor::parser::parse_xcursor(&bytes) else {
+				continue;
+			};
+			let Some(best) = images.into_iter().min_by_key(|img| {
+				(img.size.abs_diff(target_size), img.delay)
+			}) else {
+				continue;
+			};
+			if best.width == 0 || best.height == 0 || best.pixels_rgba.len() < (best.width * best.height * 4) as usize {
+				continue;
+			}
+			// Convert RGBA (xcursor) to ARGB/BGRA little-endian expected by DRM/KMS cursor plane.
+			let mut pixels = best.pixels_rgba;
+			for px in pixels.as_chunks_mut::<4>().0 {
+				px.swap(0, 2);
+			}
+			let (w, h) = (best.width as usize, best.height as usize);
+			let bitmap = Rc::new(Bitmap {
+				width: w,
+				height: h,
+				pixels,
+			});
+			let size = Size::<i32, Logical>::from((best.width as i32, best.height as i32));
+			return Some(Image {
+				bitmap,
+				scale: 1,
+				transform: Transform::Normal,
+				source: Rectangle::from_size(size.to_f64()),
+				destination: size,
+				hotspot: (best.xhot as i32, best.yhot as i32),
+			});
+		}
+	}
+	None
 }
 
 // Cursor commits do not flip the desktop. Wake the event loop only while the
