@@ -118,6 +118,7 @@ impl SceneColor {
 			&self.plan,
 			luminance_factor,
 			self.use_edid_defaults,
+			&self.edid,
 			self.cache.hits,
 			self.cache.misses,
 			self.tx.metadata_change_count,
