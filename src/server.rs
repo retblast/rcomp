@@ -323,6 +323,7 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 	let seat = seat_state.new_wl_seat(&dh, seat_name);
 	smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<App>(&dh);
 	smithay::wayland::cursor_shape::CursorShapeManagerState::new::<App>(&dh);
+	smithay::wayland::text_input::TextInputManagerState::new::<App>(&dh);
 	let activation = smithay::wayland::xdg_activation::XdgActivationState::new::<App>(&dh);
 
 	if standalone {
@@ -475,6 +476,7 @@ delegate_xdg_shell!(App);
 smithay::delegate_xdg_decoration!(App);
 smithay::delegate_xdg_activation!(App);
 smithay::delegate_cursor_shape!(App);
+smithay::delegate_text_input_manager!(App);
 delegate_compositor!(App);
 delegate_shm!(App);
 delegate_seat!(App);
