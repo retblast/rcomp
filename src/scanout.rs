@@ -22,6 +22,7 @@ pub struct Scanout {
 	color_output: crate::color::OutputColorState,
 	color_bpc: u8,
 	color_dither: crate::color::DitherMode,
+	last_apply_color: bool,
 	preferences: meniscus_core::theme::Preferences,
 	cursor_light: Option<(f64, f64)>,
 	history: region::History,
@@ -90,6 +91,7 @@ impl Scanout {
 			color_output: crate::color::OutputColorState::sdr_default(),
 			color_bpc: 8,
 			color_dither: crate::color::DitherMode::None,
+			last_apply_color: false,
 			preferences: Default::default(),
 			cursor_light: None,
 			history: Default::default(),
@@ -274,31 +276,51 @@ impl Scanout {
 				);
 		}
 
-		let rect = self.history.advance(size, overlay.is_some());
+		let overlay_rect = covered
+			.as_ref()
+			.map(|(origin_copy, _, extent)| region::Region {
+				x: origin_copy.origin.x,
+				y: origin_copy.origin.y,
+				right: origin_copy.origin.x + extent.width,
+				bottom: origin_copy.origin.y + extent.height,
+			});
 		let apply_color = self.color_source.primaries != self.color_output.primaries
 			|| self.color_source.transfer != self.color_output.transfer
 			|| self.color_output.night_light_kelvin != 6500
 			|| self.color_output.calibration.enabled
 			|| self.color_dither.uses_shader_dither();
-		if apply_color {
-			encoder.copy_texture_to_texture(
-				self.image.as_image_copy(),
-				self.color_pass.intermediate.as_image_copy(),
-				size,
-			);
-			self.color_pass.encode(
+		if self.last_apply_color != apply_color {
+			self.history.invalidate();
+			self.last_apply_color = apply_color;
+		}
+		let mut rect = self.history.advance(size, overlay_rect);
+		let readback_tex = if apply_color {
+			let full = region::Region::full(size);
+			if self.color_dither == crate::color::DitherMode::ShaderTemporal {
+				rect = full;
+			}
+			let mut src = self.image.as_image_copy();
+			src.origin = rect.origin();
+			let mut dst = self.color_pass.intermediate.as_image_copy();
+			dst.origin = rect.origin();
+			encoder.copy_texture_to_texture(src, dst, rect.size());
+			let scissor = (rect != full).then_some(rect);
+			self.color_pass.encode_to_output(
 				&mut encoder,
+				&self.device,
 				&self.queue,
-				&self.image_view,
+				scissor,
 				color_pass::EncodeRequest {
 					source_state: &self.color_source,
 					output_state: &self.color_output,
 					target_bpc: self.color_bpc,
 					dither: self.color_dither,
 				},
-			);
-		}
-		let mut source = self.image.as_image_copy();
+			)
+		} else {
+			&self.image
+		};
+		let mut source = readback_tex.as_image_copy();
 		source.origin = rect.origin();
 		let extent = rect.size();
 		if self.stats {

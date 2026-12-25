@@ -158,6 +158,7 @@ pub struct Feed {
 	generation: String,
 	last: Option<State>,
 	clients: Vec<Peer>,
+	dirty: bool,
 }
 impl Feed {
 	pub fn bind(display: &OsStr) -> Result<Self> {
@@ -168,7 +169,11 @@ impl Feed {
 				.to_owned(),
 			last: None,
 			clients: Vec::new(),
+			dirty: true,
 		})
+	}
+	pub fn mark_dirty(&mut self) {
+		self.dirty = true;
 	}
 	pub fn wait(
 		&mut self,
@@ -194,6 +199,9 @@ impl Feed {
 		Ok((ready, incoming))
 	}
 	pub fn dispatch(&mut self, app: &mut App, active: bool) {
+		if self.clients.iter().any(|peer| peer.ready) {
+			self.dirty = true;
+		}
 		self.clients.retain_mut(|peer| {
 			!peer.ready
 				|| peer
@@ -221,6 +229,10 @@ impl Feed {
 				}
 			}
 		}
+		if !self.dirty && old == self.clients.len() && self.last.is_some() {
+			return Ok(());
+		}
+		self.dirty = false;
 		let state = State::capture(app, connected);
 		let changed = self.last.as_ref() != Some(&state);
 		if !changed && old == self.clients.len() {

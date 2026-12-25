@@ -55,6 +55,9 @@ impl Scaler {
 			input: None,
 		}
 	}
+	/// Uploads `frame` and records a draw. Callers must submit before calling
+	/// `draw` or `paint` again on the same `Scaler` because `uniform` and
+	/// `input` are updated through `queue.write_*`.
 	pub fn draw(
 		&mut self,
 		encoder: &mut CommandEncoder,

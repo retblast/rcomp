@@ -50,22 +50,44 @@ impl Region {
 
 #[derive(Default)]
 pub(super) struct History {
+	primed: bool,
 	previous: Option<Region>,
 	current: Option<Region>,
+	overlay_history: [Option<Region>; 2],
 }
 impl History {
 	pub fn add(&mut self, rect: Region) {
 		self.current = Some(self.current.map_or(rect, |r| r.union(rect)));
 	}
-	pub fn advance(&mut self, size: Extent3d, overlay: bool) -> Region {
+	pub fn invalidate(&mut self) {
+		self.primed = false;
+		self.previous = None;
+		self.current = None;
+		self.overlay_history = [None, None];
+	}
+	pub fn advance(&mut self, size: Extent3d, overlay: Option<Region>) -> Region {
 		// The next back buffer last appeared two presentations ago. It must
-		// receive both changes. Overlay motion and layout changes invalidate it.
+		// receive both changes plus the overlay footprints from two frames ago
+		// and this frame.
 		let full = Region::full(size);
-		let current = self.current.take().filter(|_| !overlay).unwrap_or(full);
-		self.previous
-			.replace(current)
-			.unwrap_or(full)
-			.union(current)
+		let current = self.current.take();
+		let old_overlay = self.overlay_history[1];
+		self.overlay_history = [overlay, self.overlay_history[0]];
+		if !self.primed {
+			self.primed = true;
+			self.previous = current;
+			return full;
+		}
+		if current.is_none() && overlay.is_none() && old_overlay.is_none() {
+			self.previous = Some(full);
+			return full;
+		}
+		let prev = std::mem::replace(&mut self.previous, current);
+		let mut out: Option<Region> = None;
+		for region in [prev, current, old_overlay, overlay].into_iter().flatten() {
+			out = Some(out.map_or(region, |r| r.union(region)));
+		}
+		out.unwrap_or(full)
 	}
 }
 
@@ -89,18 +111,42 @@ fn test_region_alternating_buffers_and_overlay() {
 		right: 1267,
 		..left
 	};
-	for (damage, overlay, expected) in [
-		(left, false, full),
-		(left, false, left),
-		(right, false, left.union(right)),
-		(right, false, right),
-		(right, true, full),
-		(left, false, full),
-	] {
-		history.add(damage);
-		assert_eq!(history.advance(size, overlay), expected);
-	}
-	assert_eq!(history.advance(size, false), full);
+	let cur_a = Region {
+		x: 100,
+		y: 100,
+		right: 132,
+		bottom: 132,
+	};
+	let cur_b = Region {
+		x: 110,
+		y: 105,
+		right: 142,
+		bottom: 137,
+	};
+	// First frame returns full.
+	history.add(left);
+	assert_eq!(history.advance(size, None), full);
+	// Alternating left/right app damage with no overlay.
+	history.add(left);
+	assert_eq!(history.advance(size, None), left);
+	history.add(right);
+	assert_eq!(history.advance(size, None), left.union(right));
+	history.add(right);
+	assert_eq!(history.advance(size, None), right);
+	// Cursor-only frames track small overlay rects instead of forcing full damage.
+	assert_eq!(history.advance(size, Some(cur_a)), right.union(cur_a));
+	assert_eq!(history.advance(size, Some(cur_b)), cur_b);
+	assert_eq!(history.advance(size, Some(cur_a)), cur_a);
+	// Empty advance (no damage, no overlay, no old overlay) returns full.
+	history.invalidate();
+	assert_eq!(history.advance(size, None), full);
+	history.add(left);
+	assert_eq!(history.advance(size, None), left);
+	assert_eq!(history.advance(size, None), full);
+	// invalidate() forces full on the next advance.
+	history.invalidate();
+	history.add(left);
+	assert_eq!(history.advance(size, None), full);
 }
 
 #[test]

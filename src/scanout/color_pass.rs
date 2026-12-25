@@ -18,7 +18,10 @@ pub(super) struct ColorPass {
 	bind_group: BindGroup,
 	frame_index: u32,
 	last_hash: Option<u64>,
+	target_format: TextureFormat,
 	pub intermediate: Texture,
+	output: Option<Texture>,
+	output_view: Option<TextureView>,
 }
 
 /// Inputs for a single FP16 -> output encode dispatch.
@@ -107,7 +110,10 @@ impl ColorPass {
 			bind_group,
 			frame_index: 0,
 			last_hash: None,
+			target_format,
 			intermediate,
+			output: None,
+			output_view: None,
 		}
 	}
 
@@ -141,13 +147,7 @@ impl ColorPass {
 		self.last_hash = None;
 	}
 
-	pub(super) fn encode(
-		&mut self,
-		encoder: &mut CommandEncoder,
-		queue: &Queue,
-		dst_view: &TextureView,
-		req: EncodeRequest<'_>,
-	) {
+	fn prepare_uniform(&mut self, queue: &Queue, req: EncodeRequest<'_>) {
 		let primaries = primaries_matrix(req.source_state.primaries, req.output_state.primaries);
 		let night = night_light_matrix(
 			req.output_state.night_light_kelvin,
@@ -184,21 +184,89 @@ impl ColorPass {
 			queue.write_buffer(&self.uniform, 0, &bytes);
 			self.last_hash = Some(hash);
 		}
+	}
+
+	fn draw_pass(
+		pipeline: &RenderPipeline,
+		bind_group: &BindGroup,
+		encoder: &mut CommandEncoder,
+		dst_view: &TextureView,
+		scissor: Option<super::region::Region>,
+	) {
+		let load = if scissor.is_some() {
+			LoadOp::Load
+		} else {
+			LoadOp::Clear(Color::BLACK)
+		};
 		let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
 			color_attachments: &[Some(RenderPassColorAttachment {
 				view: dst_view,
 				depth_slice: None,
 				resolve_target: None,
 				ops: Operations {
-					load: LoadOp::Clear(Color::BLACK),
+					load,
 					store: StoreOp::Store,
 				},
 			})],
 			..Default::default()
 		});
-		pass.set_pipeline(&self.pipeline);
-		pass.set_bind_group(0, &self.bind_group, &[]);
+		pass.set_pipeline(pipeline);
+		pass.set_bind_group(0, bind_group, &[]);
+		if let Some(r) = scissor {
+			let extent = r.size();
+			pass.set_scissor_rect(r.x, r.y, extent.width, extent.height);
+		}
 		pass.draw(0..3, 0..1);
+	}
+
+	pub(super) fn encode_to_output(
+		&mut self,
+		encoder: &mut CommandEncoder,
+		device: &Device,
+		queue: &Queue,
+		scissor: Option<super::region::Region>,
+		req: EncodeRequest<'_>,
+	) -> &Texture {
+		self.prepare_uniform(queue, req);
+		let size = self.intermediate.size();
+		let format = self.target_format;
+		let created = self.output.is_none();
+		let output = self.output.get_or_insert_with(|| {
+			device.create_texture(&TextureDescriptor {
+				label: Some("Color pass output"),
+				size,
+				mip_level_count: 1,
+				sample_count: 1,
+				dimension: TextureDimension::D2,
+				format,
+				usage: TextureUsages::COPY_SRC | TextureUsages::RENDER_ATTACHMENT,
+				view_formats: &[],
+			})
+		});
+		let dst_view = self
+			.output_view
+			.get_or_insert_with(|| output.create_view(&Default::default()));
+		Self::draw_pass(
+			&self.pipeline,
+			&self.bind_group,
+			encoder,
+			dst_view,
+			scissor.filter(|_| !created),
+		);
+		output
+	}
+
+	#[cfg(test)]
+	pub(super) fn encode(
+		&mut self,
+		encoder: &mut CommandEncoder,
+		queue: &Queue,
+		dst_view: &TextureView,
+		scissor: Option<super::region::Region>,
+		req: EncodeRequest<'_>,
+	) {
+		self.prepare_uniform(queue, req);
+		Self::draw_pass(&self.pipeline, &self.bind_group, encoder, dst_view, scissor);
 	}
 }
 
@@ -498,6 +566,7 @@ mod tests {
 				&mut enc,
 				&queue,
 				&target_view,
+				None,
 				EncodeRequest {
 					source_state: &SourceColorState::srgb_default(),
 					output_state: &OutputColorState::sdr_default(),
@@ -574,6 +643,7 @@ mod tests {
 			&mut enc,
 			queue,
 			&target_view,
+			None,
 			EncodeRequest {
 				source_state,
 				output_state,

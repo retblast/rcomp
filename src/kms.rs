@@ -298,6 +298,7 @@ impl DisplayHead {
 
 	fn disable(mut self, card: &Card) -> Result<()> {
 		self.cursor.disable(card, self.output.crtc)?;
+		self.color_props.destroy_previous_blob(card);
 		card.set_crtc(self.output.crtc, None, (0, 0), &[], None)?;
 		self.retire(card)?;
 		if let Some(front) = self.front.take() {
@@ -542,6 +543,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					}
 					heads = enable(&card, next, &mut app)?;
 					size = app.output_size();
+					feed.mark_dirty();
 				}
 				if drain {
 					let mut card_fd = [PollFd::new(&card, PollFlags::IN)];
@@ -587,8 +589,12 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		}
 		let input_ready = ready[3].contains(PollFlags::IN);
 		display.dispatch_clients(&mut app)?;
+		if ready[2].contains(PollFlags::IN) {
+			feed.mark_dirty();
+		}
 		if active && input_ready {
 			crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
+			feed.mark_dirty();
 		}
 		let now = Instant::now();
 		app.tick_idle(now, active);
@@ -695,6 +701,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						eprintln!("KMS color commit error on {}: {err}", head.output.name);
 					}
 					scene.invalidate();
+					feed.mark_dirty();
 				}
 			}
 			// Each submitted frame wakes the loop on page flip. No idle timer.

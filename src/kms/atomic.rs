@@ -123,6 +123,14 @@ pub(super) struct ColorProps {
 }
 
 impl ColorProps {
+	pub(super) fn destroy_previous_blob(&mut self, card: &Card) {
+		if let Some(id) = self.previous_blob.take()
+			&& id != 0
+		{
+			let _ = card.destroy_property_blob(id);
+		}
+	}
+
 	pub(super) fn new(card: &Card, connector: connector::Handle) -> Self {
 		let atomic_enabled =
 			drm::Device::set_client_capability(card, ClientCapability::Atomic, true).is_ok();
