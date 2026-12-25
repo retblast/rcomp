@@ -63,8 +63,8 @@ pkgs.testers.runNixOSTest {
       programs.rcomp = {
         enable = true;
         inherit shellPackage terminalPackage;
-        idleLockSeconds = 30;
-        displayOffSeconds = 35;
+        idleLockSeconds = 45;
+        displayOffSeconds = 50;
       };
       security.polkit.adminIdentities = [ "unix-user:alice" ];
       environment.sessionVariables.VK_DRIVER_FILES =
@@ -163,12 +163,8 @@ pkgs.testers.runNixOSTest {
         command = f"${pkgs.polkit}/bin/pkcheck --process {pid},{start},1000 --allow-user-interaction --action-id org.freedesktop.policykit.exec"
         machine.succeed(f"({command} && echo 0 || echo $?) >/run/auth-result 2>/run/auth-log </dev/null &")
         machine.wait_until_succeeds(user + "rcomp --snapshot | grep -i polkit", timeout=deadline)
-        machine.wait_until_succeeds(
-            user + "rcomp --snapshot | grep -i polkit | grep -F '\"focused\":true'",
-            timeout=deadline,
-        )
         prompt, = json.loads(machine.succeed(user + "rcomp --snapshot"))["windows"]
-        assert prompt["focused"] and prompt["visible"]
+        assert prompt["focused"] and prompt["visible"], prompt
         if approve:
             machine.send_chars("guest\n")
         else:
