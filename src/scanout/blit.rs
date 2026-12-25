@@ -75,6 +75,26 @@ impl Scaler {
 	pub(super) fn take_group(&mut self) -> Option<BindGroup> {
 		self.input.take().map(|(_, group)| group)
 	}
+	pub(super) fn bind_view(&self, device: &Device, view: &TextureView) -> BindGroup {
+		device.create_bind_group(&BindGroupDescriptor {
+			label: Some("DMA-BUF input"),
+			layout: &self.pipeline.get_bind_group_layout(0),
+			entries: &[
+				BindGroupEntry {
+					binding: 0,
+					resource: BindingResource::TextureView(view),
+				},
+				BindGroupEntry {
+					binding: 1,
+					resource: BindingResource::Sampler(&self.sampler),
+				},
+				BindGroupEntry {
+					binding: 2,
+					resource: self.uniform.as_entire_binding(),
+				},
+			],
+		})
+	}
 	pub(super) fn upload(&mut self, device: &Device, queue: &Queue, frame: &(u32, u32, Vec<u8>)) {
 		let (w, h, pixels) = frame;
 		let size = Extent3d {

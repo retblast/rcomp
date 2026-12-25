@@ -25,7 +25,7 @@ impl Cache {
 	pub(super) fn prune(&mut self, scene: &Scene) {
 		self.entries.retain(|surface, entry| {
 			let keep = scene.panels.iter().any(|p| {
-				(p.surface() == surface && p.frame.is_some() && p.revision == entry.revision)
+				(p.surface() == surface && p.has_content() && p.revision == entry.revision)
 					|| p.popups.iter().any(|f| {
 						f.surface == *surface && f.frame.is_some() && f.revision == entry.revision
 					})

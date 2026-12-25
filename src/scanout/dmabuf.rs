@@ -1,0 +1,132 @@
+//! Zero-copy Vulkan DMA-BUF import via `wgpu-hal` when the adapter exposes
+//! `VULKAN_EXTERNAL_MEMORY_DMA_BUF`.
+use crate::Result;
+use smithay::backend::allocator::{Buffer, Fourcc, dmabuf::Dmabuf};
+use wgpu::{self as gpu, TextureFormat, TextureUsages, hal};
+
+pub struct Imported {
+	pub texture: gpu::Texture,
+	pub view: gpu::TextureView,
+	pub opaque: bool,
+}
+
+pub fn wgpu_format(code: Fourcc) -> Option<(TextureFormat, bool)> {
+	match code {
+		Fourcc::Argb8888 => Some((TextureFormat::Bgra8Unorm, false)),
+		Fourcc::Xrgb8888 => Some((TextureFormat::Bgra8Unorm, true)),
+		Fourcc::Abgr8888 => Some((TextureFormat::Rgba8Unorm, false)),
+		Fourcc::Xbgr8888 => Some((TextureFormat::Rgba8Unorm, true)),
+		_ => None,
+	}
+}
+
+pub fn can_import(dmabuf: &Dmabuf) -> bool {
+	!dmabuf.y_inverted()
+		&& dmabuf.num_planes() == 1
+		&& crate::direct::valid_size(dmabuf.width(), dmabuf.height())
+		&& wgpu_format(dmabuf.format().code).is_some()
+}
+
+pub fn import(device: &gpu::Device, dmabuf: &Dmabuf) -> Result<Imported> {
+	if !device
+		.features()
+		.contains(gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
+	{
+		return Err("Vulkan DMA-BUF import unavailable on this adapter".into());
+	}
+	if dmabuf.y_inverted() {
+		return Err("y-inverted DMA-BUF not supported".into());
+	}
+	if dmabuf.num_planes() != 1 {
+		return Err("multi-plane DMA-BUF import not yet supported".into());
+	}
+	let (w, h) = (dmabuf.width(), dmabuf.height());
+	if !crate::direct::valid_size(w, h) {
+		return Err("invalid DMA-BUF dimensions".into());
+	}
+	let (format, opaque) = wgpu_format(dmabuf.format().code)
+		.ok_or_else(|| format!("unsupported DMA-BUF format {:?}", dmabuf.format().code))?;
+	let modifier = u64::from(dmabuf.format().modifier);
+	let offset = u64::from(dmabuf.offsets().next().ok_or("missing DMA-BUF offset")?);
+	let stride = u64::from(dmabuf.strides().next().ok_or("missing DMA-BUF stride")?);
+	let borrowed = dmabuf.handles().next().ok_or("missing DMA-BUF fd")?;
+	let owned_fd = rustix::io::dup(borrowed)?;
+
+	let size = gpu::Extent3d {
+		width: w,
+		height: h,
+		depth_or_array_layers: 1,
+	};
+	let hal_usage = gpu::TextureUses::RESOURCE | gpu::TextureUses::COPY_SRC;
+	let hal_desc = hal::TextureDescriptor {
+		label: Some("DMA-BUF import"),
+		size,
+		mip_level_count: 1,
+		sample_count: 1,
+		dimension: gpu::TextureDimension::D2,
+		format,
+		usage: hal_usage,
+		memory_flags: hal::MemoryFlags::empty(),
+		view_formats: vec![],
+	};
+
+	// SAFETY: `owned_fd` is a duplicated DMA-BUF descriptor whose lifetime is
+	// transferred into Vulkan on success (and closed on failure by `wgpu-hal`).
+	// `hal_desc` matches the validated single-plane DMA-BUF dimensions, format,
+	// modifier, stride, and offset.
+	let hal_tex = unsafe {
+		device.as_hal::<hal::api::Vulkan>().and_then(|hal_device| {
+			hal_device
+				.texture_from_dmabuf_fd(owned_fd, &hal_desc, modifier, stride, offset)
+				.ok()
+		})
+	}
+	.ok_or("failed to import DMA-BUF into Vulkan")?;
+
+	let desc = gpu::TextureDescriptor {
+		label: Some("DMA-BUF import"),
+		size,
+		mip_level_count: 1,
+		sample_count: 1,
+		dimension: gpu::TextureDimension::D2,
+		format,
+		usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
+		view_formats: &[],
+	};
+	// SAFETY: `hal_tex` was just created from this same Vulkan device with
+	// matching descriptor parameters and is uniquely owned here.
+	let texture =
+		unsafe { device.create_texture_from_hal::<hal::api::Vulkan>(hal_tex, &desc, hal_usage) };
+	let view = texture.create_view(&Default::default());
+	Ok(Imported {
+		texture,
+		view,
+		opaque,
+	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn test_dmabuf_format_mapping() {
+		assert_eq!(
+			wgpu_format(Fourcc::Argb8888),
+			Some((TextureFormat::Bgra8Unorm, false))
+		);
+		assert_eq!(
+			wgpu_format(Fourcc::Xrgb8888),
+			Some((TextureFormat::Bgra8Unorm, true))
+		);
+		assert_eq!(
+			wgpu_format(Fourcc::Abgr8888),
+			Some((TextureFormat::Rgba8Unorm, false))
+		);
+		assert_eq!(
+			wgpu_format(Fourcc::Xbgr8888),
+			Some((TextureFormat::Rgba8Unorm, true))
+		);
+		assert_eq!(wgpu_format(Fourcc::Nv12), None);
+	}
+}

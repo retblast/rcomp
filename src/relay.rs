@@ -158,7 +158,7 @@ impl DmabufHandler for App {
 	}
 	fn dmabuf_imported(&mut self, _: &DmabufGlobal, d: Dmabuf, n: ImportNotifier) {
 		if self.standalone {
-			if crate::direct::supported(&d) {
+			if crate::direct::supported(&d) || crate::scanout::dmabuf::can_import(&d) {
 				let _ = n.successful::<App>();
 			} else {
 				n.failed();

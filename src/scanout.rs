@@ -1,6 +1,7 @@
 //! Vulkan staging path for KMS devices without shared render buffers.
 mod blit;
 mod color_pass;
+pub(crate) mod dmabuf;
 mod kawase;
 mod panels;
 mod region;
@@ -488,35 +489,50 @@ impl Scanout {
 					.draw(&mut encoder, &self.image_view, old);
 				self.queue.submit([encoder.finish()]);
 			}
+			let mut imported_tile: Option<dmabuf::Imported> = None;
 			let frame = if scene.mapped.as_ref() == Some(surface) {
+				if let Some(direct) = scene.direct.as_ref() {
+					imported_tile = dmabuf::import(&self.device, &direct.dma).ok();
+				}
 				scene.frame.as_ref()
 			} else if let Some(window) = parked.iter_mut().find(|w| w.surface == *surface) {
-				if let Some(direct) = window.direct.take() {
-					window.frame = match direct.copy() {
-						Ok(frame) => Some(frame),
-						Err(err) => {
-							eprintln!("Tile DMA-BUF read failed: {err}");
-							None
-						}
-					};
+				if let Some(direct) = window.direct.as_ref() {
+					if let Ok(tex) = dmabuf::import(&self.device, &direct.dma) {
+						imported_tile = Some(tex);
+					} else {
+						window.frame = match direct.copy() {
+							Ok(frame) => Some(frame),
+							Err(err) => {
+								eprintln!("Tile DMA-BUF read failed: {err}");
+								None
+							}
+						};
+						window.direct = None;
+					}
 				}
 				window.frame.as_ref()
 			} else {
 				None
 			};
-			let Some(frame) = frame else {
+			let (w, h, opaque_override) = if let Some(tex) = &imported_tile {
+				(tex.texture.width(), tex.texture.height(), Some(tex.opaque))
+			} else if let Some(frame) = frame {
+				(frame.0, frame.1, None)
+			} else {
 				continue;
 			};
-			let (w, h, _) = frame;
 			let mut blit = scene
-				.surface_blit(surface, *w, *h)
+				.surface_blit(surface, w, h)
 				.unwrap_or(crate::scale::Blit {
 					opaque: false,
-					src: [0., 0., *w as f32, *h as f32],
-					dst: [*w, *h],
+					src: [0., 0., w as f32, h as f32],
+					dst: [w, h],
 					origin: [0, 0],
-					clip: [*w, *h],
+					clip: [w, h],
 				});
+			if let Some(opaque) = opaque_override {
+				blit.opaque = opaque;
+			}
 			blit.origin = [x, y];
 			blit.clip = [bounds.size().width, bounds.size().height];
 			let image = bounds.footprint(blit.dst);
@@ -528,11 +544,26 @@ impl Scanout {
 			if lower_layer || (scene.floating && uploads > 0) {
 				self.backdrop(&mut encoder, surface, blit, scene.scale.factor());
 			}
-			uploads += 1;
-			bytes += frame.2.len();
-			self.overlay
-				.get_or_insert_with(|| blit::Scaler::new(&self.device, true))
-				.draw(
+			let scaler = self
+				.overlay
+				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
+			if let Some(tex) = &imported_tile {
+				let group = scaler.bind_view(&self.device, &tex.view);
+				scaler.paint(
+					&mut encoder,
+					&self.queue,
+					&self.image_view,
+					(self.image.width(), self.image.height()),
+					&group,
+					blit,
+				);
+				if self.stats {
+					eprintln!("KMS tile dmabuf_import=1 {w}x{h} upload_bytes=0");
+				}
+			} else if let Some(frame) = frame {
+				uploads += 1;
+				bytes += frame.2.len();
+				scaler.draw(
 					&mut encoder,
 					&self.device,
 					&self.queue,
@@ -540,6 +571,7 @@ impl Scanout {
 					frame,
 					blit,
 				);
+			}
 			self.queue.submit([encoder.finish()]);
 		}
 		self.paint_window_popups(scene);
@@ -558,10 +590,39 @@ impl Scanout {
 			.iter()
 			.filter(|p| p.above() == above && scene.visible_panel(p))
 		{
-			let Some(frame) = panel.frame.as_ref() else {
+			let imported = panel.direct.as_ref().and_then(|direct| {
+				match dmabuf::import(&self.device, &direct.dma) {
+					Ok(tex) => Some(tex),
+					Err(err) => {
+						if self.stats {
+							eprintln!("KMS panel DMA-BUF import fallback: {err}");
+						}
+						None
+					}
+				}
+			});
+			let cpu_frame: Option<(u32, u32, Vec<u8>)>;
+			let (w, h, opaque_override) = if let Some(tex) = &imported {
+				cpu_frame = None;
+				(tex.texture.width(), tex.texture.height(), Some(tex.opaque))
+			} else if let Some(frame) = panel.frame.as_ref() {
+				cpu_frame = Some(frame.clone());
+				(frame.0, frame.1, None)
+			} else if let Some(direct) = panel.direct.as_ref() {
+				match direct.copy() {
+					Ok(frame) => {
+						let (w, h) = (frame.0, frame.1);
+						cpu_frame = Some(frame);
+						(w, h, None)
+					}
+					Err(err) => {
+						eprintln!("KMS panel DMA-BUF copy failed: {err}");
+						continue;
+					}
+				}
+			} else {
 				continue;
 			};
-			let (w, h, _) = *frame;
 			let mut blit =
 				scene
 					.surface_blit(panel.surface(), w, h)
@@ -572,6 +633,9 @@ impl Scanout {
 						origin: [0, 0],
 						clip: [w, h],
 					});
+			if let Some(opaque) = opaque_override {
+				blit.opaque = opaque;
+			}
 			let r = panel.rect;
 			blit.origin = [px(r.x), px(r.y)];
 			blit.clip = [
@@ -583,15 +647,8 @@ impl Scanout {
 			let scaler = self
 				.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
-			let source = panels::Source {
-				surface: panel.surface(),
-				frame,
-				revision: panel.revision,
-			};
-			if let Some(group) =
-				self.panels
-					.texture(source, scaler, &self.device, &self.queue, self.stats)
-			{
+			if let Some(tex) = &imported {
+				let group = scaler.bind_view(&self.device, &tex.view);
 				scaler.paint(
 					&mut encoder,
 					&self.queue,
@@ -600,6 +657,28 @@ impl Scanout {
 					&group,
 					blit,
 				);
+				if self.stats {
+					eprintln!("KMS panel dmabuf_import=1 {w}x{h} upload_bytes=0");
+				}
+			} else if let Some(frame) = &cpu_frame {
+				let source = panels::Source {
+					surface: panel.surface(),
+					frame,
+					revision: panel.revision,
+				};
+				if let Some(group) =
+					self.panels
+						.texture(source, scaler, &self.device, &self.queue, self.stats)
+				{
+					scaler.paint(
+						&mut encoder,
+						&self.queue,
+						&self.image_view,
+						(self.image.width(), self.image.height()),
+						&group,
+						blit,
+					);
+				}
 			}
 			self.queue.submit([encoder.finish()]);
 			// Popups draw right after their panel. They are not clipped to it.

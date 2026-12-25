@@ -26,6 +26,7 @@ use smithay::{
 pub struct Panel {
 	pub role: LayerSurface,
 	pub frame: Option<(u32, u32, Vec<u8>)>,
+	pub direct: Option<std::rc::Rc<crate::direct::Frame>>,
 	pub revision: u64,
 	pub rect: Rect,
 	pub popups: Vec<popups::Frame>,
@@ -35,6 +36,9 @@ pub struct Panel {
 	pending_edge: Option<Anchor>,
 }
 impl Panel {
+	pub fn has_content(&self) -> bool {
+		self.frame.is_some() || self.direct.is_some()
+	}
 	fn reservation(&self) -> State {
 		State {
 			anchor: self.edge.unwrap_or(self.state.anchor),
@@ -133,12 +137,12 @@ impl Scene {
 		self.panels.iter().any(|p| self.visible_panel(p))
 	}
 	pub fn visible_panel(&self, p: &Panel) -> bool {
-		p.frame.is_some() && (!self.fullscreen || p.state.layer == Layer::Overlay)
+		p.has_content() && (!self.fullscreen || p.state.layer == Layer::Overlay)
 	}
 	pub fn work_area(&self) -> Rect {
 		let mut area = self.full_area();
 		for panel in &self.panels {
-			if panel.frame.is_some() {
+			if panel.has_content() {
 				reserve(panel.reservation(), &mut area);
 			}
 		}
@@ -167,7 +171,7 @@ impl Scene {
 					.with_pending_state(|s| s.size = Some((p.rect.w, p.rect.h).into()));
 				p.role.send_pending_configure();
 				self.scale.notify(p.surface());
-				if p.frame.is_some() {
+				if p.has_content() {
 					reserve(p.reservation(), &mut area);
 				}
 			}
@@ -256,34 +260,19 @@ impl App {
 					b.release();
 					return true;
 				}
-				if let Some(direct) = crate::direct::Frame::attach(&b, false, &None) {
-					// Frame releases the client buffer when the staged copy is complete.
-					match direct.copy() {
-						Ok(frame) => {
-							if panel.revision == 1
-								&& frame.2.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0)
-							{
-								eprintln!(
-									"layer DMA-BUF frame has all-zero alpha ({}x{}, format={:?})",
-									frame.0,
-									frame.1,
-									smithay::backend::allocator::Buffer::format(&direct.dma)
-								);
-							}
-							panel.frame = Some(frame);
-						}
-						Err(err) => {
-							eprintln!("layer DMA-BUF copy failed: {err}");
-							panel.frame = None;
-						}
-					}
+				if let Some(direct) = crate::direct::Frame::attach(&b, false, &panel.direct) {
+					// Keep the DMA-BUF for zero-copy Vulkan import on supported adapters.
+					panel.direct = Some(direct);
+					panel.frame = None;
 				} else {
+					panel.direct = None;
 					panel.frame = copy_shm(&b, panel.frame.take());
 					b.release();
 				}
 			}
 			Some(BufferAssignment::Removed) => {
 				panel.frame = None;
+				panel.direct = None;
 				panel.committed = false;
 				panel.edge = None;
 				panel.pending_edge = None;
@@ -343,6 +332,7 @@ impl WlrLayerShellHandler for App {
 		scene.panels.push(Panel {
 			role,
 			frame: None,
+			direct: None,
 			revision: 0,
 			rect: scene.full_area(),
 			popups: Vec::new(),
