@@ -47,8 +47,22 @@ impl Scanout {
 		desc.backends = gpu::Backends::VULKAN;
 		let instance = gpu::Instance::new(desc);
 		let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-		eprintln!("Vulkan: {}", adapter.get_info().name);
-		let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+		let dmabuf_import = adapter
+			.features()
+			.contains(gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
+		eprintln!(
+			"Vulkan: {} (dmabuf_import={dmabuf_import})",
+			adapter.get_info().name
+		);
+		let required_features = if dmabuf_import {
+			gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
+		} else {
+			gpu::Features::empty()
+		};
+		let (device, queue) = pollster::block_on(adapter.request_device(&gpu::DeviceDescriptor {
+			required_features,
+			..Default::default()
+		}))?;
 		let image = device.create_texture(&gpu::TextureDescriptor {
 			label: Some("KMS output"),
 			size: gpu::Extent3d {

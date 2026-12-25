@@ -20,14 +20,32 @@ pub const ALPHA_FORMAT: Format = Format {
 	modifier: Modifier::Linear,
 };
 
+pub const XBGR_FORMAT: Format = Format {
+	code: Fourcc::Xbgr8888,
+	modifier: Modifier::Linear,
+};
+
+pub const ABGR_FORMAT: Format = Format {
+	code: Fourcc::Abgr8888,
+	modifier: Modifier::Linear,
+};
+
+pub const LINEAR_FORMATS: [Format; 4] = [FORMAT, ALPHA_FORMAT, XBGR_FORMAT, ABGR_FORMAT];
+
 pub fn supported(d: &Dmabuf) -> bool {
-	(d.format() == FORMAT || d.format() == ALPHA_FORMAT)
+	LINEAR_FORMATS.contains(&d.format())
 		&& packed_plane(d)
 		&& d.map_plane(0, DmabufMappingMode::READ).is_ok()
 }
 
 pub fn linear_layout(d: &Dmabuf) -> bool {
 	d.format() == FORMAT && packed_plane(d)
+}
+
+fn swizzle_rgba_to_bgra(pixels: &mut [u8]) {
+	for pixel in pixels.as_chunks_mut::<4>().0 {
+		pixel.swap(0, 2);
+	}
 }
 
 fn packed_plane(d: &Dmabuf) -> bool {
@@ -96,6 +114,9 @@ pub fn copy_pixels(d: &Dmabuf) -> Result<(u32, u32, Vec<u8>)> {
 		}
 	}
 	d.sync_plane(0, Sync::END | Sync::READ)?;
+	if d.format() == XBGR_FORMAT || d.format() == ABGR_FORMAT {
+		swizzle_rgba_to_bgra(&mut pixels);
+	}
 	Ok((w, h, pixels))
 }
 
@@ -104,5 +125,17 @@ impl Drop for Frame {
 		if self.buffer.is_alive() {
 			self.buffer.release();
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn test_direct_swizzle_rgba_to_bgra() {
+		let mut pixels = vec![10, 20, 30, 255, 1, 2, 3, 128];
+		swizzle_rgba_to_bgra(&mut pixels);
+		assert_eq!(pixels, vec![30, 20, 10, 255, 3, 2, 1, 128]);
 	}
 }
