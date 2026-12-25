@@ -1,0 +1,204 @@
+//! Transactional DRM atomic color-property commits (`max bpc`, `Colorspace`,
+//! `HDR_OUTPUT_METADATA`).
+
+use super::Card;
+use crate::color::{
+	KmsColorState,
+	link::{ConnectorColorspace, KmsBackend, LinkError},
+};
+use drm::{
+	ClientCapability,
+	control::{AtomicCommitFlags, Device, atomic::AtomicModeReq, connector, property},
+};
+
+/// Resolves connector color properties and executes atomic `TEST_ONLY` + commit.
+pub(super) struct DrmColorBackend<'a> {
+	card: &'a Card,
+	connector: connector::Handle,
+	max_bpc_prop: Option<property::Handle>,
+	colorspace_prop: Option<(property::Handle, Option<u64>, Option<u64>)>,
+	hdr_metadata_prop: Option<property::Handle>,
+	atomic_enabled: bool,
+	previous_blob: Option<u64>,
+}
+
+impl<'a> DrmColorBackend<'a> {
+	pub(super) fn new(card: &'a Card, connector: connector::Handle) -> Self {
+		let atomic_enabled =
+			drm::Device::set_client_capability(card, ClientCapability::Atomic, true).is_ok();
+		let mut max_bpc_prop = None;
+		let mut colorspace_prop = None;
+		let mut hdr_metadata_prop = None;
+		if let Ok(props) = card.get_properties(connector) {
+			for (&handle, _) in props.iter() {
+				let Ok(info) = card.get_property(handle) else {
+					continue;
+				};
+				match info.name().to_bytes() {
+					b"max bpc" => max_bpc_prop = Some(handle),
+					b"Colorspace" => {
+						let mut default_val = None;
+						let mut bt2020_val = None;
+						if let property::ValueType::Enum(values) = info.value_type() {
+							for item in values.values().1 {
+								match item.name().to_bytes() {
+									b"Default" => default_val = Some(item.value()),
+									b"BT2020_RGB" => bt2020_val = Some(item.value()),
+									_ => {}
+								}
+							}
+						}
+						colorspace_prop = Some((handle, default_val, bt2020_val));
+					}
+					b"HDR_OUTPUT_METADATA" => hdr_metadata_prop = Some(handle),
+					_ => {}
+				}
+			}
+		}
+		Self {
+			card,
+			connector,
+			max_bpc_prop,
+			colorspace_prop,
+			hdr_metadata_prop,
+			atomic_enabled,
+			previous_blob: None,
+		}
+	}
+
+	fn build_request(&self, state: &KmsColorState, blob_id: u64) -> AtomicModeReq {
+		let mut req = AtomicModeReq::new();
+		if let Some(prop) = self.max_bpc_prop {
+			req.add_property(
+				self.connector,
+				prop,
+				property::Value::UnsignedRange(u64::from(state.max_bpc)),
+			);
+		}
+		if let Some((prop, default_val, bt2020_val)) = self.colorspace_prop {
+			let value = match state.colorspace {
+				ConnectorColorspace::Bt2020Rgb => bt2020_val.or(default_val),
+				ConnectorColorspace::Default => default_val,
+			};
+			if let Some(v) = value {
+				req.add_property(self.connector, prop, property::Value::Unknown(v));
+			}
+		}
+		if let Some(prop) = self.hdr_metadata_prop {
+			req.add_property(self.connector, prop, property::Value::Blob(blob_id));
+		}
+		req
+	}
+
+	fn create_blob(&self, state: &KmsColorState) -> Result<Option<u64>, LinkError> {
+		let Some(meta) = state.hdr_metadata else {
+			return Ok(None);
+		};
+		if self.hdr_metadata_prop.is_none() {
+			return Ok(None);
+		}
+		let bytes = meta.to_drm_blob();
+		let value = self
+			.card
+			.create_property_blob(&bytes)
+			.map_err(|e| LinkError {
+				message: format!("create HDR_OUTPUT_METADATA blob failed: {e}"),
+			})?;
+		Ok(match value {
+			property::Value::Blob(id) => Some(id),
+			_ => None,
+		})
+	}
+
+	fn destroy_blob(&self, id: u64) {
+		if id != 0 {
+			let _ = self.card.destroy_property_blob(id);
+		}
+	}
+}
+
+impl KmsBackend for DrmColorBackend<'_> {
+	fn test_atomic(&self, state: &KmsColorState) -> Result<(), LinkError> {
+		if !self.atomic_enabled {
+			return Ok(());
+		}
+		let blob = self.create_blob(state)?;
+		let req = self.build_request(state, blob.unwrap_or(0));
+		let res = self
+			.card
+			.atomic_commit(
+				AtomicCommitFlags::TEST_ONLY | AtomicCommitFlags::ALLOW_MODESET,
+				req,
+			)
+			.map_err(|e| LinkError {
+				message: format!("atomic color test failed: {e}"),
+			});
+		if let Some(id) = blob {
+			self.destroy_blob(id);
+		}
+		res
+	}
+
+	fn commit_atomic(&mut self, state: &KmsColorState) -> Result<(), LinkError> {
+		let blob = self.create_blob(state)?;
+		let blob_id = blob.unwrap_or(0);
+		if self.atomic_enabled {
+			let req = self.build_request(state, blob_id);
+			let res = self
+				.card
+				.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)
+				.map_err(|e| LinkError {
+					message: format!("atomic color commit failed: {e}"),
+				});
+			if res.is_err() {
+				if let Some(id) = blob {
+					self.destroy_blob(id);
+				}
+				return res;
+			}
+		} else {
+			if let Some(prop) = self.max_bpc_prop
+				&& let Err(e) =
+					self.card
+						.set_property(self.connector, prop, u64::from(state.max_bpc))
+			{
+				if let Some(id) = blob {
+					self.destroy_blob(id);
+				}
+				return Err(LinkError {
+					message: format!("set max bpc failed: {e}"),
+				});
+			}
+			if let Some((prop, default_val, bt2020_val)) = self.colorspace_prop {
+				let value = match state.colorspace {
+					ConnectorColorspace::Bt2020Rgb => bt2020_val.or(default_val),
+					ConnectorColorspace::Default => default_val,
+				};
+				if let Some(v) = value
+					&& let Err(e) = self.card.set_property(self.connector, prop, v)
+				{
+					if let Some(id) = blob {
+						self.destroy_blob(id);
+					}
+					return Err(LinkError {
+						message: format!("set Colorspace failed: {e}"),
+					});
+				}
+			}
+			if let Some(prop) = self.hdr_metadata_prop
+				&& let Err(e) = self.card.set_property(self.connector, prop, blob_id)
+			{
+				if let Some(id) = blob {
+					self.destroy_blob(id);
+				}
+				return Err(LinkError {
+					message: format!("set HDR_OUTPUT_METADATA failed: {e}"),
+				});
+			}
+		}
+		if let Some(old) = self.previous_blob.replace(blob_id) {
+			self.destroy_blob(old);
+		}
+		Ok(())
+	}
+}

@@ -36,20 +36,30 @@ pub fn copy_region(
 		dma.sync_plane(0, Sync::START | Sync::WRITE)
 			.map_err(|_| "cannot start DMA-BUF write")?;
 		// SAFETY: The writable mapping is live and synchronized throughout the copy.
-		let result = unsafe { copy.write(map.ptr().cast(), map.length(), 0, pitch) };
+		let result = unsafe { copy.write(map.ptr().cast(), map.length(), 0, pitch, false) };
 		dma.sync_plane(0, Sync::END | Sync::WRITE)
 			.map_err(|_| "cannot end DMA-BUF write")?;
 		return result;
 	}
 	with_buffer_contents_mut(buffer, |ptr, len, spec| {
-		if !matches!(spec.format, Format::Xrgb8888 | Format::Argb8888) {
-			return Err("unsupported screencopy format");
-		}
+		let pack_10bit = match spec.format {
+			Format::Xrgb8888 | Format::Argb8888 => false,
+			Format::Xrgb2101010 | Format::Argb2101010 => true,
+			_ => return Err("unsupported screencopy format"),
+		};
 		if spec.width != region.w as i32 || spec.height != region.h as i32 {
 			return Err("screencopy buffer size mismatch");
 		}
 		// SAFETY: Smithay keeps the writable SHM mapping live for this callback.
-		unsafe { copy.write(ptr, len, spec.offset as usize, spec.stride as usize) }
+		unsafe {
+			copy.write(
+				ptr,
+				len,
+				spec.offset as usize,
+				spec.stride as usize,
+				pack_10bit,
+			)
+		}
 	})
 	.map_err(|_| "screencopy buffer access failed")?
 }
@@ -61,9 +71,30 @@ struct Copy<'a> {
 	cursor: Option<&'a Overlay>,
 }
 
+/// Packs a row of 8-bit BGRx pixels into little-endian `XRGB2101010` words.
+fn pack_bgrx8_to_xrgb2101010(line: &[u8], out: &mut Vec<u8>) {
+	out.clear();
+	out.reserve(line.len());
+	for px in line.as_chunks::<4>().0 {
+		let expand = |c: u8| -> u32 { (u32::from(c) * 1023 + 127) / 255 };
+		let b = expand(px[0]);
+		let g = expand(px[1]);
+		let r = expand(px[2]);
+		let word = (3u32 << 30) | (r << 20) | (g << 10) | b;
+		out.extend_from_slice(&word.to_le_bytes());
+	}
+}
+
 impl Copy<'_> {
 	/// The caller must keep a writable mapping of at least len bytes at dst.
-	unsafe fn write(&self, dst: *mut u8, len: usize, offset: usize, pitch: usize) -> CopyResult {
+	unsafe fn write(
+		&self,
+		dst: *mut u8,
+		len: usize,
+		offset: usize,
+		pitch: usize,
+		pack_10bit: bool,
+	) -> CopyResult {
 		let Region { x, y, w, h } = self.region;
 		let width = w as usize * 4;
 		if w == 0 || h == 0 || pitch < width || (x as usize * 4 + width) > self.src_pitch {
@@ -84,6 +115,7 @@ impl Copy<'_> {
 			return Err("screencopy buffer out of bounds");
 		}
 		let mut scratch = Vec::new();
+		let mut packed = Vec::new();
 		for i in 0..h as usize {
 			let start = first + i * self.src_pitch;
 			let mut line = &self.src[start..start + width];
@@ -97,10 +129,16 @@ impl Copy<'_> {
 				composite(&mut scratch, x, row, layer);
 				line = &scratch;
 			}
+			let out = if pack_10bit {
+				pack_bgrx8_to_xrgb2101010(line, &mut packed);
+				&packed
+			} else {
+				line
+			};
 			// SAFETY: Both row spans were checked above. The source is compositor
 			// storage. Never form an exclusive reference to client memory.
 			unsafe {
-				std::ptr::copy_nonoverlapping(line.as_ptr(), dst.add(offset + i * pitch), width);
+				std::ptr::copy_nonoverlapping(out.as_ptr(), dst.add(offset + i * pitch), width);
 			}
 		}
 		Ok(())
@@ -124,9 +162,9 @@ fn test_screencopy_target_padding_and_short_mapping() {
 	let mut dst = [9; 24];
 	// SAFETY: dst owns 24 writable bytes. Both test lengths fit.
 	unsafe {
-		assert!(copy.write(dst.as_mut_ptr(), 21, 2, 12).is_err());
+		assert!(copy.write(dst.as_mut_ptr(), 21, 2, 12, false).is_err());
 		assert_eq!(dst, [9; 24]);
-		assert!(copy.write(dst.as_mut_ptr(), 24, 2, 12).is_ok());
+		assert!(copy.write(dst.as_mut_ptr(), 24, 2, 12, false).is_ok());
 	}
 	assert_eq!(
 		dst,
@@ -134,4 +172,25 @@ fn test_screencopy_target_padding_and_short_mapping() {
 			.repeat(2)
 			.as_slice()
 	);
+}
+
+#[test]
+fn test_screencopy_target_packs_xrgb2101010() {
+	// BGRx: black, white, pure red, pure green, pure blue
+	let src = [
+		0, 0, 0, 255, // black
+		255, 255, 255, 255, // white
+		0, 0, 255, 255, // red
+		0, 255, 0, 255, // green
+		255, 0, 0, 255, // blue
+	];
+	let mut out = Vec::new();
+	pack_bgrx8_to_xrgb2101010(&src, &mut out);
+	let word =
+		|i: usize| u32::from_le_bytes([out[i * 4], out[i * 4 + 1], out[i * 4 + 2], out[i * 4 + 3]]);
+	assert_eq!(word(0), 3u32 << 30);
+	assert_eq!(word(1), (3u32 << 30) | (1023 << 20) | (1023 << 10) | 1023);
+	assert_eq!(word(2), (3u32 << 30) | (1023 << 20));
+	assert_eq!(word(3), (3u32 << 30) | (1023 << 10));
+	assert_eq!(word(4), (3u32 << 30) | 1023);
 }

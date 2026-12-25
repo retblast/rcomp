@@ -10,6 +10,7 @@ use smithay::{
 	},
 };
 pub struct Scene {
+	pub color: crate::color::SceneColor,
 	pub fullscreen: bool,
 	pub panels: Vec<crate::layers::Panel>,
 	/// Staged popups of toplevel windows on this output.
@@ -39,6 +40,7 @@ impl Scene {
 		);
 		let global = output.create_global::<App>(dh);
 		Self {
+			color: crate::color::SceneColor::new(name.into()),
 			output,
 			global,
 			panels: Vec::new(),

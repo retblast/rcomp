@@ -26,9 +26,30 @@ pub enum Command {
 	Logout(Logout),
 	KeyboardLayout(crate::keyboard::Selection),
 	FocusWorkspace(Id),
-	DropWindow { serial: u64, workspace: Id },
+	DropWindow {
+		serial: u64,
+		workspace: Id,
+	},
 	FocusWindow(String),
 	CloseWindow(String),
+	SetColor {
+		connector: String,
+		#[serde(default)]
+		mode: Option<crate::color::ColorMode>,
+		#[serde(default)]
+		sdr_white_nits: Option<f32>,
+		#[serde(default)]
+		peak_nits: Option<f32>,
+		#[serde(default)]
+		tone_map: Option<crate::color::ToneMapMode>,
+		#[serde(default)]
+		night_light_kelvin: Option<u32>,
+		#[serde(default)]
+		auto_hdr_enabled: Option<bool>,
+		#[serde(default)]
+		use_edid_defaults: Option<bool>,
+	},
+	ReloadColor,
 }
 
 #[derive(Deserialize, Serialize, Debug, PartialEq)]
@@ -74,6 +95,81 @@ impl Request {
 				} else {
 					Status::Unavailable
 				}
+			}
+			Command::ReloadColor => {
+				let path = crate::color::ColorConfigStore::default_path();
+				let Ok(store) = crate::color::ColorConfigStore::load(&path) else {
+					return Status::Unavailable;
+				};
+				for scene in &mut app.scenes {
+					let name = scene.output.name();
+					if let Some(mut cfg) = store.monitors.get(&name).cloned() {
+						for warning in cfg.validate_and_clamp() {
+							eprintln!("Color config {name}: {warning}");
+						}
+						scene.color.output = cfg.to_output_state_with_edid(&scene.color.edid);
+						scene.color.use_edid_defaults = cfg.use_edid_defaults;
+						scene.color.blend = scene.color.output.blend_state();
+						scene.color.auto_hdr = crate::color::AutoHdrState::new(cfg.auto_hdr);
+						scene.color.needs_apply = true;
+						scene.invalidate();
+					}
+				}
+				Status::Applied
+			}
+			Command::SetColor {
+				connector,
+				mode,
+				sdr_white_nits,
+				peak_nits,
+				tone_map,
+				night_light_kelvin,
+				auto_hdr_enabled,
+				use_edid_defaults,
+			} => {
+				let Some(scene) = app
+					.scenes
+					.iter_mut()
+					.find(|s| s.output.name() == *connector)
+				else {
+					return Status::Unavailable;
+				};
+				let mut cfg = scene.color.to_config(connector.clone());
+				if let Some(m) = mode {
+					cfg.mode = *m;
+				}
+				if let Some(w) = sdr_white_nits {
+					cfg.sdr_white_in_hdr_nits = *w;
+				}
+				if let Some(p) = peak_nits {
+					cfg.peak_luminance_nits = Some(*p);
+				}
+				if let Some(t) = tone_map {
+					cfg.tone_map = *t;
+				}
+				if let Some(k) = night_light_kelvin {
+					cfg.night_light_kelvin = *k;
+				}
+				if let Some(e) = auto_hdr_enabled {
+					cfg.auto_hdr.enabled = *e;
+				}
+				if let Some(edid_toggle) = use_edid_defaults {
+					cfg.use_edid_defaults = *edid_toggle;
+				}
+				for warning in cfg.validate_and_clamp() {
+					eprintln!("Color config {connector}: {warning}");
+				}
+				scene.color.output = cfg.to_output_state_with_edid(&scene.color.edid);
+				scene.color.use_edid_defaults = cfg.use_edid_defaults;
+				scene.color.blend = scene.color.output.blend_state();
+				scene.color.auto_hdr = crate::color::AutoHdrState::new(cfg.auto_hdr);
+				scene.color.needs_apply = true;
+				scene.invalidate();
+				let path = crate::color::ColorConfigStore::default_path();
+				let mut store = crate::color::ColorConfigStore::load(&path).unwrap_or_default();
+				store.monitors.insert(connector.clone(), cfg);
+				let _ = store.save(&path);
+				Status::Applied
 			}
 			_ if app.is_locked() => Status::Unavailable,
 			Command::Logout(Logout::Confirm) => {
@@ -277,5 +373,33 @@ fn test_ipc_drop_requires_serial_and_workspace() -> Result<()> {
 			format!(r#"{{"version":1,"generation":"a","action":8,"drop_window":{invalid}}}"#);
 		assert!(serde_json::from_str::<Request>(&line).is_err());
 	}
+	Ok(())
+}
+
+#[test]
+fn test_ipc_color_commands_round_trip() -> Result<()> {
+	let set = Command::SetColor {
+		connector: "HDMI-A-1".into(),
+		mode: Some(crate::color::ColorMode::Bt2100Pq),
+		sdr_white_nits: Some(203.0),
+		peak_nits: Some(1000.0),
+		tone_map: Some(crate::color::ToneMapMode::Bt2390),
+		night_light_kelvin: Some(4500),
+		auto_hdr_enabled: Some(false),
+		use_edid_defaults: Some(false),
+	};
+	let req = Request {
+		version: 1,
+		generation: "g".into(),
+		action: 99,
+		command: set,
+	};
+	let json = serde_json::to_string(&req)?;
+	assert_eq!(serde_json::from_str::<Request>(&json)?.command, req.command);
+	let reload_json = r#"{"version":1,"generation":"g","action":100,"reload_color":null}"#;
+	assert_eq!(
+		serde_json::from_str::<Request>(reload_json)?.command,
+		Command::ReloadColor
+	);
 	Ok(())
 }

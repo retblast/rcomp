@@ -1,0 +1,474 @@
+//! FP16 (`Rgba16Float`) Vulkan output color-encode pass with optional 1D shaper,
+//! 3D LUT calibration, linear-light night light, tone mapping, and final dither.
+
+#[cfg(test)]
+use crate::color::state::ColorPrimaries;
+use crate::color::{
+	DitherMode,
+	lut::{Lut3D, Shaper1D},
+	math::{IDENTITY_MAT3, Mat3, luminance_scale_factor, night_light_matrix, primaries_matrix},
+	state::{OutputColorState, SourceColorState, ToneMapMode, TransferFunction},
+};
+use wgpu::*;
+
+/// Cached GPU resources for the final FP16 -> output encode pass.
+pub(super) struct ColorPass {
+	pipeline: RenderPipeline,
+	sampler: Sampler,
+	uniform: Buffer,
+	shaper: Texture,
+	lut3d: Texture,
+	frame_index: u32,
+	last_hash: Option<u64>,
+	pub intermediate: Texture,
+}
+
+/// Inputs for a single FP16 -> output encode dispatch.
+pub(super) struct EncodeRequest<'a> {
+	pub source_state: &'a SourceColorState,
+	pub output_state: &'a OutputColorState,
+	pub target_bpc: u8,
+	pub dither: DitherMode,
+}
+
+impl ColorPass {
+	pub(super) fn new(
+		device: &Device,
+		queue: &Queue,
+		width: u32,
+		height: u32,
+		target_format: TextureFormat,
+	) -> Self {
+		let shader = device.create_shader_module(include_wgsl!("color_pass.wgsl"));
+		let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+			label: Some("Color encode pass"),
+			layout: None,
+			vertex: VertexState {
+				module: &shader,
+				entry_point: Some("vertex"),
+				compilation_options: Default::default(),
+				buffers: &[],
+			},
+			fragment: Some(FragmentState {
+				module: &shader,
+				entry_point: Some("fragment"),
+				compilation_options: Default::default(),
+				targets: &[Some(target_format.into())],
+			}),
+			primitive: Default::default(),
+			multisample: Default::default(),
+			depth_stencil: None,
+			multiview_mask: None,
+			cache: None,
+		});
+		let sampler = device.create_sampler(&SamplerDescriptor {
+			mag_filter: FilterMode::Linear,
+			min_filter: FilterMode::Linear,
+			..Default::default()
+		});
+		let uniform = device.create_buffer(&BufferDescriptor {
+			label: Some("Color params"),
+			size: std::mem::size_of::<[f32; 36]>() as u64,
+			usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+			mapped_at_creation: false,
+		});
+		let intermediate = device.create_texture(&TextureDescriptor {
+			label: Some("FP16 blend target"),
+			size: Extent3d {
+				width,
+				height,
+				depth_or_array_layers: 1,
+			},
+			mip_level_count: 1,
+			sample_count: 1,
+			dimension: TextureDimension::D2,
+			format: TextureFormat::Rgba16Float,
+			usage: TextureUsages::COPY_SRC
+				| TextureUsages::COPY_DST
+				| TextureUsages::RENDER_ATTACHMENT
+				| TextureUsages::TEXTURE_BINDING,
+			view_formats: &[],
+		});
+		let shaper = create_shaper_texture(device, queue, &Shaper1D::identity(2));
+		let lut3d = create_lut3d_texture(device, queue, &Lut3D::identity(2));
+		Self {
+			pipeline,
+			sampler,
+			uniform,
+			shaper,
+			lut3d,
+			frame_index: 0,
+			last_hash: None,
+			intermediate,
+		}
+	}
+
+	#[cfg(test)]
+	pub(super) fn upload_calibration(
+		&mut self,
+		device: &Device,
+		queue: &Queue,
+		shaper: &Shaper1D,
+		lut: &Lut3D,
+	) {
+		self.shaper = create_shaper_texture(device, queue, shaper);
+		self.lut3d = create_lut3d_texture(device, queue, lut);
+		self.last_hash = None;
+	}
+
+	pub(super) fn encode(
+		&mut self,
+		device: &Device,
+		queue: &Queue,
+		target: &Texture,
+		req: EncodeRequest<'_>,
+	) {
+		let primaries = primaries_matrix(req.source_state.primaries, req.output_state.primaries);
+		let night = night_light_matrix(
+			req.output_state.night_light_kelvin,
+			req.output_state.primaries,
+		);
+		let lum = luminance_scale_factor(req.source_state.luminance, req.output_state.luminance());
+		let src_peak = (req.source_state.luminance.max_nits.get() * lum).max(1.0);
+		let dst_peak = req.output_state.luminance().max_nits.get().max(1.0);
+		let src_peak_ratio = src_peak / dst_peak;
+		let bytes = ColorUniform {
+			primaries,
+			night,
+			src_tf: transfer_id(req.source_state.transfer),
+			dst_tf: transfer_id(req.output_state.transfer),
+			tone_map: tone_map_id(req.output_state.tone_map),
+			dither: dither_id(req.dither),
+			lum,
+			src_peak_ratio,
+			dst_peak_ratio: 1.0,
+			target_bpc: f32::from(req.target_bpc),
+			frame_index: self.frame_index,
+			apply_calibration: req.output_state.calibration.enabled,
+		}
+		.pack();
+		self.frame_index = self.frame_index.wrapping_add(1);
+		let hash = fnv1a(&bytes);
+		if self.last_hash != Some(hash) {
+			queue.write_buffer(&self.uniform, 0, &bytes);
+			self.last_hash = Some(hash);
+		}
+		let src_view = self.intermediate.create_view(&Default::default());
+		let shaper_view = self.shaper.create_view(&Default::default());
+		let lut_view = self.lut3d.create_view(&Default::default());
+		let dst_view = target.create_view(&Default::default());
+		let group = device.create_bind_group(&BindGroupDescriptor {
+			label: Some("Color pass bind group"),
+			layout: &self.pipeline.get_bind_group_layout(0),
+			entries: &[
+				BindGroupEntry {
+					binding: 0,
+					resource: BindingResource::TextureView(&src_view),
+				},
+				BindGroupEntry {
+					binding: 1,
+					resource: BindingResource::Sampler(&self.sampler),
+				},
+				BindGroupEntry {
+					binding: 2,
+					resource: BindingResource::TextureView(&shaper_view),
+				},
+				BindGroupEntry {
+					binding: 3,
+					resource: BindingResource::TextureView(&lut_view),
+				},
+				BindGroupEntry {
+					binding: 4,
+					resource: self.uniform.as_entire_binding(),
+				},
+			],
+		});
+		let mut encoder = device.create_command_encoder(&Default::default());
+		{
+			let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+				color_attachments: &[Some(RenderPassColorAttachment {
+					view: &dst_view,
+					depth_slice: None,
+					resolve_target: None,
+					ops: Operations {
+						load: LoadOp::Clear(Color::BLACK),
+						store: StoreOp::Store,
+					},
+				})],
+				..Default::default()
+			});
+			pass.set_pipeline(&self.pipeline);
+			pass.set_bind_group(0, &group, &[]);
+			pass.draw(0..3, 0..1);
+		}
+		queue.submit([encoder.finish()]);
+	}
+}
+
+fn transfer_id(tf: TransferFunction) -> u32 {
+	match tf {
+		TransferFunction::Linear => 0,
+		TransferFunction::Srgb => 1,
+		TransferFunction::Gamma22 | TransferFunction::Gamma(_) => 2,
+		TransferFunction::Pq => 3,
+		TransferFunction::Hlg => 4,
+	}
+}
+
+fn tone_map_id(mode: ToneMapMode) -> u32 {
+	match mode {
+		ToneMapMode::Clip => 0,
+		ToneMapMode::Reinhard => 1,
+		ToneMapMode::Bt2390 => 2,
+	}
+}
+
+fn dither_id(mode: DitherMode) -> u32 {
+	match mode {
+		DitherMode::None | DitherMode::HardwarePipe => 0,
+		DitherMode::ShaderBlueNoise => 1,
+		DitherMode::ShaderTemporal => 2,
+	}
+}
+
+struct ColorUniform {
+	primaries: Mat3,
+	night: Mat3,
+	src_tf: u32,
+	dst_tf: u32,
+	tone_map: u32,
+	dither: u32,
+	lum: f32,
+	src_peak_ratio: f32,
+	dst_peak_ratio: f32,
+	target_bpc: f32,
+	frame_index: u32,
+	apply_calibration: bool,
+}
+
+impl ColorUniform {
+	fn pack(&self) -> [u8; 144] {
+		let mut out = [0u8; 144];
+		let write_bytes = |dst: &mut [u8; 144], idx: usize, bytes: [u8; 4]| {
+			dst[idx * 4..idx * 4 + 4].copy_from_slice(&bytes);
+		};
+		let p = if self.primaries == IDENTITY_MAT3 {
+			IDENTITY_MAT3
+		} else {
+			self.primaries
+		};
+		for row in 0..3 {
+			write_bytes(&mut out, row * 4, p[row * 3].to_le_bytes());
+			write_bytes(&mut out, row * 4 + 1, p[row * 3 + 1].to_le_bytes());
+			write_bytes(&mut out, row * 4 + 2, p[row * 3 + 2].to_le_bytes());
+			write_bytes(&mut out, row * 4 + 3, 0.0_f32.to_le_bytes());
+		}
+		for row in 0..3 {
+			write_bytes(&mut out, 12 + row * 4, self.night[row * 3].to_le_bytes());
+			write_bytes(
+				&mut out,
+				12 + row * 4 + 1,
+				self.night[row * 3 + 1].to_le_bytes(),
+			);
+			write_bytes(
+				&mut out,
+				12 + row * 4 + 2,
+				self.night[row * 3 + 2].to_le_bytes(),
+			);
+			write_bytes(&mut out, 12 + row * 4 + 3, 0.0_f32.to_le_bytes());
+		}
+		write_bytes(&mut out, 24, self.src_tf.to_le_bytes());
+		write_bytes(&mut out, 25, self.dst_tf.to_le_bytes());
+		write_bytes(&mut out, 26, self.tone_map.to_le_bytes());
+		write_bytes(&mut out, 27, self.dither.to_le_bytes());
+		write_bytes(&mut out, 28, self.lum.to_le_bytes());
+		write_bytes(&mut out, 29, self.src_peak_ratio.to_le_bytes());
+		write_bytes(&mut out, 30, self.dst_peak_ratio.to_le_bytes());
+		write_bytes(&mut out, 31, self.target_bpc.to_le_bytes());
+		write_bytes(&mut out, 32, self.frame_index.to_le_bytes());
+		write_bytes(
+			&mut out,
+			33,
+			u32::from(self.apply_calibration).to_le_bytes(),
+		);
+		write_bytes(&mut out, 34, 0u32.to_le_bytes());
+		write_bytes(&mut out, 35, 0u32.to_le_bytes());
+		out
+	}
+}
+
+/// Converts a finite `f32` into IEEE-754 binary16 bits for filterable `Rgba16Float` LUTs.
+fn f32_to_f16(value: f32) -> u16 {
+	let bits = value.to_bits();
+	let sign = ((bits >> 16) & 0x8000) as u16;
+	let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+	let mant = bits & 0x007f_ffff;
+	if exp <= 0 {
+		if exp < -10 {
+			return sign;
+		}
+		let sub = (mant | 0x0080_0000) >> (1 - exp);
+		return sign | ((sub + 0x1000) >> 13) as u16;
+	}
+	if exp >= 31 {
+		return sign | 0x7c00;
+	}
+	sign | ((exp as u16) << 10) | ((mant + 0x1000) >> 13) as u16
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+	let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+	for &b in bytes {
+		hash ^= u64::from(b);
+		hash = hash.wrapping_mul(0x0100_0000_01b3);
+	}
+	hash
+}
+
+fn create_shaper_texture(device: &Device, queue: &Queue, shaper: &Shaper1D) -> Texture {
+	let width = shaper.table.len().max(2) as u32;
+	let tex = device.create_texture(&TextureDescriptor {
+		label: Some("1D shaper LUT"),
+		size: Extent3d {
+			width,
+			height: 1,
+			depth_or_array_layers: 1,
+		},
+		mip_level_count: 1,
+		sample_count: 1,
+		dimension: TextureDimension::D2,
+		format: TextureFormat::Rgba16Float,
+		usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+		view_formats: &[],
+	});
+	let mut data = Vec::with_capacity(width as usize * 8);
+	for &[r, g, b] in &shaper.table {
+		for ch in [r, g, b, 1.0_f32] {
+			data.extend_from_slice(&f32_to_f16(ch).to_le_bytes());
+		}
+	}
+	queue.write_texture(
+		tex.as_image_copy(),
+		&data,
+		TexelCopyBufferLayout {
+			offset: 0,
+			bytes_per_row: Some(width * 8),
+			rows_per_image: None,
+		},
+		Extent3d {
+			width,
+			height: 1,
+			depth_or_array_layers: 1,
+		},
+	);
+	tex
+}
+
+fn create_lut3d_texture(device: &Device, queue: &Queue, lut: &Lut3D) -> Texture {
+	let size = lut.size.max(2) as u32;
+	let tex = device.create_texture(&TextureDescriptor {
+		label: Some("3D calibration LUT"),
+		size: Extent3d {
+			width: size,
+			height: size,
+			depth_or_array_layers: size,
+		},
+		mip_level_count: 1,
+		sample_count: 1,
+		dimension: TextureDimension::D3,
+		format: TextureFormat::Rgba16Float,
+		usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+		view_formats: &[],
+	});
+	let mut data = Vec::with_capacity(lut.table.len() * 8);
+	for &[r, g, b] in &lut.table {
+		for ch in [r, g, b, 1.0_f32] {
+			data.extend_from_slice(&f32_to_f16(ch).to_le_bytes());
+		}
+	}
+	queue.write_texture(
+		tex.as_image_copy(),
+		&data,
+		TexelCopyBufferLayout {
+			offset: 0,
+			bytes_per_row: Some(size * 8),
+			rows_per_image: Some(size),
+		},
+		Extent3d {
+			width: size,
+			height: size,
+			depth_or_array_layers: size,
+		},
+	);
+	tex
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn test_color_pass_wgsl_parses_and_packs_params() {
+		let bytes = ColorUniform {
+			primaries: primaries_matrix(ColorPrimaries::Srgb, ColorPrimaries::Bt2020),
+			night: night_light_matrix(4500, ColorPrimaries::Bt2020),
+			src_tf: 1,
+			dst_tf: 3,
+			tone_map: 2,
+			dither: 1,
+			lum: 0.0203,
+			src_peak_ratio: 1.0,
+			dst_peak_ratio: 1.0,
+			target_bpc: 8.0,
+			frame_index: 0,
+			apply_calibration: false,
+		}
+		.pack();
+		assert_eq!(bytes.len(), 144);
+		assert_eq!(
+			u32::from_le_bytes([bytes[96], bytes[97], bytes[98], bytes[99]]),
+			1
+		);
+		assert_eq!(
+			u32::from_le_bytes([bytes[100], bytes[101], bytes[102], bytes[103]]),
+			3
+		);
+
+		// Validate shader module compilation if a Vulkan adapter is available.
+		let mut desc = InstanceDescriptor::new_without_display_handle();
+		desc.backends = Backends::VULKAN;
+		let instance = Instance::new(desc);
+		if let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
+			&& let Ok((device, queue)) =
+				pollster::block_on(adapter.request_device(&Default::default()))
+		{
+			let mut pass = ColorPass::new(&device, &queue, 16, 16, TextureFormat::Bgra8Unorm);
+			let target = device.create_texture(&TextureDescriptor {
+				label: Some("Color pass test target"),
+				size: Extent3d {
+					width: 16,
+					height: 16,
+					depth_or_array_layers: 1,
+				},
+				mip_level_count: 1,
+				sample_count: 1,
+				dimension: TextureDimension::D2,
+				format: TextureFormat::Bgra8Unorm,
+				usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+				view_formats: &[],
+			});
+			pass.upload_calibration(&device, &queue, &Shaper1D::identity(4), &Lut3D::identity(2));
+			pass.encode(
+				&device,
+				&queue,
+				&target,
+				EncodeRequest {
+					source_state: &SourceColorState::srgb_default(),
+					output_state: &OutputColorState::sdr_default(),
+					target_bpc: 8,
+					dither: DitherMode::ShaderBlueNoise,
+				},
+			);
+		}
+	}
+}

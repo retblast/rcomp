@@ -308,6 +308,7 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 	if standalone {
 		smithay::wayland::relative_pointer::RelativePointerManagerState::new::<App>(&dh);
 		smithay::wayland::pointer_constraints::PointerConstraintsState::new::<App>(&dh);
+		crate::color::protocol::init(&dh);
 	}
 	let primary_selection = PrimarySelectionState::new::<App>(&dh);
 	let mut state = {

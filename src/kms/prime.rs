@@ -93,7 +93,32 @@ impl DisplayHead {
 		let refresh = app.dirty || app.direct.is_some();
 		if !sliding && let Some(frame) = &app.direct {
 			let (w, h) = self.output.mode.size();
-			if !app.has_panels()
+			let source_state = app
+				.mapped
+				.as_ref()
+				.map(crate::color::protocol::surface_color_state)
+				.unwrap_or_else(crate::color::SourceColorState::srgb_default);
+			let target_state = app.color.output.as_target();
+			let flags = crate::color::TransformFlags::for_output(
+				app.color.output.tone_map,
+				app.color.output.night_light_kelvin,
+				app.color.plan.wire_bpc.bits(),
+				app.color.plan.dither_mode,
+				app.color.output.calibration.enabled,
+			);
+			let transform = app
+				.color
+				.cache
+				.get_or_compile(source_state, target_state, flags);
+			let scanout_ok = crate::color::validate_direct_scanout(
+				&source_state,
+				8,
+				&transform,
+				&app.color.plan,
+				&app.color.plane_caps,
+			) == crate::color::DirectScanoutDecision::Allowed;
+			if scanout_ok
+				&& !app.has_panels()
 				&& !app.has_window_popups()
 				&& app.tiles.is_empty()
 				&& self.cursor.overlay.is_none()

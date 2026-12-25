@@ -1,4 +1,5 @@
 //! Multi-output DRM backend. Use the active seat’s primary GPU or an explicit card.
+mod atomic;
 mod capture;
 mod cursor;
 mod power;
@@ -44,21 +45,44 @@ struct Output {
 	connector: connector::Handle,
 	crtc: crtc::Handle,
 	mode: Mode,
+	edid_caps: crate::color::EdidCapabilities,
+	plane_caps: crate::color::KmsPlaneCaps,
 }
 
 impl Card {
-	fn profile(&self, info: &connector::Info) -> Result<DisplayProfile> {
+	fn edid_and_profile(
+		&self,
+		info: &connector::Info,
+	) -> Result<(
+		DisplayProfile,
+		crate::color::EdidCapabilities,
+		crate::color::KmsPlaneCaps,
+	)> {
 		let panel = info.interface() == connector::Interface::EmbeddedDisplayPort
 			&& info.interface_id() == 1;
+		let mut edid_bytes = Vec::new();
+		let mut plane_caps = crate::color::KmsPlaneCaps::default();
 		for (&key, &value) in self.get_properties(info.handle())?.iter() {
-			if self.get_property(key)?.name().to_bytes() == b"EDID" && value != 0 {
-				return Ok(DisplayProfile::detect(
-					panel,
-					&self.get_property_blob(value).unwrap_or_default(),
-				));
+			let prop = self.get_property(key)?;
+			match prop.name().to_bytes() {
+				b"EDID" if value != 0 => {
+					edid_bytes = self.get_property_blob(value).unwrap_or_default();
+				}
+				b"max bpc" => {
+					plane_caps.has_max_bpc_prop = true;
+				}
+				b"Colorspace" => {
+					plane_caps.has_colorspace_prop = true;
+				}
+				b"HDR_OUTPUT_METADATA" => {
+					plane_caps.has_hdr_metadata_prop = true;
+				}
+				_ => {}
 			}
 		}
-		Ok(DisplayProfile::detect(panel, &[]))
+		let profile = DisplayProfile::detect(panel, &edid_bytes);
+		let edid_caps = crate::color::EdidCapabilities::parse(&edid_bytes);
+		Ok((profile, edid_caps, plane_caps))
 	}
 	fn scale(info: &connector::Info, profile: DisplayProfile) -> Result<Scale> {
 		if let Ok(value) = std::env::var("RCOMP_SCALE_120") {
@@ -99,11 +123,20 @@ impl Card {
 					}
 				}
 			}
-			let profile = self.profile(&info)?;
+			let (profile, edid_caps, plane_caps) = self.edid_and_profile(&info)?;
 			let scale = Self::scale(&info, profile)?;
-			candidates.push((info.to_string(), scale, handle, mode, choices, profile));
+			candidates.push((
+				info.to_string(),
+				scale,
+				handle,
+				mode,
+				choices,
+				profile,
+				edid_caps,
+				plane_caps,
+			));
 		}
-		candidates.sort_by_key(|(name, _, _, _, _, profile)| {
+		candidates.sort_by_key(|(name, _, _, _, _, profile, _, _)| {
 			(
 				*profile != DisplayProfile::CrtHdmi,
 				name.starts_with("eDP-"),
@@ -116,15 +149,19 @@ impl Card {
 		Ok(candidates
 			.into_iter()
 			.zip(routes::assign(&choices))
-			.filter_map(|((name, scale, connector, mode, _, _), crtc)| {
-				Some(Output {
-					name,
-					scale,
-					connector,
-					mode,
-					crtc: crtc?,
-				})
-			})
+			.filter_map(
+				|((name, scale, connector, mode, _, _, edid_caps, plane_caps), crtc)| {
+					Some(Output {
+						name,
+						scale,
+						connector,
+						mode,
+						crtc: crtc?,
+						edid_caps,
+						plane_caps,
+					})
+				},
+			)
 			.collect())
 	}
 	fn buffer(&self, size: (u32, u32)) -> Result<(DumbBuffer, framebuffer::Handle)> {
@@ -168,7 +205,45 @@ impl DisplayHead {
 		let (w, h) = output.mode.size();
 		let size = (u32::from(w), u32::from(h));
 		app.scale = output.scale;
+		app.color.edid = output.edid_caps.clone();
+		app.color.plane_caps = output.plane_caps;
+		if let Ok(store) =
+			crate::color::ColorConfigStore::load(&crate::color::ColorConfigStore::default_path())
+			&& let Some(mut cfg) = store.monitors.get(&output.name).cloned()
+		{
+			for warning in cfg.validate_and_clamp() {
+				eprintln!("Color config {}: {warning}", output.name);
+			}
+			app.color.output = cfg.to_output_state_with_edid(&app.color.edid);
+			app.color.use_edid_defaults = cfg.use_edid_defaults;
+			app.color.auto_hdr = crate::color::AutoHdrState::new(cfg.auto_hdr);
+		}
+		let clock_mhz = f64::from(output.mode.clock()) / 1000.0;
+		let encoding = if output.name.starts_with("DP-") || output.name.starts_with("eDP-") {
+			crate::color::WireEncoding::Dp8b10b
+		} else {
+			crate::color::WireEncoding::HdmiTmds
+		};
+		let requested_bpc = if app.color.output.mode.is_hdr() {
+			crate::color::WireBpc::Bpc10
+		} else {
+			crate::color::WireBpc::Bpc8
+		};
+		app.color.replan(clock_mhz, encoding, requested_bpc, 8);
 		let mut renderer = Scanout::new(size.0, size.1)?;
+		renderer.set_color_state(
+			crate::color::SourceColorState::srgb_default(),
+			app.color.output,
+			app.color.plan.wire_bpc.bits(),
+			app.color.plan.dither_mode,
+		);
+		let mut backend = atomic::DrmColorBackend::new(card, output.connector);
+		if let Err(err) = app
+			.color
+			.commit_kms_state(output.name.clone(), 0x3432_5258, &mut backend)
+		{
+			eprintln!("KMS initial color commit on {}: {err}", output.name);
+		}
 		let mut buffers = [card.buffer(size)?, card.buffer(size)?];
 		let pitch = buffers[0].0.pitch() as usize;
 		let initial = app
@@ -575,6 +650,47 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			eprintln!("Shell snapshot failed: {error}");
 		}
 		if active {
+			let now = Instant::now();
+			for (i, head) in heads.iter_mut().enumerate() {
+				let scene = &mut app.scenes[i];
+				let qualifying_hdr = scene.fullscreen
+					&& scene
+						.mapped
+						.as_ref()
+						.is_some_and(|s| crate::color::protocol::surface_color_state(s).is_hdr());
+				if scene.color.tick_auto_hdr(qualifying_hdr, now) || scene.color.needs_apply {
+					scene.color.needs_apply = false;
+					let clock_mhz = f64::from(head.output.mode.clock()) / 1000.0;
+					let encoding = if head.output.name.starts_with("DP-")
+						|| head.output.name.starts_with("eDP-")
+					{
+						crate::color::WireEncoding::Dp8b10b
+					} else {
+						crate::color::WireEncoding::HdmiTmds
+					};
+					let req_bpc = if scene.color.output.mode.is_hdr() {
+						crate::color::WireBpc::Bpc10
+					} else {
+						crate::color::WireBpc::Bpc8
+					};
+					scene.color.replan(clock_mhz, encoding, req_bpc, 8);
+					head.renderer.set_color_state(
+						crate::color::SourceColorState::srgb_default(),
+						scene.color.output,
+						scene.color.plan.wire_bpc.bits(),
+						scene.color.plan.dither_mode,
+					);
+					let mut backend = atomic::DrmColorBackend::new(&card, head.output.connector);
+					if let Err(err) = scene.color.commit_kms_state(
+						head.output.name.clone(),
+						0x3432_5258,
+						&mut backend,
+					) {
+						eprintln!("KMS color commit error on {}: {err}", head.output.name);
+					}
+					scene.invalidate();
+				}
+			}
 			// Each submitted frame wakes the loop on page flip. No idle timer.
 			let settling = app.swipe.advance(Instant::now());
 			let slide = app.slide_progress();

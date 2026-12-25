@@ -1,4 +1,5 @@
 mod clipboard;
+mod color;
 mod constraints;
 mod damage;
 mod devices;
@@ -106,6 +107,65 @@ impl ApplicationHandler for Desktop {
 fn main() -> Result<()> {
 	let mut args = std::env::args_os().skip(1);
 	if let Some(option) = args.next() {
+		if option == "--reload-color" && args.len() == 2 {
+			let mut next = || {
+				args.next()
+					.and_then(|s| s.into_string().ok())
+					.ok_or("invalid shell request")
+			};
+			let generation = next()?;
+			return ipc::action::send(
+				generation,
+				ipc::action::Command::ReloadColor,
+				next()?.parse()?,
+			);
+		}
+		if (option == "--set-color-mode" || option == "--set-night-light") && args.len() == 4 {
+			let mut next = || {
+				args.next()
+					.and_then(|s| s.into_string().ok())
+					.ok_or("invalid shell request")
+			};
+			let generation = next()?;
+			let connector = next()?;
+			let value = next()?;
+			let command = if option == "--set-color-mode" {
+				let mode = match value.as_str() {
+					"default" => color::ColorMode::Default,
+					"sdr-native" => color::ColorMode::SdrNative,
+					"bt2100-pq" => color::ColorMode::Bt2100Pq,
+					"bt2100-hlg" => color::ColorMode::Bt2100Hlg,
+					"custom" => color::ColorMode::Custom,
+					_ => {
+						return Err(
+							"expected default, sdr-native, bt2100-pq, bt2100-hlg or custom".into(),
+						);
+					}
+				};
+				ipc::action::Command::SetColor {
+					connector,
+					mode: Some(mode),
+					sdr_white_nits: None,
+					peak_nits: None,
+					tone_map: None,
+					night_light_kelvin: None,
+					auto_hdr_enabled: None,
+					use_edid_defaults: None,
+				}
+			} else {
+				ipc::action::Command::SetColor {
+					connector,
+					mode: None,
+					sdr_white_nits: None,
+					peak_nits: None,
+					tone_map: None,
+					night_light_kelvin: Some(value.parse()?),
+					auto_hdr_enabled: None,
+					use_edid_defaults: None,
+				}
+			};
+			return ipc::action::send(generation, command, next()?.parse()?);
+		}
 		if (option == "--drop-window" && args.len() == 4)
 			|| (args.len() == 3
 				&& matches!(

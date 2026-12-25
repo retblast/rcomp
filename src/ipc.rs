@@ -22,6 +22,7 @@ struct Output {
 	scale_120: u32,
 	workspace: Id,
 	work_area: Rect,
+	color: crate::color::ColorTelemetry,
 }
 #[derive(Serialize, PartialEq)]
 struct Workspace {
@@ -70,6 +71,7 @@ impl State {
 					scale_120: s.scale.0,
 					workspace: app.strip.at(i),
 					work_area: s.work_area(),
+					color: s.color.telemetry(),
 				}
 			})
 			.collect();

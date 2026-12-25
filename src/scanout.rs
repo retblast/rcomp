@@ -1,5 +1,6 @@
 //! Vulkan staging path for KMS devices without shared render buffers.
 mod blit;
+mod color_pass;
 mod kawase;
 mod panels;
 mod region;
@@ -16,6 +17,11 @@ pub struct Scanout {
 	pub previews: slide::Cache,
 	panels: panels::Cache,
 	pyramid: Option<kawase::Pyramid>,
+	color_pass: color_pass::ColorPass,
+	color_source: crate::color::SourceColorState,
+	color_output: crate::color::OutputColorState,
+	color_bpc: u8,
+	color_dither: crate::color::DitherMode,
 	preferences: meniscus_core::theme::Preferences,
 	cursor_light: Option<(f64, f64)>,
 	history: region::History,
@@ -65,11 +71,23 @@ impl Scanout {
 			usage: gpu::BufferUsages::MAP_READ | gpu::BufferUsages::COPY_DST,
 			mapped_at_creation: false,
 		});
+		let color_pass = color_pass::ColorPass::new(
+			&device,
+			&queue,
+			width,
+			height,
+			gpu::TextureFormat::Bgra8Unorm,
+		);
 		Ok(Self {
 			scaler: None,
 			previews: Default::default(),
 			panels: Default::default(),
 			pyramid: None,
+			color_pass,
+			color_source: crate::color::SourceColorState::srgb_default(),
+			color_output: crate::color::OutputColorState::sdr_default(),
+			color_bpc: 8,
+			color_dither: crate::color::DitherMode::None,
 			preferences: Default::default(),
 			cursor_light: None,
 			history: Default::default(),
@@ -85,6 +103,19 @@ impl Scanout {
 			staging,
 			stride,
 		})
+	}
+
+	pub fn set_color_state(
+		&mut self,
+		source: crate::color::SourceColorState,
+		output: crate::color::OutputColorState,
+		target_bpc: u8,
+		dither: crate::color::DitherMode,
+	) {
+		self.color_source = source;
+		self.color_output = output;
+		self.color_bpc = target_bpc;
+		self.color_dither = dither;
 	}
 
 	fn mapped_pixels(&self) -> Result<gpu::BufferView> {
@@ -231,6 +262,31 @@ impl Scanout {
 		}
 
 		let rect = self.history.advance(size, overlay.is_some());
+		let apply_color = self.color_source.primaries != self.color_output.primaries
+			|| self.color_source.transfer != self.color_output.transfer
+			|| self.color_output.night_light_kelvin != 6500
+			|| self.color_output.calibration.enabled
+			|| self.color_dither.uses_shader_dither();
+		if apply_color {
+			let mut copy_enc = self.device.create_command_encoder(&Default::default());
+			copy_enc.copy_texture_to_texture(
+				self.image.as_image_copy(),
+				self.color_pass.intermediate.as_image_copy(),
+				size,
+			);
+			self.queue.submit([copy_enc.finish()]);
+			self.color_pass.encode(
+				&self.device,
+				&self.queue,
+				&self.image,
+				color_pass::EncodeRequest {
+					source_state: &self.color_source,
+					output_state: &self.color_output,
+					target_bpc: self.color_bpc,
+					dither: self.color_dither,
+				},
+			);
+		}
 		let mut source = self.image.as_image_copy();
 		source.origin = rect.origin();
 		let extent = rect.size();

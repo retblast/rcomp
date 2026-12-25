@@ -291,6 +291,11 @@ impl Dispatch<ZwlrScreencopyManagerV1, History> for App {
 			frame.failed();
 			return;
 		};
+		let is_hdr = state
+			.scenes
+			.iter()
+			.find(|s| s.output.owns(&output))
+			.is_some_and(|s| s.color.output.mode.is_hdr());
 		let frame = data_init.init(
 			frame_new,
 			FrameData {
@@ -302,9 +307,19 @@ impl Dispatch<ZwlrScreencopyManagerV1, History> for App {
 			},
 		);
 		frame.buffer(Format::Xrgb8888, region.w, region.h, region.w * 4);
+		if is_hdr {
+			frame.buffer(Format::Xrgb2101010, region.w, region.h, region.w * 4);
+		}
 		if frame.version() >= 3 {
 			if crate::direct::valid_size(region.w, region.h) {
 				frame.linux_dmabuf(crate::direct::FORMAT.code as u32, region.w, region.h);
+				if is_hdr {
+					frame.linux_dmabuf(
+						smithay::backend::allocator::Fourcc::Xrgb2101010 as u32,
+						region.w,
+						region.h,
+					);
+				}
 			}
 			frame.buffer_done();
 		}
