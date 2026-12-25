@@ -258,7 +258,25 @@ impl App {
 				}
 				if let Some(direct) = crate::direct::Frame::attach(&b, false, &None) {
 					// Frame releases the client buffer when the staged copy is complete.
-					panel.frame = direct.copy().ok();
+					match direct.copy() {
+						Ok(frame) => {
+							if panel.revision == 1
+								&& frame.2.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0)
+							{
+								eprintln!(
+									"layer DMA-BUF frame has all-zero alpha ({}x{}, format={:?})",
+									frame.0,
+									frame.1,
+									smithay::backend::allocator::Buffer::format(&direct.dma)
+								);
+							}
+							panel.frame = Some(frame);
+						}
+						Err(err) => {
+							eprintln!("layer DMA-BUF copy failed: {err}");
+							panel.frame = None;
+						}
+					}
 				} else {
 					panel.frame = copy_shm(&b, panel.frame.take());
 					b.release();
