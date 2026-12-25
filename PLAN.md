@@ -1281,10 +1281,11 @@ modes (`LOCK`, `DPMS`, `IDLE`, `CAPTURE`, `SOFTWARE_CURSOR`) passed on
 (`805e5a1`).
 
 With `rshell-0.26.3` plus the RComp session adapter (`d4a6a4b`, cherry-picked
-from `feat/rcomp-session-replace`), `tests/login.nix` passed end-to-end
-(`6ab5b5f`, 146.59s): bar readiness on `Virtual-1`, Nautilus launch/close,
-Polkit prompt cancel (`Escape`, exit 1) and approval (`guest`, exit 0),
-`rterm` launch, `rshell` `SIGKILL` recovery, bidirectional workspace switches
-(including clicking workspace chip 1 in the restarted bar), logout teardown of
+from `feat/rcomp-session-replace`), both TTY (`146.59s`) and SDDM (`109.71s`)
+runs of `tests/login.nix` passed end-to-end (`6ab5b5f`): bar readiness on
+`Virtual-1`, Nautilus launch/close, Polkit prompt cancel (`Escape`, exit 1) and
+approval (`guest`, exit 0), `rterm` launch, `rshell` `SIGKILL` recovery,
+bidirectional workspace switches (including clicking workspace chip 1 in the
+restarted bar), logout teardown of
 `rcomp`/`rshell`/`rterm`/`rcomp-idle`/`rcomp-polkit`, relogin, stale-session
 rejection, DPMS sleep/wake, and unlock.
