@@ -123,7 +123,7 @@ impl Card {
 					}
 				}
 			}
-			let (profile, edid_caps, plane_caps) = self.edid_and_profile(&info)?;
+			let (profile, edid_caps, _) = self.edid_and_profile(&info)?;
 			let scale = Self::scale(&info, profile)?;
 			candidates.push((
 				info.to_string(),
@@ -133,10 +133,9 @@ impl Card {
 				choices,
 				profile,
 				edid_caps,
-				plane_caps,
 			));
 		}
-		candidates.sort_by_key(|(name, _, _, _, _, profile, _, _)| {
+		candidates.sort_by_key(|(name, _, _, _, _, profile, _)| {
 			(
 				*profile != DisplayProfile::CrtHdmi,
 				name.starts_with("eDP-"),
@@ -149,19 +148,19 @@ impl Card {
 		Ok(candidates
 			.into_iter()
 			.zip(routes::assign(&choices))
-			.filter_map(
-				|((name, scale, connector, mode, _, _, edid_caps, plane_caps), crtc)| {
-					Some(Output {
-						name,
-						scale,
-						connector,
-						mode,
-						crtc: crtc?,
-						edid_caps,
-						plane_caps,
-					})
-				},
-			)
+			.filter_map(|((name, scale, connector, mode, _, _, edid_caps), crtc)| {
+				let crtc = crtc?;
+				let plane_caps = atomic::probe_plane_caps(self, connector, Some(crtc));
+				Some(Output {
+					name,
+					scale,
+					connector,
+					mode,
+					crtc,
+					edid_caps,
+					plane_caps,
+				})
+			})
 			.collect())
 	}
 	fn buffer(&self, size: (u32, u32)) -> Result<(DumbBuffer, framebuffer::Handle)> {

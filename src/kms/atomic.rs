@@ -3,13 +3,115 @@
 
 use super::Card;
 use crate::color::{
-	KmsColorState,
+	KmsColorState, KmsPlaneCaps,
 	link::{ConnectorColorspace, KmsBackend, LinkError},
 };
 use drm::{
 	ClientCapability,
-	control::{AtomicCommitFlags, Device, atomic::AtomicModeReq, connector, property},
+	buffer::DrmFourcc,
+	control::{AtomicCommitFlags, Device, atomic::AtomicModeReq, connector, crtc, property},
 };
+
+/// Known Linux DRM kernel driver families for color capability policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DrmDriver {
+	Intel,
+	Amdgpu,
+	Nvidia,
+	Other,
+}
+
+impl DrmDriver {
+	pub(super) fn classify(name: &str) -> Self {
+		match name {
+			"i915" | "xe" => Self::Intel,
+			"amdgpu" => Self::Amdgpu,
+			"nvidia-drm" => Self::Nvidia,
+			_ => Self::Other,
+		}
+	}
+
+	pub(super) fn detect(card: &Card) -> Self {
+		let Ok(driver) = drm::Device::get_driver(card) else {
+			return Self::Other;
+		};
+		Self::classify(&driver.name().to_string_lossy())
+	}
+
+	pub(super) const fn supports_pipe_dither(self) -> bool {
+		matches!(self, Self::Intel | Self::Amdgpu | Self::Nvidia)
+	}
+}
+
+/// Probes real connector, CRTC, plane, and driver color capabilities.
+pub(super) fn probe_plane_caps(
+	card: &Card,
+	connector: connector::Handle,
+	crtc: Option<crtc::Handle>,
+) -> KmsPlaneCaps {
+	let driver = DrmDriver::detect(card);
+	let mut caps = KmsPlaneCaps::default();
+	if let Ok(props) = card.get_properties(connector) {
+		for (&handle, _) in props.iter() {
+			let Ok(info) = card.get_property(handle) else {
+				continue;
+			};
+			match info.name().to_bytes() {
+				b"max bpc" => {
+					caps.has_max_bpc_prop = true;
+					if let property::ValueType::UnsignedRange(min, max) = info.value_type() {
+						caps.min_bpc = (min as u8).max(6);
+						caps.max_bpc = (max as u8).max(8);
+					}
+				}
+				b"Colorspace" => {
+					if let property::ValueType::Enum(values) = info.value_type() {
+						caps.has_colorspace_prop = values
+							.values()
+							.1
+							.iter()
+							.any(|item| item.name().to_bytes() == b"BT2020_RGB");
+					}
+				}
+				b"HDR_OUTPUT_METADATA" => {
+					caps.has_hdr_metadata_prop = true;
+				}
+				_ => {}
+			}
+		}
+	}
+	if let Some(crtc_handle) = crtc
+		&& let Ok(props) = card.get_properties(crtc_handle)
+	{
+		let mut has_ctm = false;
+		let mut has_lut = false;
+		for (&handle, _) in props.iter() {
+			let Ok(info) = card.get_property(handle) else {
+				continue;
+			};
+			match info.name().to_bytes() {
+				b"CTM" => has_ctm = true,
+				b"DEGAMMA_LUT" | b"GAMMA_LUT" => has_lut = true,
+				_ => {}
+			}
+		}
+		caps.supports_hw_csc = has_ctm;
+		caps.supports_hw_lut = has_lut;
+	}
+	if let Ok(planes) = card.plane_handles() {
+		caps.supports_10bit_buffer = planes.iter().any(|&plane| {
+			card.get_plane(plane).is_ok_and(|info| {
+				info.formats().iter().any(|&fmt| {
+					fmt == DrmFourcc::Xrgb2101010 as u32 || fmt == DrmFourcc::Argb2101010 as u32
+				})
+			})
+		});
+	}
+	// i915/xe, amdgpu, and recent nvidia-drm perform hardware pipe dithering when
+	// reducing bit depth to max_bpc; other drivers fall back to shader dithering.
+	caps.supports_hw_dither = caps.has_max_bpc_prop && driver.supports_pipe_dither();
+	caps
+}
 
 /// Resolves connector color properties and executes atomic `TEST_ONLY` + commit.
 pub(super) struct DrmColorBackend<'a> {
@@ -200,5 +302,23 @@ impl KmsBackend for DrmColorBackend<'_> {
 			self.destroy_blob(old);
 		}
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::DrmDriver;
+
+	#[test]
+	fn test_atomic_driver_classification() {
+		assert_eq!(DrmDriver::classify("i915"), DrmDriver::Intel);
+		assert_eq!(DrmDriver::classify("xe"), DrmDriver::Intel);
+		assert_eq!(DrmDriver::classify("amdgpu"), DrmDriver::Amdgpu);
+		assert_eq!(DrmDriver::classify("nvidia-drm"), DrmDriver::Nvidia);
+		assert_eq!(DrmDriver::classify("virtio_gpu"), DrmDriver::Other);
+		assert!(DrmDriver::Intel.supports_pipe_dither());
+		assert!(DrmDriver::Amdgpu.supports_pipe_dither());
+		assert!(DrmDriver::Nvidia.supports_pipe_dither());
+		assert!(!DrmDriver::Other.supports_pipe_dither());
 	}
 }

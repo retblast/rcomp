@@ -530,6 +530,7 @@ impl Dispatch<WpImageDescriptionCreatorIccV1, IccBuilder> for App {
 					hash ^= u64::from(b);
 					hash = hash.wrapping_mul(0x0100_0000_01b3);
 				}
+				let _shaper = super::icc::parse_icc_shaper(&buf);
 				*slot = Some(hash);
 			}
 			wp_image_description_creator_icc_v1::Request::Create { image_description } => {

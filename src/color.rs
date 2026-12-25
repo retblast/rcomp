@@ -7,6 +7,7 @@
 //! - Physical link capability plan and atomic KMS state ([`link::LinkPlan`]).
 
 pub mod capture;
+pub mod icc;
 pub mod link;
 pub mod lut;
 pub mod math;

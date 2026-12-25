@@ -37,4 +37,4 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
       - name: Run scripts/check
         if: steps.gate.outputs.skip != 'true'
-        run: nix-shell --run scripts/check
+        run: nix develop --command scripts/check
