@@ -801,11 +801,15 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					if let Some(Some(entry)) = lock_view {
 						callbacks.collect(&entry.surface);
 					}
+					// Release frame callbacks right after submitting the flip so
+					// clients can prepare the next frame while KMS waits for vblank.
+					// Presentation feedback remains gated on the real PageFlip event.
+					callbacks.complete(start.elapsed().as_millis() as u32);
 					head.pending = Some(PendingFlip {
 						feedback: presentation::Feedback::submitted(scene, lock_view),
 						scene_changed: scene.dirty,
 						cursor_changed: head.cursor.dirty,
-						callbacks,
+						callbacks: Default::default(),
 						lock_epoch: app.lock.pending_epoch(),
 					});
 					scene.dirty = false;
