@@ -26,6 +26,7 @@ pub struct Scene {
 	pub frame: Option<(u32, u32, Vec<u8>)>,
 	pub dirty: bool,
 	pub changed_tiles: Vec<WlSurface>,
+	pub changed_panels: Vec<WlSurface>,
 }
 impl Scene {
 	pub fn new(dh: &DisplayHandle, name: &str) -> Self {
@@ -55,6 +56,7 @@ impl Scene {
 			frame: None,
 			dirty: false,
 			changed_tiles: Vec::new(),
+			changed_panels: Vec::new(),
 		}
 	}
 	pub fn configure(&mut self, mode: Mode, scale: Scale, x: i32) {
@@ -83,18 +85,32 @@ impl Scene {
 	}
 	pub fn invalidate(&mut self) {
 		self.changed_tiles.clear();
+		self.changed_panels.clear();
 		self.dirty = true;
 	}
 	pub fn damage_surface(&mut self, surface: &WlSurface) {
-		// An empty list on a dirty scene requests a full repaint. Never narrow
-		// that request when more commits arrive before a pending page flip.
+		// Empty changed lists on a dirty scene request a full repaint. Never
+		// narrow that request when more commits arrive before a pending flip.
 		if self.floating || self.tiles.is_empty() || !self.contains(surface) {
 			self.invalidate();
 			return;
 		}
-		if (!self.dirty || !self.changed_tiles.is_empty()) && !self.changed_tiles.contains(surface)
+		if (!self.dirty || !self.changed_tiles.is_empty() || !self.changed_panels.is_empty())
+			&& !self.changed_tiles.contains(surface)
 		{
 			self.changed_tiles.push(surface.clone());
+		}
+		self.dirty = true;
+	}
+	pub fn damage_panel(&mut self, surface: &WlSurface) {
+		if self.floating || !self.panels.iter().any(|p| p.surface() == surface) {
+			self.invalidate();
+			return;
+		}
+		if (!self.dirty || !self.changed_tiles.is_empty() || !self.changed_panels.is_empty())
+			&& !self.changed_panels.contains(surface)
+		{
+			self.changed_panels.push(surface.clone());
 		}
 		self.dirty = true;
 	}

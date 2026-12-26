@@ -814,6 +814,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					});
 					scene.dirty = false;
 					scene.changed_tiles.clear();
+					scene.changed_panels.clear();
 					head.cursor.dirty = false;
 				}
 			}
