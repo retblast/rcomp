@@ -340,6 +340,14 @@ impl App {
 		}
 		true
 	}
+	pub(crate) fn input_root(surface: &WlSurface) -> WlSurface {
+		if get_role(surface) == Some(SUBSURFACE_ROLE)
+			&& let Some((root, _)) = Self::subsurface_root(surface)
+		{
+			return root;
+		}
+		surface.clone()
+	}
 	fn subsurface_root(surface: &WlSurface) -> Option<(WlSurface, (i32, i32))> {
 		let mut root = surface.clone();
 		let mut offset = (0i32, 0i32);

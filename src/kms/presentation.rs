@@ -29,7 +29,11 @@ impl Feedback {
 		});
 	}
 
-	pub fn submitted(scene: &Scene, lock: Option<Option<&Entry>>) -> Self {
+	pub fn submitted(
+		scene: &Scene,
+		lock: Option<Option<&Entry>>,
+		children: &crate::layers::WindowChildren,
+	) -> Self {
 		let mut feedback = Self::default();
 		if let Some(view) = lock {
 			if let Some(entry) = view.filter(|e| e.frame.is_some()) {
@@ -45,7 +49,7 @@ impl Feedback {
 				feedback.take(surface);
 			}
 		}
-		for popup in scene.window_popups() {
+		for popup in scene.window_popups(children) {
 			feedback.take(&popup.frame.surface);
 		}
 		for panel in scene.panels.iter().filter(|p| scene.visible_panel(p)) {

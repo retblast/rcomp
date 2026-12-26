@@ -767,7 +767,7 @@ impl Scanout {
 				}
 			}
 		}
-		self.paint_window_popups(scene);
+		self.paint_window_popups(scene, children);
 		if partial && let Some(panel_rects) = changed_panel_rects.as_deref() {
 			self.repaint_panels_only(scene, panel_rects);
 			// Also repaint any other upper panel touched by a changed tile.
@@ -1141,8 +1141,12 @@ impl Scanout {
 	}
 	/// Toplevel popups draw above every window and below the upper panels.
 	/// They are not clipped to the parent tile.
-	fn paint_window_popups(&mut self, scene: &crate::outputs::Scene) {
-		for popup in scene.window_popups().iter().rev() {
+	fn paint_window_popups(
+		&mut self,
+		scene: &crate::outputs::Scene,
+		children: &crate::layers::WindowChildren,
+	) {
+		for popup in scene.window_popups(children).iter().rev() {
 			self.paint_popup(scene, popup, (0, 0));
 		}
 	}

@@ -55,7 +55,9 @@ impl XdgShellHandler for App {
 	}
 
 	fn new_toplevel(&mut self, surface: ToplevelSurface) {
-		let size = self.scenes[self.scene_index(surface.wl_surface())].size;
+		let parent = surface.parent();
+		let size =
+			self.scenes[self.scene_index(parent.as_ref().unwrap_or(surface.wl_surface()))].size;
 		surface.with_pending_state(|state| {
 			state.size = Some(size.into());
 			state.states.set(xdg_toplevel::State::Activated);
@@ -63,6 +65,16 @@ impl XdgShellHandler for App {
 		surface.send_configure();
 	}
 
+	fn parent_changed(&mut self, surface: ToplevelSurface) {
+		if self
+			.scenes
+			.iter()
+			.any(|s| s.floating && s.contains(surface.wl_surface()))
+		{
+			self.reflow();
+			self.refresh_pointer();
+		}
+	}
 	fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
 		self.client_drag(
 			surface.wl_surface(),
@@ -217,13 +229,9 @@ impl SeatHandler for App {
 		if self.captured.as_ref() != focused {
 			self.release_constraint();
 		}
-		if self.standalone
-			&& let Some(s) = focused
-			&& let Some(p) = seat.get_pointer()
-			&& p.current_focus().as_ref() == Some(s)
-		{
-			self.capture_focused(&p, s);
-		}
+		// Smithay can restore keyboard focus while still holding the pointer
+		// mutex during popup dismissal. Check pointer focus after dispatch.
+		self.constraint_focus_dirty = self.standalone && focused.is_some();
 		// A lock surface needs keyboard input without desktop selection offers.
 		let client = focused
 			.filter(|_| !self.is_locked())
@@ -279,6 +287,7 @@ pub struct App {
 	pub light: crate::material::Light,
 	shortcuts: crate::shortcuts::Shortcuts,
 	pub captured: Option<WlSurface>,
+	pub(crate) constraint_focus_dirty: bool,
 	pub clipboard: crate::clipboard::Clipboard,
 	pub floating: crate::floating::Floating,
 	pub stacked: bool,
@@ -301,6 +310,7 @@ pub struct App {
 	pub(crate) xdg_shell_state: XdgShellState,
 	pub(crate) activation: smithay::wayland::xdg_activation::XdgActivationState,
 	pub(crate) popups: smithay::desktop::PopupManager,
+	pub(crate) active_popup: Option<(WlSurface, smithay::desktop::PopupGrab<App>)>,
 	shm_state: ShmState,
 	seat_state: SeatState<Self>,
 	data_device_state: DataDeviceState,
@@ -361,10 +371,12 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 			xdg_shell_state: XdgShellState::new::<App>(&dh),
 			activation,
 			popups: Default::default(),
+			active_popup: None,
 			shm_state,
 			seat_state,
 			data_device_state: DataDeviceState::new::<App>(&dh),
 			captured: None,
+			constraint_focus_dirty: false,
 			clipboard: crate::clipboard::Clipboard::new(&dh, &primary_selection),
 			primary_selection,
 			seat,
@@ -497,6 +509,25 @@ delegate_shm!(App);
 delegate_seat!(App);
 delegate_data_device!(App);
 
+fn background_workspace(
+	parent: Option<crate::workspace::Id>,
+	fullscreen_owner: Option<crate::workspace::Id>,
+	requests_fullscreen: bool,
+) -> Option<crate::workspace::Id> {
+	parent.or(fullscreen_owner.filter(|_| !requests_fullscreen))
+}
+
+#[test]
+fn test_server_background_workspace_preserves_fullscreen() {
+	use crate::workspace::Id;
+	let active = Some(Id::from_raw(1));
+	let hidden = Some(Id::from_raw(2));
+	assert_eq!(background_workspace(None, active, false), active);
+	assert_eq!(background_workspace(None, active, true), None);
+	assert_eq!(background_workspace(hidden, active, false), hidden);
+	assert_eq!(background_workspace(None, None, false), None);
+}
+
 impl App {
 	fn unmap(&mut self, surface: &WlSurface) {
 		self.window_children.remove(surface);
@@ -545,6 +576,47 @@ impl App {
 			self.focus_window(next);
 		}
 	}
+	// A transient belongs on its parent's workspace. Stage background maps in
+	// the ordinary parked list so they cannot displace the fullscreen owner.
+	fn map_output(&mut self, surface: &WlSurface, fallback: usize) -> usize {
+		let Some(top) = self
+			.xdg_shell_state
+			.toplevel_surfaces()
+			.iter()
+			.find(|t| t.wl_surface() == surface)
+		else {
+			return fallback;
+		};
+		let parent = top.parent();
+		if let Some(index) = parent
+			.as_ref()
+			.and_then(|p| self.scenes.iter().position(|s| s.contains(p)))
+		{
+			return index;
+		}
+		let hidden_parent = parent
+			.as_ref()
+			.and_then(|p| self.parked.iter().find(|w| w.surface == *p));
+		let fullscreen = self.fullscreen.contains(surface);
+		let owner = self.scenes[fallback]
+			.fullscreen
+			.then(|| self.strip.at(fallback));
+		if let Some(workspace) =
+			background_workspace(hidden_parent.map(|p| p.workspace), owner, fullscreen)
+		{
+			self.windows.map(surface, fullscreen);
+			self.parked.push(crate::outputs::Parked {
+				workspace,
+				surface: surface.clone(),
+				direct: None,
+				frame: None,
+			});
+			top.with_pending_state(|s| s.states.unset(xdg_toplevel::State::Activated));
+			top.send_pending_configure();
+		}
+		fallback
+	}
+
 	fn attach(&mut self, surface: &WlSurface) {
 		let (buffer, damage, plain) = with_states(surface, |s| {
 			let mut cached = s.cached_state.get::<SurfaceAttributes>();
@@ -571,13 +643,18 @@ impl App {
 			}
 			return;
 		};
-		let i = self.scene_index(surface);
+		let mut i = self.scene_index(surface);
 		let top = smithay::wayland::compositor::get_role(surface)
 			== Some(smithay::wayland::shell::xdg::XDG_TOPLEVEL_ROLE);
 		if top {
 			if self.standalone {
 				crate::scanout::slide::new_buffer(surface);
 				crate::scale::record_format(surface, &buffer);
+				if !self.scenes[i].contains(surface)
+					&& !self.parked.iter().any(|p| p.surface == *surface)
+				{
+					i = self.map_output(surface, i);
+				}
 			}
 			if let Some(hidden) = self.parked.iter_mut().find(|p| p.surface == *surface) {
 				if self.scenes[i].contains(surface) {
@@ -846,7 +923,7 @@ impl App {
 				let hit = if self.is_locked() {
 					self.lock_hit(x, y)
 				} else {
-					scene.hit(x, y)
+					scene.hit(x, y, &self.window_children)
 				};
 				(Some((x, y)), hit.map(|(s, origin)| (s, origin.into())))
 			}
@@ -855,7 +932,7 @@ impl App {
 		if self.standalone
 			&& follow && let Some((surface, _)) = &focus
 		{
-			self.follow_window(surface);
+			self.follow_window(&Self::input_root(surface));
 		}
 		let location = position
 			.map(Into::into)
@@ -905,6 +982,10 @@ impl App {
 		let Some(p) = self.seat.get_pointer() else {
 			return;
 		};
+		// A commit can move a child or change geometry under a stationary pointer.
+		if self.standalone && pressed && !p.is_grabbed() && !self.is_locked() {
+			self.refresh_pointer();
+		}
 		if self.standalone && !self.is_locked() && self.float_button(button, pressed) {
 			return;
 		}

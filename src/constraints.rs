@@ -63,7 +63,7 @@ impl App {
 			return;
 		}
 		let (x, y) = self.pointer_position();
-		let Some((target, (ox, oy))) = self.at_x(x).hit(x, y) else {
+		let Some((target, (ox, oy))) = self.at_x(x).hit(x, y, &self.window_children) else {
 			return;
 		};
 		if target != *surface {
@@ -91,7 +91,8 @@ impl App {
 		};
 		let p = self.seat.get_pointer()?;
 		let old = self.pointer_position();
-		let Some((target, origin)) = self.at_x(old.0).hit(old.0, old.1) else {
+		let Some((target, origin)) = self.at_x(old.0).hit(old.0, old.1, &self.window_children)
+		else {
 			self.release_constraint();
 			return Some(next);
 		};
@@ -130,7 +131,7 @@ impl App {
 		if let Some(pos) = mode {
 			let clipped = limit(old, pos, |pt| {
 				self.at_x(pt.0)
-					.hit(pt.0, pt.1)
+					.hit(pt.0, pt.1, &self.window_children)
 					.is_some_and(|(s, _)| s == surface)
 			});
 			// Clipping against the surface can move a point into a region hole.

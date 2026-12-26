@@ -326,7 +326,12 @@ impl App {
 		let Some(grab) = pointer.grab_start_data() else {
 			return;
 		};
-		if grab.focus.as_ref().map(|(s, _)| s) != Some(surface) {
+		if grab
+			.focus
+			.as_ref()
+			.map(|(s, _)| Self::input_root(s))
+			.as_ref() != Some(surface)
+		{
 			return;
 		}
 		let scene = &self.scenes[self.scene_index(surface)];
@@ -407,9 +412,10 @@ impl App {
 		}
 		let start = self.pointer_position();
 		let scene = self.at_x(start.0);
-		let Some((surface, _)) = scene.hit(start.0, start.1) else {
+		let Some((surface, _)) = scene.hit(start.0, start.1, &self.window_children) else {
 			return false;
 		};
+		let surface = Self::input_root(&surface);
 		let Some((_, rect)) = scene.tiles.iter().find(|(s, _)| *s == surface) else {
 			return false;
 		};

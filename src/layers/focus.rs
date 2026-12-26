@@ -65,7 +65,7 @@ impl App {
 		}
 		let (x, y) = self.pointer_position();
 		let scene = self.at_x(x);
-		let Some((surface, _)) = scene.hit(x, y) else {
+		let Some((surface, _)) = scene.hit(x, y, &self.window_children) else {
 			self.focus.demand = None;
 			self.sync_focus();
 			return;
@@ -77,7 +77,7 @@ impl App {
 			}
 		} else {
 			// A popup click focuses the window that owns the popup.
-			let root = self.popup_root_of(&surface);
+			let root = self.popup_root_of(&Self::input_root(&surface));
 			self.focus_window(Some(root));
 		}
 	}

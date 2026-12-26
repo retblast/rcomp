@@ -1,7 +1,7 @@
 //! XDG popups attached to layer surfaces and to toplevel windows. Smithay
 //! tracks the popup tree. The compositor places each popup, stages its buffer
 //! and routes input.
-use super::Panel;
+use super::{Panel, WindowChildren};
 use crate::{outputs::Scene, server::App, tiling::Rect};
 use smithay::{
 	desktop::{
@@ -16,7 +16,7 @@ use smithay::{
 	utils::{IsAlive, Logical, Rectangle, Serial},
 	wayland::{
 		compositor::{BufferAssignment, SurfaceAttributes, with_states},
-		shell::xdg::{PopupSurface, PositionerState, SurfaceCachedState, XDG_POPUP_ROLE},
+		shell::xdg::{PopupSurface, PositionerState, XDG_POPUP_ROLE},
 		viewporter::ViewportCachedState,
 	},
 };
@@ -68,17 +68,6 @@ pub fn placed<'a>(root: &WlSurface, frames: &'a [Frame], shift: (i32, i32)) -> V
 		.collect()
 }
 
-/// Window geometry origin of a toplevel inside its surface.
-fn geometry_shift(root: &WlSurface) -> (i32, i32) {
-	with_states(root, |s| {
-		s.cached_state
-			.get::<SurfaceCachedState>()
-			.current()
-			.geometry
-			.map_or((0, 0), |g| (g.loc.x, g.loc.y))
-	})
-}
-
 /// Origin of a window tile. A lone window without tiles covers the output.
 fn tile_origin<T: PartialEq>(
 	tiles: &[(T, Rect)],
@@ -99,7 +88,15 @@ fn hidden<T>(roots: &[T], visible: impl Fn(&T) -> bool) -> Vec<&T> {
 	roots.iter().filter(|r| !visible(r)).collect()
 }
 
+fn anchor_shift(cropped: bool, geometry: (i32, i32)) -> (i32, i32) {
+	if cropped { (0, 0) } else { geometry }
+}
+
 impl Scene {
+	fn popup_anchor_shift(&self, root: &WlSurface, children: &WindowChildren) -> (i32, i32) {
+		let cropped = !self.tiles.is_empty() || self.lone_overlay(children).is_some();
+		anchor_shift(cropped, crate::scale::window_geometry_origin(root))
+	}
 	/// Origin of a mapped toplevel surface inside the output, in logical pixels.
 	pub fn window_origin(&self, root: &WlSurface) -> Option<(i32, i32)> {
 		tile_origin(&self.tiles, self.mapped.as_ref(), root)
@@ -113,14 +110,14 @@ impl Scene {
 	}
 	/// Popups of toplevel windows, topmost first. Origins are logical pixels
 	/// inside the output.
-	pub fn window_popups(&self) -> Vec<Placed<'_>> {
+	pub fn window_popups(&self, children: &WindowChildren) -> Vec<Placed<'_>> {
 		if self.popups.is_empty() {
 			return Vec::new();
 		}
 		let collect = |root: &WlSurface| {
 			let at = self.window_origin(root)?;
 			Some(
-				placed(root, &self.popups, geometry_shift(root))
+				placed(root, &self.popups, self.popup_anchor_shift(root, children))
 					.into_iter()
 					.map(move |p| Placed {
 						frame: p.frame,
@@ -146,9 +143,14 @@ impl Scene {
 	}
 	/// Topmost toplevel popup under the point and its origin in global logical
 	/// coordinates.
-	pub fn window_popup_hit(&self, x: f64, y: f64) -> Option<(WlSurface, (f64, f64))> {
+	pub fn window_popup_hit(
+		&self,
+		x: f64,
+		y: f64,
+		children: &WindowChildren,
+	) -> Option<(WlSurface, (f64, f64))> {
 		let offset = f64::from(self.output.current_location().x);
-		self.window_popups().into_iter().find_map(|popup| {
+		self.window_popups(children).into_iter().find_map(|popup| {
 			let at = (
 				offset + f64::from(popup.origin.0),
 				f64::from(popup.origin.1),
@@ -271,7 +273,7 @@ impl App {
 			}
 			Owner::Window(_) => {
 				let at = scene.window_origin(&root)?;
-				let shift = geometry_shift(&root);
+				let shift = scene.popup_anchor_shift(&root, &self.window_children);
 				(at.0 + shift.0, at.1 + shift.1)
 			}
 		};
@@ -340,30 +342,28 @@ impl App {
 			popup.send_popup_done();
 			return;
 		}
-		let Ok(mut grab) = self.popups.grab_popup(root, kind, &seat, serial) else {
+		let Ok(mut grab) = self.popups.grab_popup(root.clone(), kind, &seat, serial) else {
 			return;
 		};
+		let previous = grab.previous_serial().unwrap_or(serial);
+		let keyboard_conflict = keyboard.as_ref().is_some_and(|keyboard| {
+			keyboard.is_grabbed() && !(keyboard.has_grab(serial) || keyboard.has_grab(previous))
+		});
+		let pointer_conflict = pointer.as_ref().is_some_and(|pointer| {
+			pointer.is_grabbed() && !(pointer.has_grab(serial) || pointer.has_grab(previous))
+		});
+		if keyboard_conflict || pointer_conflict {
+			grab.ungrab(PopupUngrabStrategy::All);
+			return;
+		}
 		if let Some(keyboard) = keyboard {
-			if keyboard.is_grabbed()
-				&& !(keyboard.has_grab(serial)
-					|| keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
-			{
-				grab.ungrab(PopupUngrabStrategy::All);
-				return;
-			}
 			keyboard.set_focus(self, grab.current_grab(), serial);
 			keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
 		}
 		if let Some(pointer) = pointer {
-			if pointer.is_grabbed()
-				&& !(pointer.has_grab(serial)
-					|| pointer.has_grab(grab.previous_serial().unwrap_or_else(|| grab.serial())))
-			{
-				grab.ungrab(PopupUngrabStrategy::All);
-				return;
-			}
 			pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
 		}
+		self.active_popup = Some((root, grab));
 	}
 	/// Handle a commit on an XDG popup. Returns false for other surfaces.
 	pub fn popup_commit(&mut self, surface: &WlSurface) -> bool {
@@ -457,8 +457,16 @@ impl App {
 				found = true;
 			}
 		}
-		if found {
+		// A popup can be destroyed before it ever had a staged frame.
+		if found || self.active_popup.is_some() {
 			self.popups.cleanup();
+		}
+		if self
+			.active_popup
+			.take_if(|(_, grab)| grab.has_ended())
+			.is_some()
+			|| found
+		{
 			self.refresh_pointer();
 			self.sync_focus();
 		}
@@ -468,13 +476,34 @@ impl App {
 		if !root.alive() {
 			return;
 		}
-		let popups: Vec<_> = PopupManager::popups_for_surface(root).collect();
-		if popups.is_empty() {
+		let gone: Vec<WlSurface> = PopupManager::popups_for_surface(root)
+			.map(|(popup, _)| popup.wl_surface().clone())
+			.collect();
+		if let Some((_, mut grab)) = self.active_popup.take_if(|(owner, _)| owner == root) {
+			grab.ungrab(PopupUngrabStrategy::All);
+			// Smithay keeps dismissed popups until the client destroys them.
+			// Release only the seat grabs installed for this popup.
+			if let Some(k) = self
+				.seat
+				.get_keyboard()
+				.filter(|k| k.has_grab(grab.serial()))
+			{
+				k.unset_grab(self);
+			}
+			if let Some(p) = self
+				.seat
+				.get_pointer()
+				.filter(|p| p.has_grab(grab.serial()))
+			{
+				p.unset_grab(self, smithay::utils::SERIAL_COUNTER.next_serial(), 0);
+			}
+		}
+		if gone.is_empty() {
 			return;
 		}
-		let gone: Vec<WlSurface> = popups.iter().map(|(p, _)| p.wl_surface().clone()).collect();
-		for (popup, _) in &popups {
-			let _ = PopupManager::dismiss_popup(root, popup);
+		let remaining: Vec<_> = PopupManager::popups_for_surface(root).collect();
+		for (popup, _) in remaining {
+			let _ = PopupManager::dismiss_popup(root, &popup);
 		}
 		for scene in &mut self.scenes {
 			let before = scene.popups.len();
@@ -640,6 +669,21 @@ mod tests {
 		// geometry starts 10 pixels into its surface.
 		assert_eq!(surface_origin((20, 36), (0, 0), (10, 10)), (30, 46));
 		assert_eq!(surface_origin((20, 36), (4, 4), (0, 0)), (16, 32));
+	}
+
+	#[test]
+	fn test_popups_anchor_shift_uses_geometry_only_for_raw_lone_window() {
+		let geometry = (12, 8);
+		let location = (24, 40);
+		let own = (2, 4);
+		assert_eq!(
+			surface_origin(location, own, anchor_shift(false, geometry)),
+			(34, 44)
+		);
+		assert_eq!(
+			surface_origin(location, own, anchor_shift(true, geometry)),
+			(22, 36)
+		);
 	}
 
 	#[test]
