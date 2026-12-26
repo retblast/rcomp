@@ -337,6 +337,10 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameData> for App {
 			FrameRequest::DamageBuffer { .. } => {}
 			FrameRequest::Capture => {
 				if inner.captured {
+					resource.post_error(
+						smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::Error::AlreadyCaptured,
+						"capture already requested for this frame",
+					);
 					return;
 				}
 				inner.captured = true;
@@ -345,14 +349,18 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameData> for App {
 					return;
 				};
 				let Some((w, h, pixels)) = source_pixels(state, &data.session.source) else {
+					buffer.release();
 					resource.failed(FailureReason::Stopped);
 					return;
 				};
 				if (w, h) != data.session.size {
+					buffer.release();
 					resource.failed(FailureReason::BufferConstraints);
 					return;
 				}
-				if !copy_to_shm(&buffer, w, h, &pixels) {
+				let ok = copy_to_shm(&buffer, w, h, &pixels);
+				buffer.release();
+				if !ok {
 					resource.failed(FailureReason::BufferConstraints);
 					return;
 				}
