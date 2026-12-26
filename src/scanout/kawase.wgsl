@@ -94,12 +94,17 @@ fn finish(v: Vertex) -> @location(0) vec4f {
     let weight = t * t * (3.0 - 2.0 * t);
     let normal = rounded_box_normal(rel, half_size, radius);
     let shift = normal * (refraction * weight);
-    let center_sample = expand(base + shift) / 255;
+    let rect_min = params.rect.xy + vec2f(0.5);
+    let rect_max = max(params.rect.zw - vec2f(0.5), rect_min);
+    let center_pos = clamp(v.position.xy + shift, rect_min, rect_max) - v.origin;
+    let center_sample = expand(center_pos) / 255;
     var color = center_sample;
     if fringe > 0.0 {
         let delta = normal * (refraction * weight * fringe * 0.25);
-        let r = (expand(base + shift + delta) / 255).r;
-        let b = (expand(base + shift - delta) / 255).b;
+        let r_pos = clamp(v.position.xy + shift + delta, rect_min, rect_max) - v.origin;
+        let b_pos = clamp(v.position.xy + shift - delta, rect_min, rect_max) - v.origin;
+        let r = (expand(r_pos) / 255).r;
+        let b = (expand(b_pos) / 255).b;
         color = vec4f(r, center_sample.g, b, center_sample.a);
     }
     if params.light.z > 0.5 {

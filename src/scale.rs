@@ -149,6 +149,98 @@ impl crate::outputs::Scene {
 		})
 	}
 }
+/// Crops a surface blit to its `xdg_surface::set_window_geometry` rectangle
+/// so client-side shadow margins do not offset or cut off tiled window edges.
+pub fn crop_to_geometry(blit: &mut Blit, geo: [f32; 4], scale: f64, tex_w: u32, tex_h: u32) {
+	let [gx_l, gy_l, gw_l, gh_l] = geo;
+	if gw_l <= 0.0 || gh_l <= 0.0 || blit.dst[0] == 0 || blit.dst[1] == 0 {
+		return;
+	}
+	let sx = blit.src[2] / blit.dst[0] as f32;
+	let sy = blit.src[3] / blit.dst[1] as f32;
+	let gx = (f64::from(gx_l) * scale) as f32;
+	let gy = (f64::from(gy_l) * scale) as f32;
+	let gw = (f64::from(gw_l) * scale) as f32;
+	let gh = (f64::from(gh_l) * scale) as f32;
+	let src_x = (blit.src[0] + gx * sx).clamp(0.0, tex_w.saturating_sub(1) as f32);
+	let src_y = (blit.src[1] + gy * sy).clamp(0.0, tex_h.saturating_sub(1) as f32);
+	let src_w = (gw * sx).min(tex_w as f32 - src_x).max(1.0);
+	let src_h = (gh * sy).min(tex_h as f32 - src_y).max(1.0);
+	blit.src = [src_x, src_y, src_w, src_h];
+	blit.dst = [
+		(src_w / sx).round().max(1.0) as u32,
+		(src_h / sy).round().max(1.0) as u32,
+	];
+	blit.clip = blit.dst;
+}
+
+/// Returns the logical origin of `xdg_surface::set_window_geometry`, or `(0, 0)`.
+pub fn window_geometry_origin(surface: &WlSurface) -> (i32, i32) {
+	with_states(surface, |s| {
+		s.cached_state
+			.get::<smithay::wayland::shell::xdg::SurfaceCachedState>()
+			.current()
+			.geometry
+			.map_or((0, 0), |g| (g.loc.x, g.loc.y))
+	})
+}
+
+pub fn apply_window_geometry(
+	blit: &mut Blit,
+	surface: &WlSurface,
+	scale: f64,
+	tex_w: u32,
+	tex_h: u32,
+) {
+	let geometry = with_states(surface, |s| {
+		s.cached_state
+			.get::<smithay::wayland::shell::xdg::SurfaceCachedState>()
+			.current()
+			.geometry
+	});
+	if let Some(geo) = geometry {
+		crop_to_geometry(
+			blit,
+			[
+				geo.loc.x as f32,
+				geo.loc.y as f32,
+				geo.size.w as f32,
+				geo.size.h as f32,
+			],
+			scale,
+			tex_w,
+			tex_h,
+		);
+	}
+}
+
+#[test]
+fn test_scale_crop_to_geometry() {
+	let mut blit = Blit {
+		opaque: false,
+		src: [0.0, 0.0, 2320.0, 1500.0],
+		dst: [2320, 1500],
+		origin: [0, 0],
+		clip: [2320, 1500],
+	};
+	crop_to_geometry(&mut blit, [16.0, 12.0, 2288.0, 1476.0], 1.0, 2320, 1500);
+	assert_eq!(blit.src, [16.0, 12.0, 2288.0, 1476.0]);
+	assert_eq!(blit.dst, [2288, 1476]);
+	assert_eq!(blit.clip, [2288, 1476]);
+
+	// Clamps safely when geometry extends beyond buffer bounds.
+	let mut clamped = Blit {
+		opaque: true,
+		src: [0.0, 0.0, 100.0, 100.0],
+		dst: [100, 100],
+		origin: [0, 0],
+		clip: [100, 100],
+	};
+	crop_to_geometry(&mut clamped, [10.0, 20.0, 200.0, 200.0], 1.0, 100, 100);
+	assert_eq!(clamped.src, [10.0, 20.0, 90.0, 80.0]);
+	assert_eq!(clamped.dst, [90, 80]);
+}
+
 #[test]
 fn test_scale_display_profiles() {
 	let panel = DisplayProfile::detect(true, &[]).default_scale();

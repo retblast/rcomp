@@ -344,20 +344,16 @@ impl Scene {
 			return crate::layers::popups::accepts(surface, local)
 				.then(|| (surface.clone(), (offset, 0.)));
 		}
-		self.tiles
-			.iter()
-			.rev()
-			.find(|(s, r)| {
-				r.contains(x - offset, y)
-					&& crate::layers::popups::accepts(
-						s,
-						(
-							(x - offset - f64::from(r.x)).floor() as i32,
-							(y - f64::from(r.y)).floor() as i32,
-						),
-					)
-			})
-			.map(|(s, r)| (s.clone(), (offset + f64::from(r.x), f64::from(r.y))))
+		self.tiles.iter().rev().find_map(|(s, r)| {
+			if !r.contains(x - offset, y) {
+				return None;
+			}
+			let (gx, gy) = crate::scale::window_geometry_origin(s);
+			let ox = offset + f64::from(r.x) - f64::from(gx);
+			let oy = f64::from(r.y) - f64::from(gy);
+			let local = ((x - ox).floor() as i32, (y - oy).floor() as i32);
+			crate::layers::popups::accepts(s, local).then(|| (s.clone(), (ox, oy)))
+		})
 	}
 }
 

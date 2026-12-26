@@ -51,9 +51,9 @@ impl Region {
 #[derive(Default)]
 pub(super) struct History {
 	primed: bool,
-	previous: Option<Region>,
+	previous: [Option<Region>; 2],
 	current: Option<Region>,
-	overlay_history: [Option<Region>; 2],
+	overlay_history: [Option<Region>; 3],
 }
 impl History {
 	pub fn add(&mut self, rect: Region) {
@@ -61,32 +61,38 @@ impl History {
 	}
 	pub fn invalidate(&mut self) {
 		self.primed = false;
-		self.previous = None;
+		self.previous = [None, None];
 		self.current = None;
-		self.overlay_history = [None, None];
+		self.overlay_history = [None, None, None];
 	}
 	pub fn advance(&mut self, size: Extent3d, overlay: Option<Region>) -> Region {
-		// The next back buffer last appeared two presentations ago. It must
-		// receive both changes plus the overlay footprints from two frames ago
-		// and this frame.
+		// With triple buffering, the next back buffer last appeared three
+		// presentations ago. It must receive the last two frames of damage
+		// plus current damage and the matching overlay footprints.
 		let full = Region::full(size);
 		let current = self.current.take();
-		let old_overlay = self.overlay_history[1];
-		self.overlay_history = [overlay, self.overlay_history[0]];
+		let old_overlay = self.overlay_history[2];
+		let prev_overlay = self.overlay_history[0];
+		self.overlay_history = [overlay, self.overlay_history[0], self.overlay_history[1]];
 		if !self.primed {
 			self.primed = true;
-			// Both KMS back buffers start uninitialized; force full damage on the
-			// second call as well so the alternate buffer is fully populated.
-			self.previous = Some(full);
+			// Prime all three KMS buffers so none display uninitialized memory.
+			self.previous = [Some(full), Some(full)];
 			return full;
 		}
-		if current.is_none() && overlay.is_none() && old_overlay.is_none() {
-			self.previous = Some(full);
+		if current.is_none() && overlay.is_none() && prev_overlay.is_none() && old_overlay.is_none()
+		{
+			self.previous = [Some(full), Some(full)];
 			return full;
 		}
-		let prev = std::mem::replace(&mut self.previous, current);
+		let prev1 = self.previous[1];
+		let prev0 = self.previous[0];
+		self.previous = [current, prev0];
 		let mut out: Option<Region> = None;
-		for region in [prev, current, old_overlay, overlay].into_iter().flatten() {
+		for region in [prev1, prev0, current, old_overlay, prev_overlay, overlay]
+			.into_iter()
+			.flatten()
+		{
 			out = Some(out.map_or(region, |r| r.union(region)));
 		}
 		out.unwrap_or(full)
@@ -125,24 +131,33 @@ fn test_region_alternating_buffers_and_overlay() {
 		right: 142,
 		bottom: 137,
 	};
-	// First two frames return full so both alternating KMS buffers are initialized.
+	// First three frames return full so all three KMS buffers are initialized.
 	history.add(left);
 	assert_eq!(history.advance(size, None), full);
 	history.add(left);
 	assert_eq!(history.advance(size, None), full);
-	// Alternating left/right app damage with no overlay.
+	history.add(left);
+	assert_eq!(history.advance(size, None), full);
+	// Triple-buffered damage includes the previous two frames plus current.
 	history.add(left);
 	assert_eq!(history.advance(size, None), left);
+	history.add(right);
+	assert_eq!(history.advance(size, None), left.union(right));
 	history.add(right);
 	assert_eq!(history.advance(size, None), left.union(right));
 	history.add(right);
 	assert_eq!(history.advance(size, None), right);
 	// Cursor-only frames track small overlay rects instead of forcing full damage.
 	assert_eq!(history.advance(size, Some(cur_a)), right.union(cur_a));
-	assert_eq!(history.advance(size, Some(cur_b)), cur_b);
-	assert_eq!(history.advance(size, Some(cur_a)), cur_a);
+	assert_eq!(
+		history.advance(size, Some(cur_b)),
+		right.union(cur_a).union(cur_b)
+	);
+	assert_eq!(history.advance(size, Some(cur_a)), cur_a.union(cur_b));
 	// Empty advance (no damage, no overlay, no old overlay) returns full.
 	history.invalidate();
+	assert_eq!(history.advance(size, None), full);
+	history.add(left);
 	assert_eq!(history.advance(size, None), full);
 	history.add(left);
 	assert_eq!(history.advance(size, None), full);
