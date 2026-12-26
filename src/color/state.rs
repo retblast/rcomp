@@ -462,6 +462,10 @@ pub struct CalibrationState {
 ///
 /// Output color mode and HDR metadata are functions of monitor configuration
 /// and capability, never focus or arbitrary window changes.
+fn default_brightness() -> OrderedF32 {
+	OrderedF32::new(1.0)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OutputColorState {
 	pub mode: ColorMode,
@@ -475,6 +479,8 @@ pub struct OutputColorState {
 	pub min_luminance_nits: OrderedF32,
 	pub tone_map: ToneMapMode,
 	pub night_light_kelvin: u32,
+	#[serde(default = "default_brightness")]
+	pub brightness: OrderedF32,
 	pub calibration: CalibrationState,
 }
 
@@ -490,6 +496,7 @@ impl OutputColorState {
 			min_luminance_nits: OrderedF32::new(0.0),
 			tone_map: ToneMapMode::Bt2390,
 			night_light_kelvin: 6500,
+			brightness: default_brightness(),
 			calibration: CalibrationState::default(),
 		}
 	}
@@ -505,6 +512,7 @@ impl OutputColorState {
 			min_luminance_nits: OrderedF32::new(0.0001),
 			tone_map: ToneMapMode::Bt2390,
 			night_light_kelvin: 6500,
+			brightness: default_brightness(),
 			calibration: CalibrationState::default(),
 		}
 	}
@@ -520,6 +528,7 @@ impl OutputColorState {
 			min_luminance_nits: OrderedF32::new(0.005),
 			tone_map: ToneMapMode::Bt2390,
 			night_light_kelvin: 6500,
+			brightness: default_brightness(),
 			calibration: CalibrationState::default(),
 		}
 	}
