@@ -196,6 +196,8 @@ struct PendingFlip {
 	lock_epoch: Option<u64>,
 }
 
+const BUFFER_COUNT: usize = 3;
+
 struct DisplayHead {
 	sequence: presentation::Sequence,
 	refresh: smithay::wayland::presentation::Refresh,
@@ -209,8 +211,8 @@ struct DisplayHead {
 	output: Output,
 	color_props: atomic::ColorProps,
 	renderer: Scanout,
-	buffers: [(DumbBuffer, framebuffer::Handle); 2],
-	targets: [Option<wgpu::Texture>; 2],
+	buffers: [(DumbBuffer, framebuffer::Handle); BUFFER_COUNT],
+	targets: [Option<wgpu::Texture>; BUFFER_COUNT],
 	back: usize,
 }
 
@@ -265,25 +267,21 @@ impl DisplayHead {
 		{
 			eprintln!("KMS initial color commit on {}: {err}", output.name);
 		}
-		let mut buffers = [card.buffer(size)?, card.buffer(size)?];
-		let targets = [
-			card.buffer_to_prime_fd(buffers[0].0.handle(), drm::RDWR | drm::CLOEXEC)
+		let mut buffers = [card.buffer(size)?, card.buffer(size)?, card.buffer(size)?];
+		let targets = std::array::from_fn(|i| {
+			card.buffer_to_prime_fd(buffers[i].0.handle(), drm::RDWR | drm::CLOEXEC)
 				.ok()
 				.and_then(|fd| {
 					renderer
-						.import_scanout_target(fd, size.0, size.1, u64::from(buffers[0].0.pitch()))
+						.import_scanout_target(fd, size.0, size.1, u64::from(buffers[i].0.pitch()))
 						.ok()
-				}),
-			card.buffer_to_prime_fd(buffers[1].0.handle(), drm::RDWR | drm::CLOEXEC)
-				.ok()
-				.and_then(|fd| {
-					renderer
-						.import_scanout_target(fd, size.0, size.1, u64::from(buffers[1].0.pitch()))
-						.ok()
-				}),
-		];
-		if targets[0].is_some() && targets[1].is_some() {
-			eprintln!("KMS zero-readback scanout enabled for {}", output.name);
+				})
+		});
+		if targets.iter().all(Option::is_some) {
+			eprintln!(
+				"KMS zero-readback triple-buffered scanout enabled for {}",
+				output.name
+			);
 		} else {
 			eprintln!(
 				"KMS zero-readback scanout unavailable for {}, using dumb-buffer readback",
@@ -329,11 +327,10 @@ impl DisplayHead {
 	fn restore(&self, card: &Card) -> Result<()> {
 		card.set_crtc(
 			self.output.crtc,
-			Some(
-				self.front
-					.as_ref()
-					.map_or(self.buffers[self.back ^ 1].1, |front| front.fb),
-			),
+			Some(self.front.as_ref().map_or(
+				self.buffers[(self.back + BUFFER_COUNT - 1) % BUFFER_COUNT].1,
+				|front| front.fb,
+			)),
 			(0, 0),
 			&[self.output.connector],
 			Some(self.output.mode),
@@ -804,11 +801,15 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					if let Some(Some(entry)) = lock_view {
 						callbacks.collect(&entry.surface);
 					}
+					// Release frame callbacks right after submitting the flip so
+					// clients can prepare the next frame while KMS waits for vblank.
+					// Presentation feedback remains gated on the real PageFlip event.
+					callbacks.complete(start.elapsed().as_millis() as u32);
 					head.pending = Some(PendingFlip {
 						feedback: presentation::Feedback::submitted(scene, lock_view),
 						scene_changed: scene.dirty,
 						cursor_changed: head.cursor.dirty,
-						callbacks,
+						callbacks: Default::default(),
 						lock_epoch: app.lock.pending_epoch(),
 					});
 					scene.dirty = false;

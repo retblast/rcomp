@@ -78,7 +78,7 @@ impl DisplayHead {
 			)?;
 			card.page_flip(self.output.crtc, *fb, PageFlipFlags::EVENT, None)?;
 			self.retired = self.front.take();
-			self.back ^= 1;
+			self.back = (self.back + 1) % super::BUFFER_COUNT;
 			return Ok(());
 		}
 		if !sliding {
@@ -185,7 +185,7 @@ impl DisplayHead {
 		}
 		card.page_flip(self.output.crtc, *fb, PageFlipFlags::EVENT, None)?;
 		self.retired = self.front.take();
-		self.back ^= 1;
+		self.back = (self.back + 1) % super::BUFFER_COUNT;
 		Ok(())
 	}
 
@@ -216,7 +216,7 @@ impl DisplayHead {
 			crate::screencopy::copy_region(&pixels, pitch, region, dst, cursor.as_ref())?;
 			return Ok(());
 		}
-		let index = self.back ^ 1;
+		let index = (self.back + super::BUFFER_COUNT - 1) % super::BUFFER_COUNT;
 		let pitch = self.buffers[index].0.pitch() as usize;
 		let map = card.map_dumb_buffer(&mut self.buffers[index].0)?;
 		crate::screencopy::copy_region(map.as_ref(), pitch, region, dst, cursor.as_ref())?;
