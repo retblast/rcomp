@@ -14,6 +14,11 @@ pub struct Overlay {
 	pub origin: (i32, i32),
 }
 
+struct LowerLayer {
+	texture: gpu::Texture,
+	source: Option<gpu::BindGroup>,
+}
+
 pub struct Scanout {
 	pub previews: slide::Cache,
 	panels: panels::Cache,
@@ -28,6 +33,7 @@ pub struct Scanout {
 	preferences: meniscus_core::theme::Preferences,
 	cursor_light: Option<(f64, f64)>,
 	history: region::History,
+	lower: Option<LowerLayer>,
 	tile_images: Vec<Option<region::Region>>,
 	clear: Option<blit::Clear>,
 	pub(crate) stats: bool,
@@ -112,6 +118,7 @@ impl Scanout {
 			preferences: Default::default(),
 			cursor_light: None,
 			history: Default::default(),
+			lower: None,
 			tile_images: Vec::new(),
 			clear: None,
 			stats: std::env::var_os("RCOMP_FRAME_STATS").is_some_and(|v| v != "0" && !v.is_empty()),
@@ -246,6 +253,9 @@ impl Scanout {
 	) -> Result<()> {
 		let size = self.image.size();
 		if refresh {
+			// A lock frame or standalone upload replaces the composed scene.
+			self.lower = None;
+			self.tile_images.clear();
 			self.upload(frame, blit);
 			self.history.add(region::Region::full(size));
 		}
@@ -491,6 +501,49 @@ impl Scanout {
 	pub fn can_import_dmabuf(&self, dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf) -> bool {
 		dmabuf::device_supports(&self.device) && dmabuf::can_import(dmabuf)
 	}
+	fn retain_lower(&mut self, visible: bool) {
+		if !visible {
+			self.lower = None;
+			return;
+		}
+		// Each output owns a fixed-size Scanout. Reuse its texture on full repaints.
+		let lower = self.lower.get_or_insert_with(|| LowerLayer {
+			texture: self.device.create_texture(&gpu::TextureDescriptor {
+				label: Some("KMS lower layers"),
+				size: self.image.size(),
+				mip_level_count: 1,
+				sample_count: 1,
+				dimension: gpu::TextureDimension::D2,
+				format: self.image.format(),
+				usage: Usage::COPY_SRC | Usage::COPY_DST | Usage::TEXTURE_BINDING,
+				view_formats: &[],
+			}),
+			source: None,
+		});
+		let mut encoder = self.device.create_command_encoder(&Default::default());
+		encoder.copy_texture_to_texture(
+			self.image.as_image_copy(),
+			lower.texture.as_image_copy(),
+			self.image.size(),
+		);
+		self.queue.submit([encoder.finish()]);
+	}
+
+	fn restore_tile(&mut self, encoder: &mut gpu::CommandEncoder, rect: region::Region) {
+		self.history.add(rect);
+		if let Some(lower) = &self.lower {
+			let mut src = lower.texture.as_image_copy();
+			let mut dst = self.image.as_image_copy();
+			src.origin = rect.origin();
+			dst.origin = rect.origin();
+			encoder.copy_texture_to_texture(src, dst, rect.size());
+		} else {
+			self.clear
+				.get_or_insert_with(|| blit::Clear::new(&self.device))
+				.draw(encoder, &self.image_view, rect);
+		}
+	}
+
 	pub fn compose_tiles(
 		&mut self,
 		scene: &crate::outputs::Scene,
@@ -507,12 +560,17 @@ impl Scanout {
 		} else {
 			&scene.tiles
 		};
+		let lower_layer = scene
+			.panels
+			.iter()
+			.any(|p| !p.above() && scene.visible_panel(p));
+		let reusable = self.tile_images.len() == tiles.len() && self.lower.is_some() == lower_layer;
 		let changed_panel_rects = self.scoped_panel_rects(scene);
 		let panel_only = !scene.floating
 			&& !scene.has_window_popups()
 			&& scene.changed_tiles.is_empty()
 			&& changed_panel_rects.is_some()
-			&& self.tile_images.len() == tiles.len();
+			&& reusable;
 		if panel_only && let Some(panel_rects) = changed_panel_rects.as_deref() {
 			self.repaint_panels_only(scene, panel_rects);
 			if self.stats {
@@ -520,17 +578,11 @@ impl Scanout {
 			}
 			return;
 		}
-		// A partial clear cannot restore the lower layers behind a tile.
-		let lower_layer = scene
-			.panels
-			.iter()
-			.any(|p| !p.above() && scene.visible_panel(p));
-		let partial = !lower_layer
+		let partial = reusable
 			&& !scene.floating
 			&& !scene.has_window_popups()
 			&& !scene.changed_tiles.is_empty()
 			&& scene.changed_tiles.len() < tiles.len()
-			&& self.tile_images.len() == tiles.len()
 			&& (scene.changed_panels.is_empty() || changed_panel_rects.is_some());
 		// Layout changes invalidate the scene. Tile order is stable between
 		// full repaints, even when keyboard focus moves to another client.
@@ -549,6 +601,7 @@ impl Scanout {
 		}
 		if !partial {
 			self.paint_panels(scene, false, None);
+			self.retain_lower(lower_layer);
 		}
 		let mut uploads = 0;
 		let mut bytes = 0usize;
@@ -568,13 +621,7 @@ impl Scanout {
 			if bounds.right <= bounds.x || bounds.bottom <= bounds.y {
 				continue;
 			}
-			let pending_clear = if partial {
-				let old = self.tile_images[index].take().unwrap_or(bounds);
-				self.history.add(old);
-				Some(old)
-			} else {
-				None
-			};
+			let previous = self.tile_images[index].take();
 			let mut cached_meta: Option<(u32, u32, bool)> = None;
 			let mut cached_direct: Option<std::rc::Rc<crate::direct::Frame>> = None;
 			let mut fallback_frame = None;
@@ -633,6 +680,12 @@ impl Scanout {
 			} else if let Some(frame) = frame {
 				(frame.0, frame.1, None)
 			} else {
+				if partial && let Some(old) = previous {
+					let mut encoder = self.device.create_command_encoder(&Default::default());
+					self.restore_tile(&mut encoder, old);
+					dirty_rects.push(old);
+					self.queue.submit([encoder.finish()]);
+				}
 				continue;
 			};
 			let mut blit = scene
@@ -658,18 +711,20 @@ impl Scanout {
 				bounds.footprint(blit.dst)
 			};
 			self.tile_images[index] = Some(image);
-			if partial {
-				self.history.add(image);
-				dirty_rects.push(pending_clear.map_or(image, |old| old.union(image)));
-			}
 			let mut encoder = self.device.create_command_encoder(&Default::default());
-			if let Some(old) = pending_clear {
-				self.clear
-					.get_or_insert_with(|| blit::Clear::new(&self.device))
-					.draw(&mut encoder, &self.image_view, old);
+			if partial {
+				let dirty = previous.map_or(image, |old| old.union(image));
+				self.restore_tile(&mut encoder, dirty);
+				dirty_rects.push(dirty);
 			}
 			if lower_layer || (scene.floating && uploads > 0) {
-				self.backdrop(&mut encoder, surface, blit, scene.scale.factor());
+				self.backdrop(
+					&mut encoder,
+					surface,
+					blit,
+					scene.scale.factor(),
+					!scene.floating,
+				);
 			}
 			let scaler = self
 				.overlay
@@ -903,7 +958,13 @@ impl Scanout {
 				(px(r.y + r.h) - px(r.y)) as u32,
 			];
 			let mut encoder = self.device.create_command_encoder(&Default::default());
-			self.backdrop(&mut encoder, panel.surface(), blit, scene.scale.factor());
+			self.backdrop(
+				&mut encoder,
+				panel.surface(),
+				blit,
+				scene.scale.factor(),
+				false,
+			);
 			let scaler = self
 				.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
@@ -1028,7 +1089,13 @@ impl Scanout {
 		let mut encoder = self.device.create_command_encoder(&Default::default());
 		// A window-wide overlay hint would blur the terminal text already drawn.
 		if tile.is_none() {
-			self.backdrop(&mut encoder, &sub.surface, blit, scene.scale.factor());
+			self.backdrop(
+				&mut encoder,
+				&sub.surface,
+				blit,
+				scene.scale.factor(),
+				false,
+			);
 		}
 		let scaler = self
 			.overlay
@@ -1103,7 +1170,7 @@ impl Scanout {
 			});
 		blit.origin = [px(base.0 + popup.origin.0), px(base.1 + popup.origin.1)];
 		let mut encoder = self.device.create_command_encoder(&Default::default());
-		self.backdrop(&mut encoder, surface, blit, scene.scale.factor());
+		self.backdrop(&mut encoder, surface, blit, scene.scale.factor(), false);
 		let scaler = self
 			.overlay
 			.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
@@ -1127,7 +1194,40 @@ impl Scanout {
 		}
 		self.queue.submit([encoder.finish()]);
 	}
-	pub fn prune_panels(&mut self, scene: &crate::outputs::Scene) {
-		self.panels.prune(scene);
+	pub fn prune_panels(
+		&mut self,
+		scene: &crate::outputs::Scene,
+		children: &crate::layers::WindowChildren,
+	) {
+		self.panels.prune(scene, children);
 	}
+}
+
+#[test]
+fn test_scanout_restore_tile_reuses_clean_lower_pixels() -> Result<()> {
+	let Ok(mut output) = Scanout::new(4, 2) else {
+		return Ok(());
+	};
+	let tile = region::Region {
+		x: 1,
+		y: 1,
+		right: 4,
+		bottom: 2,
+	};
+	let mut pixels = [0; 32];
+	for value in [42, 87] {
+		let wallpaper = (4, 2, [value, 0, 0, 255].repeat(8));
+		output.upload(Some(&wallpaper), None);
+		output.retain_lower(true);
+		output.upload(None, None);
+		let mut encoder = output.device.create_command_encoder(&Default::default());
+		output.restore_tile(&mut encoder, tile);
+		output.queue.submit([encoder.finish()]);
+		output.render(None, None, &mut pixels, 16, None, false)?;
+		assert_eq!(&pixels[..20], &[0, 0, 0, 255].repeat(5));
+		assert_eq!(&pixels[20..], &wallpaper.2[20..]);
+	}
+	output.retain_lower(false);
+	assert!(output.lower.is_none());
+	Ok(())
 }
