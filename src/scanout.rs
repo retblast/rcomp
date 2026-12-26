@@ -30,7 +30,8 @@ pub struct Scanout {
 	tile_images: Vec<Option<region::Region>>,
 	clear: Option<blit::Clear>,
 	stats: bool,
-	bar_diag_logged: bool,
+	bar_diag_count: u32,
+	bar_diag_last_rev: u64,
 	overlay: Option<blit::Scaler>,
 	underlay: Option<gpu::Texture>,
 	saved: Option<(gpu::Origin3d, gpu::Extent3d)>,
@@ -114,7 +115,8 @@ impl Scanout {
 			tile_images: Vec::new(),
 			clear: None,
 			stats: std::env::var_os("RCOMP_FRAME_STATS").is_some_and(|v| v != "0" && !v.is_empty()),
-			bar_diag_logged: false,
+			bar_diag_count: 0,
+			bar_diag_last_rev: u64::MAX,
 			overlay: None,
 			underlay: None,
 			saved: None,
@@ -740,8 +742,12 @@ impl Scanout {
 				.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
 			if let Some(tex) = &imported {
-				if !self.bar_diag_logged && above && h <= 120 {
-					self.bar_diag_logged = true;
+				if self.bar_diag_count < 3
+					&& panel.revision != self.bar_diag_last_rev
+					&& above && h <= 120
+				{
+					self.bar_diag_count += 1;
+					self.bar_diag_last_rev = panel.revision;
 					let (fmt, modifier, non_zero_alpha) = panel
 						.direct
 						.as_ref()
@@ -756,8 +762,17 @@ impl Scanout {
 						})
 						.unwrap_or_default();
 					eprintln!(
-						"KMS panel_diag {w}x{h} fmt={fmt} mod={modifier:#x} rect={},{},{}x{} blit_origin={:?} blit_dst={:?} blit_clip={:?} opaque={} non_zero_alpha={non_zero_alpha:?}",
-						r.x, r.y, r.w, r.h, blit.origin, blit.dst, blit.clip, blit.opaque
+						"KMS panel_diag #{} rev={} {w}x{h} fmt={fmt} mod={modifier:#x} rect={},{},{}x{} blit_origin={:?} blit_dst={:?} blit_clip={:?} opaque={} non_zero_alpha={non_zero_alpha:?}",
+						self.bar_diag_count,
+						panel.revision,
+						r.x,
+						r.y,
+						r.w,
+						r.h,
+						blit.origin,
+						blit.dst,
+						blit.clip,
+						blit.opaque
 					);
 				}
 				let group = scaler.bind_view(&self.device, &tex.view);

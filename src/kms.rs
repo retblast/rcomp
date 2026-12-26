@@ -101,14 +101,33 @@ impl Card {
 			if info.state() != connector::State::Connected {
 				continue;
 			}
-			let Some(&mode) = info
+			let preferred = info
 				.modes()
 				.iter()
 				.find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-				.or_else(|| info.modes().first())
+				.or_else(|| info.modes().first());
+			let Some(pref) = preferred else {
+				continue;
+			};
+			let pref_size = pref.size();
+			let Some(&mode) = info
+				.modes()
+				.iter()
+				.filter(|m| m.size() == pref_size)
+				.max_by_key(|m| (m.vrefresh(), m.clock()))
 			else {
 				continue;
 			};
+			if mode != *pref {
+				eprintln!(
+					"KMS {} selected {}x{} at {} Hz (preferred was {} Hz)",
+					info,
+					mode.size().0,
+					mode.size().1,
+					mode.vrefresh(),
+					pref.vrefresh()
+				);
+			}
 			let mut choices = Vec::new();
 			for &encoder in info.encoders() {
 				let mask = self.get_encoder(encoder)?.possible_crtcs();
