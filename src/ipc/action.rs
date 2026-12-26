@@ -30,6 +30,11 @@ pub enum Command {
 		serial: u64,
 		workspace: Id,
 	},
+	MoveWindow {
+		window: String,
+		workspace: Id,
+	},
+	FocusMonitor(String),
 	FocusWindow(String),
 	CloseWindow(String),
 	SetColor {
@@ -184,6 +189,26 @@ impl Request {
 				} else {
 					Status::Unavailable
 				}
+			}
+			Command::MoveWindow { window, workspace } => {
+				if !app.strip.ids().any(|id| id == *workspace) {
+					Status::UnknownWorkspace
+				} else if let Some(surface) = app.windows.find(window) {
+					if app.move_surface_to_workspace(surface, *workspace) {
+						Status::Applied
+					} else {
+						Status::Unavailable
+					}
+				} else {
+					Status::UnknownWindow
+				}
+			}
+			Command::FocusMonitor(name) => {
+				let Some(index) = app.scenes.iter().position(|s| s.output.name() == *name) else {
+					return Status::Unavailable;
+				};
+				app.focus_window(app.scenes[index].front_surface());
+				Status::Applied
 			}
 			Command::FocusWorkspace(id) => match app.focus_workspace(*id) {
 				Err(FocusError::Unknown) => Status::UnknownWorkspace,
@@ -400,6 +425,29 @@ fn test_ipc_color_commands_round_trip() -> Result<()> {
 	assert_eq!(
 		serde_json::from_str::<Request>(reload_json)?.command,
 		Command::ReloadColor
+	);
+	Ok(())
+}
+
+#[test]
+fn test_ipc_move_window_and_focus_monitor_round_trip() -> Result<()> {
+	let move_json = r#"{"version":1,"generation":"g","action":101,"move_window":{"window":"win-1","workspace":2}}"#;
+	let parsed_move = serde_json::from_str::<Request>(move_json)?;
+	let reencoded_move = serde_json::to_string(&parsed_move)?;
+	assert_eq!(
+		serde_json::from_str::<Request>(&reencoded_move)?.command,
+		parsed_move.command
+	);
+	let focus_req = Request {
+		version: 1,
+		generation: "g".into(),
+		action: 102,
+		command: Command::FocusMonitor("HDMI-A-1".into()),
+	};
+	let focus_json = serde_json::to_string(&focus_req)?;
+	assert_eq!(
+		serde_json::from_str::<Request>(&focus_json)?.command,
+		focus_req.command
 	);
 	Ok(())
 }

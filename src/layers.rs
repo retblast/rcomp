@@ -23,6 +23,14 @@ use smithay::{
 	},
 };
 
+pub struct Subsurface {
+	pub surface: WlSurface,
+	pub location: (i32, i32),
+	pub frame: Option<(u32, u32, Vec<u8>)>,
+	pub direct: Option<std::rc::Rc<crate::direct::Frame>>,
+	pub revision: u64,
+}
+
 pub struct Panel {
 	pub role: LayerSurface,
 	pub frame: Option<(u32, u32, Vec<u8>)>,
@@ -30,6 +38,7 @@ pub struct Panel {
 	pub revision: u64,
 	pub rect: Rect,
 	pub popups: Vec<popups::Frame>,
+	pub subsurfaces: Vec<Subsurface>,
 	pub state: State,
 	committed: bool,
 	edge: Option<Anchor>,
@@ -37,7 +46,12 @@ pub struct Panel {
 }
 impl Panel {
 	pub fn has_content(&self) -> bool {
-		self.frame.is_some() || self.direct.is_some()
+		self.frame.is_some()
+			|| self.direct.is_some()
+			|| self
+				.subsurfaces
+				.iter()
+				.any(|s| s.frame.is_some() || s.direct.is_some())
 	}
 	fn reservation(&self) -> State {
 		State {
@@ -285,6 +299,102 @@ impl App {
 		self.refresh_pointer();
 		true
 	}
+	pub fn subsurface_commit(&mut self, surface: &WlSurface) -> bool {
+		use smithay::wayland::compositor::{
+			SUBSURFACE_ROLE, SubsurfaceCachedState, get_parent, get_role,
+		};
+		if get_role(surface) != Some(SUBSURFACE_ROLE) {
+			return false;
+		}
+		let mut root = surface.clone();
+		let mut offset = (0i32, 0i32);
+		for _ in 0..16 {
+			let loc = with_states(&root, |s| {
+				s.cached_state
+					.get::<SubsurfaceCachedState>()
+					.current()
+					.location
+			});
+			offset.0 = offset.0.saturating_add(loc.x);
+			offset.1 = offset.1.saturating_add(loc.y);
+			let Some(parent) = get_parent(&root) else {
+				return false;
+			};
+			if get_role(&parent) == Some(SUBSURFACE_ROLE) {
+				root = parent;
+			} else {
+				root = parent;
+				break;
+			}
+		}
+		let Some((scene, panel_index)) = self.scenes.iter_mut().find_map(|s| {
+			s.panels
+				.iter()
+				.position(|p| p.surface() == &root)
+				.map(|i| (s, i))
+		}) else {
+			return false;
+		};
+		let buffer = with_states(surface, |s| {
+			let mut attrs = s.cached_state.get::<SurfaceAttributes>();
+			let current = attrs.current();
+			current.damage.clear();
+			current.buffer.take()
+		});
+		let panel = &mut scene.panels[panel_index];
+		let sub = if let Some(pos) = panel.subsurfaces.iter().position(|s| s.surface == *surface) {
+			&mut panel.subsurfaces[pos]
+		} else {
+			panel.subsurfaces.push(Subsurface {
+				surface: surface.clone(),
+				location: offset,
+				frame: None,
+				direct: None,
+				revision: 0,
+			});
+			match panel.subsurfaces.last_mut() {
+				Some(sub) => sub,
+				None => return true,
+			}
+		};
+		sub.location = offset;
+		match buffer {
+			Some(BufferAssignment::NewBuffer(b)) => {
+				sub.revision = sub.revision.wrapping_add(1);
+				crate::scale::record_format(surface, &b);
+				if let Some(direct) = crate::direct::Frame::attach(&b, false, &sub.direct) {
+					sub.direct = Some(direct);
+					sub.frame = None;
+				} else {
+					sub.direct = None;
+					sub.frame = copy_shm(&b, sub.frame.take());
+					b.release();
+				}
+			}
+			Some(BufferAssignment::Removed) => {
+				sub.direct = None;
+				sub.frame = None;
+			}
+			None => {}
+		}
+		scene.invalidate();
+		true
+	}
+	pub fn remove_subsurface(&mut self, surface: &WlSurface) {
+		for scene in &mut self.scenes {
+			let mut changed = false;
+			for panel in &mut scene.panels {
+				let before = panel.subsurfaces.len();
+				panel.subsurfaces.retain(|s| s.surface != *surface);
+				if panel.subsurfaces.len() != before {
+					changed = true;
+				}
+			}
+			if changed {
+				scene.invalidate();
+			}
+		}
+	}
 	pub fn remove_panel(&mut self, surface: &WlSurface) {
 		self.popups_dismiss(surface);
 		for scene in &mut self.scenes {
@@ -336,6 +446,7 @@ impl WlrLayerShellHandler for App {
 			revision: 0,
 			rect: scene.full_area(),
 			popups: Vec::new(),
+			subsurfaces: Vec::new(),
 			state: State {
 				layer,
 				..Default::default()
