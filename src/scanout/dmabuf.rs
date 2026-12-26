@@ -153,6 +153,13 @@ pub fn import(device: &gpu::Device, dmabuf: &Dmabuf) -> Result<Imported> {
 	})
 }
 
+fn valid_target_layout(width: u32, height: u32, stride: u64) -> bool {
+	crate::direct::valid_size(width, height)
+		&& u64::from(width)
+			.checked_mul(4)
+			.is_some_and(|row| stride >= row && stride.is_multiple_of(4))
+}
+
 /// Imports a linear `Xrgb8888`/`Bgra8Unorm` DRM dumb buffer DMA-BUF as a
 /// GPU-side copy destination so composed frames can skip CPU readback.
 pub fn import_target(
@@ -165,8 +172,8 @@ pub fn import_target(
 	if !device_supports(device) {
 		return Err("Vulkan DMA-BUF import unavailable on this adapter".into());
 	}
-	if !crate::direct::valid_size(width, height) {
-		return Err("invalid scanout target dimensions".into());
+	if !valid_target_layout(width, height, stride) {
+		return Err("invalid scanout target dimensions or stride".into());
 	}
 	let size = gpu::Extent3d {
 		width,
@@ -233,5 +240,14 @@ mod tests {
 			Some((TextureFormat::Rgba8Unorm, true))
 		);
 		assert_eq!(wgpu_format(Fourcc::Nv12), None);
+	}
+
+	#[test]
+	fn test_dmabuf_valid_target_layout() {
+		assert!(valid_target_layout(2560, 1600, 2560 * 4));
+		assert!(valid_target_layout(1920, 1200, 1920 * 4 + 256));
+		assert!(!valid_target_layout(0, 1200, 4));
+		assert!(!valid_target_layout(1920, 1200, 1920 * 4 - 4));
+		assert!(!valid_target_layout(1920, 1200, 1920 * 4 + 2));
 	}
 }

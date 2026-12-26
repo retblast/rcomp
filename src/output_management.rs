@@ -80,7 +80,7 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for App {
 	fn request(
 		_state: &mut Self,
 		_client: &Client,
-		_resource: &ZwlrOutputManagerV1,
+		resource: &ZwlrOutputManagerV1,
 		request: ManagerRequest,
 		_data: &(),
 		_dh: &DisplayHandle,
@@ -90,7 +90,9 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for App {
 			ManagerRequest::CreateConfiguration { id, .. } => {
 				data_init.init(id, ());
 			}
-			ManagerRequest::Stop => {}
+			ManagerRequest::Stop => {
+				resource.finished();
+			}
 			_ => {}
 		}
 	}
