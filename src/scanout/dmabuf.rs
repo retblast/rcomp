@@ -10,6 +10,48 @@ pub struct Imported {
 	pub opaque: bool,
 }
 
+struct CachedEntry {
+	frame: std::rc::Weak<crate::direct::Frame>,
+	imported: Imported,
+	bind_group: gpu::BindGroup,
+}
+
+/// Caches imported Vulkan DMA-BUF textures and bind groups keyed by the live
+/// `Rc<direct::Frame>` allocation so steady-state frames avoid repeated
+/// `dup()`, `vkCreateImage`, `vkAllocateMemory`, and `create_bind_group` calls.
+#[derive(Default)]
+pub struct Cache {
+	entries: Vec<CachedEntry>,
+}
+
+impl Cache {
+	pub fn prune(&mut self) {
+		self.entries.retain(|entry| entry.frame.strong_count() > 0);
+	}
+
+	pub fn get_or_import(
+		&mut self,
+		device: &gpu::Device,
+		frame: &std::rc::Rc<crate::direct::Frame>,
+		make_group: impl FnOnce(&gpu::TextureView) -> gpu::BindGroup,
+	) -> Result<(&Imported, &gpu::BindGroup)> {
+		let weak = std::rc::Rc::downgrade(frame);
+		if let Some(pos) = self.entries.iter().position(|e| e.frame.ptr_eq(&weak)) {
+			let entry = &self.entries[pos];
+			return Ok((&entry.imported, &entry.bind_group));
+		}
+		let imported = import(device, &frame.dma)?;
+		let bind_group = make_group(&imported.view);
+		self.entries.push(CachedEntry {
+			frame: weak,
+			imported,
+			bind_group,
+		});
+		let entry = self.entries.last().ok_or("missing cached DMA-BUF entry")?;
+		Ok((&entry.imported, &entry.bind_group))
+	}
+}
+
 pub fn wgpu_format(code: Fourcc) -> Option<(TextureFormat, bool)> {
 	match code {
 		Fourcc::Argb8888 => Some((TextureFormat::Bgra8Unorm, false)),

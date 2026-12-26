@@ -17,6 +17,7 @@ pub struct Overlay {
 pub struct Scanout {
 	pub previews: slide::Cache,
 	panels: panels::Cache,
+	dmabufs: dmabuf::Cache,
 	pyramid: Option<kawase::Pyramid>,
 	color_pass: color_pass::ColorPass,
 	color_source: crate::color::SourceColorState,
@@ -102,6 +103,7 @@ impl Scanout {
 			scaler: None,
 			previews: Default::default(),
 			panels: Default::default(),
+			dmabufs: Default::default(),
 			pyramid: None,
 			color_pass,
 			color_source: crate::color::SourceColorState::srgb_default(),
@@ -495,6 +497,7 @@ impl Scanout {
 		scene: &crate::outputs::Scene,
 		parked: &mut [crate::outputs::Parked],
 	) {
+		self.dmabufs.prune();
 		let partial = !scene.floating
 			&& !scene.has_window_popups()
 			&& !scene.changed_tiles.is_empty()
@@ -549,12 +552,23 @@ impl Scanout {
 					.draw(&mut encoder, &self.image_view, old);
 				self.queue.submit([encoder.finish()]);
 			}
-			let mut imported_tile: Option<dmabuf::Imported> = None;
+			let mut cached_meta: Option<(u32, u32, bool)> = None;
+			let mut cached_direct: Option<std::rc::Rc<crate::direct::Frame>> = None;
 			let mut fallback_frame = None;
+			let scaler = self
+				.overlay
+				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
 			let frame = if scene.mapped.as_ref() == Some(surface) {
 				if let Some(direct) = scene.direct.as_ref() {
-					match dmabuf::import(&self.device, &direct.dma) {
-						Ok(tex) => imported_tile = Some(tex),
+					match self
+						.dmabufs
+						.get_or_import(&self.device, direct, |v| scaler.bind_view(&self.device, v))
+					{
+						Ok((tex, _)) => {
+							cached_meta =
+								Some((tex.texture.width(), tex.texture.height(), tex.opaque));
+							cached_direct = Some(direct.clone());
+						}
 						Err(err) => {
 							eprintln!("Tile DMA-BUF import failed, falling back to CPU: {err}");
 							fallback_frame = match direct.copy() {
@@ -570,8 +584,12 @@ impl Scanout {
 				fallback_frame.as_ref().or(scene.frame.as_ref())
 			} else if let Some(window) = parked.iter_mut().find(|w| w.surface == *surface) {
 				if let Some(direct) = window.direct.as_ref() {
-					if let Ok(tex) = dmabuf::import(&self.device, &direct.dma) {
-						imported_tile = Some(tex);
+					if let Ok((tex, _)) = self
+						.dmabufs
+						.get_or_import(&self.device, direct, |v| scaler.bind_view(&self.device, v))
+					{
+						cached_meta = Some((tex.texture.width(), tex.texture.height(), tex.opaque));
+						cached_direct = Some(direct.clone());
 					} else {
 						window.frame = match direct.copy() {
 							Ok(frame) => Some(frame),
@@ -587,8 +605,8 @@ impl Scanout {
 			} else {
 				None
 			};
-			let (w, h, opaque_override) = if let Some(tex) = &imported_tile {
-				(tex.texture.width(), tex.texture.height(), Some(tex.opaque))
+			let (w, h, opaque_override) = if let Some((w, h, opaque)) = cached_meta {
+				(w, h, Some(opaque))
 			} else if let Some(frame) = frame {
 				(frame.0, frame.1, None)
 			} else {
@@ -621,18 +639,22 @@ impl Scanout {
 			let scaler = self
 				.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
-			if let Some(tex) = &imported_tile {
-				let group = scaler.bind_view(&self.device, &tex.view);
-				scaler.paint(
-					&mut encoder,
-					&self.queue,
-					&self.image_view,
-					(self.image.width(), self.image.height()),
-					&group,
-					blit,
-				);
-				if self.stats {
-					eprintln!("KMS tile dmabuf_import=1 {w}x{h} upload_bytes=0");
+			if let Some(direct) = &cached_direct {
+				if let Ok((_, group)) = self
+					.dmabufs
+					.get_or_import(&self.device, direct, |v| scaler.bind_view(&self.device, v))
+				{
+					scaler.paint(
+						&mut encoder,
+						&self.queue,
+						&self.image_view,
+						(self.image.width(), self.image.height()),
+						group,
+						blit,
+					);
+					if self.stats {
+						eprintln!("KMS tile dmabuf_import=1 {w}x{h} upload_bytes=0");
+					}
 				}
 			} else if let Some(frame) = frame {
 				uploads += 1;
@@ -684,21 +706,31 @@ impl Scanout {
 					continue;
 				}
 			}
-			let imported = panel.direct.as_ref().and_then(|direct| {
-				match dmabuf::import(&self.device, &direct.dma) {
-					Ok(tex) => Some(tex),
+			let scaler = self
+				.overlay
+				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
+			let mut cached_direct: Option<std::rc::Rc<crate::direct::Frame>> = None;
+			let mut cached_meta: Option<(u32, u32, bool)> = None;
+			if let Some(direct) = panel.direct.as_ref() {
+				match self
+					.dmabufs
+					.get_or_import(&self.device, direct, |v| scaler.bind_view(&self.device, v))
+				{
+					Ok((tex, _)) => {
+						cached_meta = Some((tex.texture.width(), tex.texture.height(), tex.opaque));
+						cached_direct = Some(direct.clone());
+					}
 					Err(err) => {
 						if self.stats {
 							eprintln!("KMS panel DMA-BUF import fallback: {err}");
 						}
-						None
 					}
 				}
-			});
+			}
 			let cpu_frame: Option<(u32, u32, Vec<u8>)>;
-			let (w, h, opaque_override) = if let Some(tex) = &imported {
+			let (w, h, opaque_override) = if let Some((w, h, opaque)) = cached_meta {
 				cpu_frame = None;
-				(tex.texture.width(), tex.texture.height(), Some(tex.opaque))
+				(w, h, Some(opaque))
 			} else if let Some(frame) = panel.frame.as_ref() {
 				cpu_frame = Some(frame.clone());
 				(frame.0, frame.1, None)
@@ -741,26 +773,22 @@ impl Scanout {
 			let scaler = self
 				.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
-			if let Some(tex) = &imported {
+			if let Some(direct) = &cached_direct {
 				if self.bar_diag_count < 3
 					&& panel.revision != self.bar_diag_last_rev
 					&& above && h <= 120
 				{
 					self.bar_diag_count += 1;
 					self.bar_diag_last_rev = panel.revision;
-					let (fmt, modifier, non_zero_alpha) = panel
-						.direct
-						.as_ref()
-						.map(|d| {
-							use smithay::backend::allocator::Buffer as _;
-							let fmt = format!("{:?}", d.dma.format().code);
-							let modifier = u64::from(d.dma.format().modifier);
-							let nz = d.copy().ok().map(|(_, _, px)| {
-								px.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count()
-							});
-							(fmt, modifier, nz)
-						})
-						.unwrap_or_default();
+					let (fmt, modifier, non_zero_alpha) = {
+						use smithay::backend::allocator::Buffer as _;
+						let fmt = format!("{:?}", direct.dma.format().code);
+						let modifier = u64::from(direct.dma.format().modifier);
+						let nz = direct.copy().ok().map(|(_, _, px)| {
+							px.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count()
+						});
+						(fmt, modifier, nz)
+					};
 					eprintln!(
 						"KMS panel_diag #{} rev={} {w}x{h} fmt={fmt} mod={modifier:#x} rect={},{},{}x{} blit_origin={:?} blit_dst={:?} blit_clip={:?} opaque={} non_zero_alpha={non_zero_alpha:?}",
 						self.bar_diag_count,
@@ -775,17 +803,21 @@ impl Scanout {
 						blit.opaque
 					);
 				}
-				let group = scaler.bind_view(&self.device, &tex.view);
-				scaler.paint(
-					&mut encoder,
-					&self.queue,
-					&self.image_view,
-					(self.image.width(), self.image.height()),
-					&group,
-					blit,
-				);
-				if self.stats {
-					eprintln!("KMS panel dmabuf_import=1 {w}x{h} upload_bytes=0");
+				if let Ok((_, group)) = self
+					.dmabufs
+					.get_or_import(&self.device, direct, |v| scaler.bind_view(&self.device, v))
+				{
+					scaler.paint(
+						&mut encoder,
+						&self.queue,
+						&self.image_view,
+						(self.image.width(), self.image.height()),
+						group,
+						blit,
+					);
+					if self.stats {
+						eprintln!("KMS panel dmabuf_import=1 {w}x{h} upload_bytes=0");
+					}
 				}
 			} else if let Some(frame) = &cpu_frame {
 				let source = panels::Source {
