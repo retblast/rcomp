@@ -383,7 +383,9 @@ impl Scanout {
 				encoder.copy_texture_to_texture(backup, region, rect);
 			}
 			self.queue.submit([encoder.finish()]);
-			let _ = self.device.poll(gpu::PollType::wait_indefinitely());
+			// Avoid blocking the single compositor thread on GPU completion;
+			// i915/xe implicit DMA-BUF fencing serializes scanout on page_flip.
+			let _ = self.device.poll(gpu::PollType::Poll);
 			if self.stats {
 				eprintln!(
 					"KMS present=dmabuf_copy readback_bytes=0 rect={}x{}",
