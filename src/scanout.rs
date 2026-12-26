@@ -807,6 +807,10 @@ impl Scanout {
 				}
 			}
 			self.queue.submit([encoder.finish()]);
+			// Composite child subsurfaces (e.g. Meniscus/GPUI overlay layer) above the panel base.
+			for sub in &panel.subsurfaces {
+				self.paint_subsurface(scene, sub, (panel.rect.x, panel.rect.y));
+			}
 			// Popups draw right after their panel. They are not clipped to it.
 			for popup in crate::layers::popups::placed(panel.surface(), &panel.popups, (0, 0))
 				.iter()
@@ -815,6 +819,105 @@ impl Scanout {
 				self.paint_popup(scene, popup, (panel.rect.x, panel.rect.y));
 			}
 		}
+	}
+	fn paint_subsurface(
+		&mut self,
+		scene: &crate::outputs::Scene,
+		sub: &crate::layers::Subsurface,
+		base: (i32, i32),
+	) {
+		let px = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
+		let scaler = self
+			.overlay
+			.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
+		let mut cached_direct: Option<std::rc::Rc<crate::direct::Frame>> = None;
+		let mut cached_meta: Option<(u32, u32, bool)> = None;
+		if let Some(direct) = sub.direct.as_ref()
+			&& let Ok((tex, _)) = self
+				.dmabufs
+				.get_or_import(&self.device, direct, |v| scaler.bind_view(&self.device, v))
+		{
+			cached_meta = Some((tex.texture.width(), tex.texture.height(), tex.opaque));
+			cached_direct = Some(direct.clone());
+		}
+		let cpu_frame: Option<(u32, u32, Vec<u8>)>;
+		let (w, h, opaque_override) = if let Some((w, h, opaque)) = cached_meta {
+			cpu_frame = None;
+			(w, h, Some(opaque))
+		} else if let Some(frame) = sub.frame.as_ref() {
+			cpu_frame = Some(frame.clone());
+			(frame.0, frame.1, None)
+		} else if let Some(direct) = sub.direct.as_ref() {
+			match direct.copy() {
+				Ok(frame) => {
+					let (w, h) = (frame.0, frame.1);
+					cpu_frame = Some(frame);
+					(w, h, None)
+				}
+				Err(err) => {
+					eprintln!("KMS subsurface DMA-BUF copy failed: {err}");
+					return;
+				}
+			}
+		} else {
+			return;
+		};
+		let mut blit = scene
+			.surface_blit(&sub.surface, w, h)
+			.unwrap_or(crate::scale::Blit {
+				opaque: false,
+				src: [0., 0., w as f32, h as f32],
+				dst: [w, h],
+				origin: [0, 0],
+				clip: [w, h],
+			});
+		if let Some(opaque) = opaque_override {
+			blit.opaque = opaque;
+		}
+		blit.origin = [px(base.0 + sub.location.0), px(base.1 + sub.location.1)];
+		let mut encoder = self.device.create_command_encoder(&Default::default());
+		self.backdrop(&mut encoder, &sub.surface, blit, scene.scale.factor());
+		let scaler = self
+			.overlay
+			.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
+		if let Some(direct) = &cached_direct {
+			if let Ok((_, group)) = self
+				.dmabufs
+				.get_or_import(&self.device, direct, |v| scaler.bind_view(&self.device, v))
+			{
+				scaler.paint(
+					&mut encoder,
+					&self.queue,
+					&self.image_view,
+					(self.image.width(), self.image.height()),
+					group,
+					blit,
+				);
+				if self.stats {
+					eprintln!("KMS subsurface dmabuf_import=1 {w}x{h} upload_bytes=0");
+				}
+			}
+		} else if let Some(frame) = &cpu_frame {
+			let source = panels::Source {
+				surface: &sub.surface,
+				frame,
+				revision: sub.revision,
+			};
+			if let Some(group) =
+				self.panels
+					.texture(source, scaler, &self.device, &self.queue, self.stats)
+			{
+				scaler.paint(
+					&mut encoder,
+					&self.queue,
+					&self.image_view,
+					(self.image.width(), self.image.height()),
+					&group,
+					blit,
+				);
+			}
+		}
+		self.queue.submit([encoder.finish()]);
 	}
 	/// Toplevel popups draw above every window and below the upper panels.
 	/// They are not clipped to the parent tile.

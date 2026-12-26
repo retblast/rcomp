@@ -164,10 +164,15 @@ impl CompositorHandler for App {
 	fn destroyed(&mut self, surface: &WlSurface) {
 		self.lock_forget(surface);
 		self.popup_forget(surface);
+		self.remove_subsurface(surface);
 		self.remove_panel(surface);
 	}
 	fn commit(&mut self, surface: &WlSurface) {
-		if self.lock_commit(surface) || self.popup_commit(surface) || self.panel_commit(surface) {
+		if self.lock_commit(surface)
+			|| self.popup_commit(surface)
+			|| self.panel_commit(surface)
+			|| self.subsurface_commit(surface)
+		{
 			return;
 		}
 		let changed = self.standalone && crate::tiling::minimum_changed(surface);
