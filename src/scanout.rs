@@ -813,7 +813,7 @@ impl Scanout {
 			if bounds.right <= bounds.x || bounds.bottom <= bounds.y {
 				return None;
 			}
-			// Only clear a panel region directly when no tile lies behind it.
+			// Restoring the lower layers would erase any tile behind the panel.
 			let hits_tile = self
 				.tile_images
 				.iter()
@@ -822,19 +822,22 @@ impl Scanout {
 			if hits_tile {
 				return None;
 			}
-			// Also ensure no other panel (lower or upper) overlaps this rect,
-			// so clearing to black and repainting cannot clobber neighboring layers.
+			// The saved lower image covers lower panels. Overlapping upper
+			// panels still require a full repaint.
 			let hits_other_panel = scene.panels.iter().any(|other| {
-				other.surface() != surface && scene.visible_panel(other) && {
-					let or = other.rect;
-					let ob = region::Region {
-						x: px(or.x).max(0) as u32,
-						y: px(or.y).max(0) as u32,
-						right: (px(or.x + or.w).max(0) as u32).min(img_w),
-						bottom: (px(or.y + or.h).max(0) as u32).min(img_h),
-					};
-					ob.intersects(bounds)
-				}
+				other.surface() != surface
+					&& scene.visible_panel(other)
+					&& (other.above() || self.lower.is_none())
+					&& {
+						let or = other.rect;
+						let ob = region::Region {
+							x: px(or.x).max(0) as u32,
+							y: px(or.y).max(0) as u32,
+							right: (px(or.x + or.w).max(0) as u32).min(img_w),
+							bottom: (px(or.y + or.h).max(0) as u32).min(img_h),
+						};
+						ob.intersects(bounds)
+					}
 			});
 			if hits_other_panel {
 				return None;
@@ -855,12 +858,8 @@ impl Scanout {
 		panel_rects: &[region::Region],
 	) {
 		let mut encoder = self.device.create_command_encoder(&Default::default());
-		let clear = self
-			.clear
-			.get_or_insert_with(|| blit::Clear::new(&self.device));
 		for &rect in panel_rects {
-			clear.draw(&mut encoder, &self.image_view, rect);
-			self.history.add(rect);
+			self.restore_tile(&mut encoder, rect);
 		}
 		self.queue.submit([encoder.finish()]);
 		self.paint_panels(scene, true, Some(panel_rects));
@@ -1229,5 +1228,32 @@ fn test_scanout_restore_tile_reuses_clean_lower_pixels() -> Result<()> {
 	}
 	output.retain_lower(false);
 	assert!(output.lower.is_none());
+	Ok(())
+}
+
+#[test]
+fn test_scanout_repaint_panels_only_restores_lower_pixels() -> Result<()> {
+	use smithay::reexports::wayland_server::Display;
+
+	let Ok(mut output) = Scanout::new(4, 2) else {
+		return Ok(());
+	};
+	let display = Display::<crate::server::App>::new()?;
+	let scene = crate::outputs::Scene::new(&display.handle(), "test");
+	let wallpaper = (4, 2, [42, 0, 0, 255].repeat(8));
+	let dirty = region::Region {
+		x: 1,
+		y: 1,
+		right: 4,
+		bottom: 2,
+	};
+	output.upload(Some(&wallpaper), None);
+	output.retain_lower(true);
+	output.upload(None, None);
+	output.repaint_panels_only(&scene, &[dirty]);
+	let mut pixels = [0; 32];
+	output.render(None, None, &mut pixels, 16, None, false)?;
+	assert_eq!(&pixels[..20], &[0, 0, 0, 255].repeat(5));
+	assert_eq!(&pixels[20..], &wallpaper.2[20..]);
 	Ok(())
 }

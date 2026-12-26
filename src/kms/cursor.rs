@@ -34,20 +34,36 @@ const ARROW: [&[u8]; 23] = [
 	b"_________##",
 ];
 
+// Coordinates are measured from pixel edges. Interpolate premultiplied BGRA
+// at pixel centers so transparent edges keep their original coverage.
+fn sample(x: f64, y: f64, pixel: impl Fn(usize, usize) -> [u8; 4]) -> [u8; 4] {
+	let (x, y) = ((x - 0.5).max(0.), (y - 0.5).max(0.));
+	let (i, j) = (x as usize, y as usize);
+	let a = pixel(i, j);
+	let b = pixel(i + 1, j);
+	let c = pixel(i, j + 1);
+	let d = pixel(i + 1, j + 1);
+	let mix = |a: u8, b: u8| f64::from(a) + (f64::from(b) - f64::from(a)) * x.fract();
+	std::array::from_fn(|k| {
+		let top = mix(a[k], b[k]);
+		(top + (mix(c[k], d[k]) - top) * y.fract()).round() as u8
+	})
+}
+
 fn draw(data: &mut [u8], pitch: usize, size: usize) {
 	data.fill(0);
+	let coord = |n: usize| (n as f64 + 0.5) * 24. / size as f64;
 	for y in 0..size {
-		let Some(row) = ARROW.get(y * 24 / size) else {
-			break;
-		};
 		for x in 0..size {
-			let pixel: u32 = match row.get(x * 24 / size) {
-				Some(b'#') => 0xff202020,
-				Some(b'.') => 0xffffffff,
-				_ => continue,
-			};
+			let pixel = sample(coord(x), coord(y), |x, y| {
+				match ARROW.get(y).and_then(|row| row.get(x)) {
+					Some(b'#') => 0xff202020u32.to_ne_bytes(),
+					Some(b'.') => [255; 4],
+					_ => [0; 4],
+				}
+			});
 			let offset = y * pitch + x * 4;
-			data[offset..offset + 4].copy_from_slice(&pixel.to_ne_bytes());
+			data[offset..offset + 4].copy_from_slice(&pixel);
 		}
 	}
 }
@@ -86,7 +102,7 @@ impl Cursor {
 		let mut pixels = vec![0; SIDE * SIDE * 4];
 		let origin = if let Some(image) = &self.image {
 			draw_client(&mut pixels, SIDE * 4, image, scale);
-			let offset = |n: i32| (f64::from(n) * scale).round() as i32;
+			let offset = |n: f64| (n * scale).round() as i32;
 			(
 				x.saturating_sub(offset(image.hotspot.0)),
 				y.saturating_sub(offset(image.hotspot.1)),
@@ -148,8 +164,8 @@ impl Cursor {
 		let changed = self.image.as_ref() != image;
 		let hotspot = image.map_or((0, 0), |i| {
 			(
-				(f64::from(i.hotspot.0) * scale).round() as i32,
-				(f64::from(i.hotspot.1) * scale).round() as i32,
+				(i.hotspot.0 * scale).round() as i32,
+				(i.hotspot.1 * scale).round() as i32,
 			)
 		});
 		if !self.failed
@@ -258,12 +274,13 @@ fn test_cursor_fractional_arrow_and_padding() {
 	let mut data = vec![1; SIDE * 260];
 	draw(&mut data, 260, 40);
 	assert_eq!(&data[..4], &0xff202020u32.to_ne_bytes());
-	assert_eq!(&data[5 * 260 + 8..5 * 260 + 12], &[255; 4]);
+	assert_eq!(&data[7 * 260 + 12..7 * 260 + 16], &[255; 4]);
+	assert!((1..255).contains(&data[7]));
 	assert!(
 		data.as_chunks::<260>()
 			.0
 			.iter()
-			.all(|row| row[100..].iter().all(|b| *b == 0))
+			.all(|row| row[104..].iter().all(|b| *b == 0))
 	);
 	assert!(data[39 * 260..].iter().all(|b| *b == 0));
 }
@@ -271,7 +288,7 @@ fn test_cursor_fractional_arrow_and_padding() {
 fn draw_client(data: &mut [u8], pitch: usize, image: &Image, scale: f64) {
 	data.fill(0);
 	let src = &image.bitmap;
-	let physical = |logical: i32| (f64::from(logical) * scale).round().max(1.);
+	let physical = |logical: f64| (logical * scale).round().max(1.);
 	let width = physical(image.destination.w);
 	let height = physical(image.destination.h);
 	let area = smithay::utils::Size::<f64, smithay::utils::Buffer>::from((
@@ -279,6 +296,22 @@ fn draw_client(data: &mut [u8], pitch: usize, image: &Image, scale: f64) {
 		src.height as f64,
 	))
 	.to_logical(f64::from(image.scale), image.transform);
+	// Clamp both filter taps to the transformed viewport, including atlas crops.
+	let buffer = |point: smithay::utils::Point<f64, smithay::utils::Logical>| {
+		point.to_buffer(f64::from(image.scale), image.transform, &area)
+	};
+	let a = buffer(image.source.loc);
+	let b = buffer(image.source.loc + image.source.size.to_point());
+	let bounds = |a: f64, b: f64, limit: usize| {
+		let first = (a.min(b) as usize).min(limit - 1);
+		let end = (a.max(b).ceil() as usize).clamp(first + 1, limit);
+		(first, end - 1)
+	};
+	let (left, right) = bounds(a.x, b.x, src.width);
+	let (top, bottom) = bounds(a.y, b.y, src.height);
+	let pixels = src.pixels.as_chunks::<4>().0;
+	let pixel =
+		|x: usize, y: usize| pixels[y.clamp(top, bottom) * src.width + x.clamp(left, right)];
 	// Sample the full destination before clipping it to the KMS plane.
 	let step_x = image.source.size.w / width;
 	let step_y = image.source.size.h / height;
@@ -286,16 +319,9 @@ fn draw_client(data: &mut [u8], pitch: usize, image: &Image, scale: f64) {
 		let sy = image.source.loc.y + (y as f64 + 0.5) * step_y;
 		for x in 0..(width as usize).min(SIDE) {
 			let sx = image.source.loc.x + (x as f64 + 0.5) * step_x;
-			let point = smithay::utils::Point::from((sx, sy)).to_buffer(
-				f64::from(image.scale),
-				image.transform,
-				&area,
-			);
-			let row = (point.y as usize).min(src.height - 1);
-			let column = (point.x as usize).min(src.width - 1);
-			let start = (row * src.width + column) * 4;
+			let point = buffer((sx, sy).into());
 			let dst = y * pitch + x * 4;
-			data[dst..dst + 4].copy_from_slice(&src.pixels[start..start + 4]);
+			data[dst..dst + 4].copy_from_slice(&sample(point.x, point.y, pixel));
 		}
 	}
 }
@@ -315,8 +341,8 @@ fn test_cursor_client_scale_alpha_and_stride() {
 		scale: 2,
 		transform: smithay::utils::Transform::Normal,
 		source: smithay::utils::Rectangle::from_size((2., 1.).into()),
-		destination: (2, 1).into(),
-		hotspot: (1, 0),
+		destination: (2., 1.).into(),
+		hotspot: (1., 0.),
 	};
 	let mut data = vec![255; 260 * SIDE];
 	draw_client(&mut data, 260, &image, 2.);
@@ -324,8 +350,12 @@ fn test_cursor_client_scale_alpha_and_stride() {
 	assert_eq!(&data[272..276], &0xff010203u32.to_ne_bytes());
 	assert!(data[276..].iter().all(|v| *v == 0));
 	draw_client(&mut data, 260, &image, 1.);
-	assert_eq!(&data[4..8], &0xff010203u32.to_ne_bytes());
+	assert_eq!(&data[..4], &0x40182028u32.to_ne_bytes());
+	assert_eq!(&data[4..8], &0x80010102u32.to_ne_bytes());
 	assert!(data[8..].iter().all(|v| *v == 0));
+	draw_client(&mut data, 260, &image, 1.5);
+	assert_eq!(&data[..4], &0x6b283543u32.to_ne_bytes());
+	assert_eq!(&data[4..8], &[0; 4]);
 }
 
 #[test]
@@ -340,8 +370,8 @@ fn test_cursor_rotated_viewport_crop_and_plane_clip() {
 		scale: 1,
 		transform: Transform::_90,
 		source: Rectangle::new((0., 1.).into(), (2., 2.).into()),
-		destination: (2, 2).into(),
-		hotspot: (0, 0),
+		destination: (2., 2.).into(),
+		hotspot: (0., 0.),
 	};
 	let mut data = vec![0; SIDE * SIDE * 4];
 	draw_client(&mut data, SIDE * 4, &image, 1.);
@@ -349,7 +379,8 @@ fn test_cursor_rotated_viewport_crop_and_plane_clip() {
 		[data[0], data[4], data[SIDE * 4], data[SIDE * 4 + 4]],
 		[2, 5, 1, 4]
 	);
-	image.destination = (128, 2).into();
+	image.destination = (128., 2.).into();
 	draw_client(&mut data, SIDE * 4, &image, 1.);
-	assert_eq!(data[(SIDE - 1) * 4], 2);
+	// The last visible pixel is just short of halfway between 2 and 5.
+	assert_eq!(data[(SIDE - 1) * 4], 3);
 }

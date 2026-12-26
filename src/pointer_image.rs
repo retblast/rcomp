@@ -1,7 +1,8 @@
 //! Cache small cursor images on their surface, including commits before set_cursor.
+use crate::scale::Scale;
 use smithay::{
 	backend::allocator::Buffer as _,
-	input::pointer::{CursorImageStatus, CursorImageSurfaceData},
+	input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
 	reexports::wayland_server::{
 		Resource,
 		protocol::{wl_buffer::WlBuffer, wl_shm::Format, wl_surface::WlSurface},
@@ -72,8 +73,8 @@ pub struct Image {
 	pub scale: i32,
 	pub transform: Transform,
 	pub source: Rectangle<f64, Logical>,
-	pub destination: Size<i32, Logical>,
-	pub hotspot: (i32, i32),
+	pub destination: Size<f64, Logical>,
+	pub hotspot: (f64, f64),
 }
 impl PartialEq for Image {
 	fn eq(&self, other: &Self) -> bool {
@@ -90,14 +91,14 @@ pub struct Pointer {
 	pub image: Option<Image>,
 }
 impl Pointer {
-	pub fn new(status: &CursorImageStatus, position: (f64, f64)) -> Self {
+	pub fn new(status: &CursorImageStatus, position: (f64, f64), output: Scale) -> Self {
 		let mut pointer = Self {
 			position: Some(position),
 			image: None,
 		};
 		match status {
 			CursorImageStatus::Hidden => pointer.position = None,
-			CursorImageStatus::Named(icon) => pointer.image = named_image(*icon),
+			CursorImageStatus::Named(icon) => pointer.image = named_image(*icon, output),
 			CursorImageStatus::Surface(surface) if surface.is_alive() => {
 				pointer.image = with_states(surface, |s| {
 					let bitmap = s.data_map.get::<Cache>()?.borrow().clone()?;
@@ -129,8 +130,8 @@ impl Pointer {
 						source: viewport
 							.src
 							.unwrap_or_else(|| Rectangle::from_size(size.to_f64())),
-						destination: viewport.size().unwrap_or(size),
-						hotspot: hotspot.into(),
+						destination: viewport.size().unwrap_or(size).to_f64(),
+						hotspot: hotspot.to_f64().into(),
 					})
 				});
 			}
@@ -140,29 +141,36 @@ impl Pointer {
 	}
 }
 
-fn named_image(icon: smithay::input::pointer::CursorIcon) -> Option<Image> {
+fn named_image(icon: CursorIcon, output: Scale) -> Option<Image> {
 	use std::collections::HashMap;
 	thread_local! {
-		static CACHE: RefCell<HashMap<smithay::input::pointer::CursorIcon, Option<Image>>> =
+		static CACHE: RefCell<HashMap<(CursorIcon, u32), Option<Image>>> =
 			RefCell::new(HashMap::new());
 	}
 	CACHE.with(|cache| {
 		let mut cache = cache.borrow_mut();
-		if let Some(entry) = cache.get(&icon) {
+		let key = (icon, output.0);
+		if let Some(entry) = cache.get(&key) {
 			return entry.clone();
 		}
-		let loaded = load_named_cursor(icon);
-		cache.insert(icon, loaded.clone());
+		let loaded = load_named_cursor(icon, output);
+		cache.insert(key, loaded.clone());
 		loaded
 	})
 }
 
-fn load_named_cursor(icon: smithay::input::pointer::CursorIcon) -> Option<Image> {
-	let target_size = std::env::var("XCURSOR_SIZE")
+// Prefer downsampling a larger variant over enlarging a low-resolution one.
+fn cursor_rank(nominal: u32, target: u32) -> (bool, u32) {
+	(nominal < target, nominal.abs_diff(target))
+}
+
+fn load_named_cursor(icon: CursorIcon, output: Scale) -> Option<Image> {
+	let logical_size = std::env::var("XCURSOR_SIZE")
 		.ok()
 		.and_then(|s| s.parse::<u32>().ok())
 		.filter(|s| *s > 0)
 		.unwrap_or(24);
+	let target_size = (f64::from(logical_size) * output.factor()).round() as u32;
 	let env_theme = std::env::var("XCURSOR_THEME")
 		.ok()
 		.filter(|s| !s.is_empty());
@@ -194,7 +202,8 @@ fn load_named_cursor(icon: smithay::input::pointer::CursorIcon) -> Option<Image>
 			};
 			let Some(best) = images
 				.into_iter()
-				.min_by_key(|img| (img.size.abs_diff(target_size), img.delay))
+				.filter(|img| img.size > 0)
+				.min_by_key(|img| (cursor_rank(img.size, target_size), img.delay))
 			else {
 				continue;
 			};
@@ -215,18 +224,33 @@ fn load_named_cursor(icon: smithay::input::pointer::CursorIcon) -> Option<Image>
 				height: h,
 				pixels,
 			});
-			let size = Size::<i32, Logical>::from((best.width as i32, best.height as i32));
+			// The bitmap may include padding beyond its nominal XCursor size.
+			let logical = |n: u32| f64::from(n) * f64::from(logical_size) / f64::from(best.size);
 			return Some(Image {
 				bitmap,
 				scale: 1,
 				transform: Transform::Normal,
-				source: Rectangle::from_size(size.to_f64()),
-				destination: size,
-				hotspot: (best.xhot as i32, best.yhot as i32),
+				source: Rectangle::from_size(
+					(f64::from(best.width), f64::from(best.height)).into(),
+				),
+				destination: (logical(best.width), logical(best.height)).into(),
+				hotspot: (logical(best.xhot), logical(best.yhot)),
 			});
 		}
 	}
 	None
+}
+
+#[test]
+fn test_pointer_image_cursor_rank_fractional_output() {
+	let select = |target| {
+		[24, 32, 48]
+			.into_iter()
+			.min_by_key(|&size| cursor_rank(size, target))
+	};
+	assert_eq!(select(24), Some(24));
+	assert_eq!(select(36), Some(48));
+	assert_eq!(select(60), Some(48));
 }
 
 // Cursor commits do not flip the desktop. Wake the event loop only while the
