@@ -680,8 +680,13 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		if app.logout_requested {
 			return Ok(());
 		}
-		if active {
-			let pointer = crate::pointer_image::Pointer::new(&app.cursor, app.pointer_position());
+		if active && !heads.is_empty() {
+			let position = app.pointer_position();
+			let pointer = crate::pointer_image::Pointer::new(
+				&app.cursor,
+				position,
+				app.at_x(position.0).scale,
+			);
 			for (head, scene) in heads.iter_mut().zip(&app.scenes) {
 				if !head.asleep
 					&& head
