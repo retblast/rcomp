@@ -369,7 +369,9 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 			lock: crate::lock::Lock::new(&dh, standalone),
 			screencopy: Default::default(),
 			idle: crate::idle::Idle::new(&dh, standalone),
-			output_management: crate::output_management::OutputManagementState::new(&dh, standalone),
+			output_management: crate::output_management::OutputManagementState::new(
+				&dh, standalone,
+			),
 			output_power: crate::output_power::OutputPowerState::new(&dh, standalone),
 			pending_color_info: Vec::new(),
 			relay: None,

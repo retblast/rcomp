@@ -432,6 +432,9 @@ impl Scanout {
 }
 
 impl Scanout {
+	pub fn can_import_dmabuf(&self, dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf) -> bool {
+		dmabuf::device_supports(&self.device) && dmabuf::can_import(dmabuf)
+	}
 	pub fn compose_tiles(
 		&mut self,
 		scene: &crate::outputs::Scene,
@@ -490,11 +493,24 @@ impl Scanout {
 				self.queue.submit([encoder.finish()]);
 			}
 			let mut imported_tile: Option<dmabuf::Imported> = None;
+			let mut fallback_frame = None;
 			let frame = if scene.mapped.as_ref() == Some(surface) {
 				if let Some(direct) = scene.direct.as_ref() {
-					imported_tile = dmabuf::import(&self.device, &direct.dma).ok();
+					match dmabuf::import(&self.device, &direct.dma) {
+						Ok(tex) => imported_tile = Some(tex),
+						Err(err) => {
+							eprintln!("Tile DMA-BUF import failed, falling back to CPU: {err}");
+							fallback_frame = match direct.copy() {
+								Ok(frame) => Some(frame),
+								Err(copy_err) => {
+									eprintln!("Tile DMA-BUF read failed: {copy_err}");
+									None
+								}
+							};
+						}
+					}
 				}
-				scene.frame.as_ref()
+				fallback_frame.as_ref().or(scene.frame.as_ref())
 			} else if let Some(window) = parked.iter_mut().find(|w| w.surface == *surface) {
 				if let Some(direct) = window.direct.as_ref() {
 					if let Ok(tex) = dmabuf::import(&self.device, &direct.dma) {

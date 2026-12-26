@@ -170,7 +170,12 @@ fn load_named_cursor(icon: smithay::input::pointer::CursorIcon) -> Option<Image>
 	if let Some(name) = env_theme.as_deref() {
 		themes.push(name);
 	}
-	for fallback in ["default", "Adwaita", "breeze_cursors", "Bibata-Modern-Classic"] {
+	for fallback in [
+		"default",
+		"Adwaita",
+		"breeze_cursors",
+		"Bibata-Modern-Classic",
+	] {
 		if !themes.contains(&fallback) {
 			themes.push(fallback);
 		}
@@ -187,12 +192,16 @@ fn load_named_cursor(icon: smithay::input::pointer::CursorIcon) -> Option<Image>
 			let Some(images) = xcursor::parser::parse_xcursor(&bytes) else {
 				continue;
 			};
-			let Some(best) = images.into_iter().min_by_key(|img| {
-				(img.size.abs_diff(target_size), img.delay)
-			}) else {
+			let Some(best) = images
+				.into_iter()
+				.min_by_key(|img| (img.size.abs_diff(target_size), img.delay))
+			else {
 				continue;
 			};
-			if best.width == 0 || best.height == 0 || best.pixels_rgba.len() < (best.width * best.height * 4) as usize {
+			if best.width == 0
+				|| best.height == 0
+				|| best.pixels_rgba.len() < (best.width * best.height * 4) as usize
+			{
 				continue;
 			}
 			// Convert RGBA (xcursor) to ARGB/BGRA little-endian expected by DRM/KMS cursor plane.

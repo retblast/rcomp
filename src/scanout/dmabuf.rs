@@ -20,6 +20,12 @@ pub fn wgpu_format(code: Fourcc) -> Option<(TextureFormat, bool)> {
 	}
 }
 
+pub fn device_supports(device: &gpu::Device) -> bool {
+	device
+		.features()
+		.contains(gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
+}
+
 pub fn can_import(dmabuf: &Dmabuf) -> bool {
 	!dmabuf.y_inverted()
 		&& dmabuf.num_planes() == 1
