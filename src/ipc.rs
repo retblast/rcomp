@@ -38,6 +38,8 @@ struct Window {
 	#[serde(flatten)]
 	metadata: std::rc::Rc<crate::windows::Metadata>,
 	workspace: Id,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	output: Option<String>,
 	focused: bool,
 	visible: bool,
 }
@@ -85,16 +87,16 @@ impl State {
 		let focused = keyboard.and_then(|k| k.current_focus());
 		let mut owners = std::collections::HashMap::new();
 		for w in &app.parked {
-			owners.insert(&w.surface, (w.workspace, false));
+			owners.insert(&w.surface, (w.workspace, false, None));
 		}
 		for (i, s) in app.scenes.iter().enumerate() {
-			let placement = (app.strip.at(i), i < connected);
+			let placement = (app.strip.at(i), i < connected, Some(s.output.name()));
 			for surface in s
 				.mapped
 				.iter()
 				.chain(s.tiles.iter().map(|(surface, _)| surface))
 			{
-				owners.insert(surface, placement);
+				owners.insert(surface, placement.clone());
 			}
 		}
 		let windows = app
@@ -103,12 +105,13 @@ impl State {
 			.iter()
 			.filter_map(|top| {
 				let surface = top.wl_surface();
-				let (workspace, visible) = *owners.get(surface)?;
+				let (workspace, visible, output) = owners.get(surface)?.clone();
 				let metadata = app.windows.get(surface)?;
 				*counts.entry(workspace).or_insert(0) += 1;
 				Some(Window {
 					metadata,
 					workspace,
+					output,
 					focused: focused.as_ref() == Some(surface),
 					visible,
 				})

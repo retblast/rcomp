@@ -265,6 +265,49 @@ impl App {
 		}
 		true
 	}
+	pub fn move_surface_to_workspace(
+		&mut self,
+		surface: WlSurface,
+		target: crate::workspace::Id,
+	) -> bool {
+		if let Some(window) = self.parked.iter_mut().find(|w| w.surface == surface) {
+			if window.workspace == target {
+				return true;
+			}
+			window.workspace = target;
+			self.swipe.cancel();
+			self.restore_windows();
+			self.compact_strip();
+			self.configure_windows();
+			self.refresh_pointer();
+			return true;
+		}
+		let Some(index) = self
+			.scenes
+			.iter()
+			.position(|scene| scene.contains(&surface))
+		else {
+			return false;
+		};
+		if self.strip.at(index) == target {
+			return true;
+		}
+		if let Some(window) = self.scenes[index].park(target) {
+			self.parked.push(window);
+			self.scenes[index].invalidate();
+		} else {
+			return false;
+		}
+		self.swipe.cancel();
+		self.restore_windows();
+		self.compact_strip();
+		self.configure_windows();
+		self.refresh_pointer();
+		if self.window_focus().as_ref() == Some(&surface) {
+			self.focus_window(self.scenes[index].front_surface());
+		}
+		true
+	}
 	pub fn cancel_drag(&mut self) {
 		self.floating.workspace_drag = None;
 		if let Some(drag) = self.floating.drag.take()
