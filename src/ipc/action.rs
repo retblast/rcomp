@@ -54,6 +54,10 @@ pub enum Command {
 		#[serde(default)]
 		use_edid_defaults: Option<bool>,
 	},
+	SetBrightness {
+		connector: String,
+		brightness: f32,
+	},
 	ReloadColor,
 }
 
@@ -100,6 +104,26 @@ impl Request {
 				} else {
 					Status::Unavailable
 				}
+			}
+			Command::SetBrightness {
+				connector,
+				brightness,
+			} => {
+				let Some(scene) = app
+					.scenes
+					.iter_mut()
+					.find(|s| s.output.name() == *connector)
+				else {
+					return Status::Unavailable;
+				};
+				if !brightness.is_finite() {
+					return Status::Unavailable;
+				}
+				scene.color.output.brightness =
+					crate::color::state::OrderedF32::new(brightness.clamp(0.05, 1.0));
+				scene.color.needs_apply = true;
+				scene.invalidate();
+				Status::Applied
 			}
 			Command::ReloadColor => {
 				let path = crate::color::ColorConfigStore::default_path();
@@ -449,5 +473,21 @@ fn test_ipc_move_window_and_focus_monitor_round_trip() -> Result<()> {
 		serde_json::from_str::<Request>(&focus_json)?.command,
 		focus_req.command
 	);
+	Ok(())
+}
+
+#[test]
+fn test_ipc_set_brightness_round_trip() -> Result<()> {
+	let req = Request {
+		version: 1,
+		generation: "g".into(),
+		action: 103,
+		command: Command::SetBrightness {
+			connector: "HDMI-A-1".into(),
+			brightness: 0.75,
+		},
+	};
+	let json = serde_json::to_string(&req)?;
+	assert_eq!(serde_json::from_str::<Request>(&json)?.command, req.command);
 	Ok(())
 }

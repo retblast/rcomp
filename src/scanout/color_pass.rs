@@ -149,10 +149,16 @@ impl ColorPass {
 
 	fn prepare_uniform(&mut self, queue: &Queue, req: EncodeRequest<'_>) {
 		let primaries = primaries_matrix(req.source_state.primaries, req.output_state.primaries);
-		let night = night_light_matrix(
+		let brightness = req.output_state.brightness.get().clamp(0.05, 1.0);
+		let mut night = night_light_matrix(
 			req.output_state.night_light_kelvin,
 			req.output_state.primaries,
 		);
+		if (brightness - 1.0).abs() > 1e-4 {
+			for cell in &mut night {
+				*cell *= brightness;
+			}
+		}
 		let lum = luminance_scale_factor(req.source_state.luminance, req.output_state.luminance());
 		let src_peak = (req.source_state.luminance.max_nits.get() * lum).max(1.0);
 		let dst_peak = req.output_state.luminance().max_nits.get().max(1.0);

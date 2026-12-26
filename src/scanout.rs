@@ -338,6 +338,7 @@ impl Scanout {
 		let apply_color = self.color_source.primaries != self.color_output.primaries
 			|| self.color_source.transfer != self.color_output.transfer
 			|| self.color_output.night_light_kelvin != 6500
+			|| (self.color_output.brightness.get() - 1.0).abs() > 1e-4
 			|| self.color_output.calibration.enabled
 			|| self.color_dither.uses_shader_dither();
 		if self.last_apply_color != apply_color {
