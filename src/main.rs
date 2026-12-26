@@ -6,6 +6,7 @@ mod devices;
 mod direct;
 mod floating;
 mod idle;
+mod image_capture;
 mod ipc;
 mod keyboard;
 mod kms;

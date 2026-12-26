@@ -110,6 +110,13 @@ impl Windows {
 			.find(|(_, entry)| entry.metadata.id == id)
 			.map(|(surface, _)| surface.clone())
 	}
+	pub fn surface_for_ext_handle(
+		&self,
+		handle: &smithay::reexports::wayland_protocols::ext::foreign_toplevel_list::v1::server::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+	) -> Option<WlSurface> {
+		let matched = ForeignToplevelHandle::from_resource(handle)?;
+		self.find(&matched.identifier())
+	}
 	pub fn get(&self, surface: &WlSurface) -> Option<Rc<Metadata>> {
 		self.mapped.get(surface).map(|entry| entry.metadata.clone())
 	}
