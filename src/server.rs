@@ -266,6 +266,9 @@ pub struct App {
 	pub lock: crate::lock::Lock,
 	pub screencopy: crate::screencopy::Screencopy,
 	pub idle: crate::idle::Idle,
+	pub output_management: crate::output_management::OutputManagementState,
+	pub output_power: crate::output_power::OutputPowerState,
+	pub pending_color_info: Vec<crate::color::protocol::PendingImageInfo>,
 	pub cursor: smithay::input::pointer::CursorImageStatus,
 	pub light: crate::material::Light,
 	shortcuts: crate::shortcuts::Shortcuts,
@@ -289,6 +292,7 @@ pub struct App {
 	pub dh: wayland_server::DisplayHandle,
 	compositor_state: CompositorState,
 	pub(crate) xdg_shell_state: XdgShellState,
+	pub(crate) activation: smithay::wayland::xdg_activation::XdgActivationState,
 	pub(crate) popups: smithay::desktop::PopupManager,
 	shm_state: ShmState,
 	seat_state: SeatState<Self>,
@@ -310,7 +314,19 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 	let compositor_state = CompositorState::new::<App>(&dh);
 	let shm_state = ShmState::new::<App>(&dh, vec![]);
 	let mut seat_state = SeatState::new();
-	let seat = seat_state.new_wl_seat(&dh, "winit");
+	let seat_name = if standalone {
+		std::env::var("XDG_SEAT")
+			.ok()
+			.filter(|s| !s.is_empty())
+			.unwrap_or_else(|| "seat0".into())
+	} else {
+		"winit".into()
+	};
+	let seat = seat_state.new_wl_seat(&dh, seat_name);
+	smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<App>(&dh);
+	smithay::wayland::cursor_shape::CursorShapeManagerState::new::<App>(&dh);
+	smithay::wayland::text_input::TextInputManagerState::new::<App>(&dh);
+	let activation = smithay::wayland::xdg_activation::XdgActivationState::new::<App>(&dh);
 
 	if standalone {
 		smithay::wayland::relative_pointer::RelativePointerManagerState::new::<App>(&dh);
@@ -335,6 +351,7 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 			scenes,
 			compositor_state,
 			xdg_shell_state: XdgShellState::new::<App>(&dh),
+			activation,
 			popups: Default::default(),
 			shm_state,
 			seat_state,
@@ -352,6 +369,11 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 			lock: crate::lock::Lock::new(&dh, standalone),
 			screencopy: Default::default(),
 			idle: crate::idle::Idle::new(&dh, standalone),
+			output_management: crate::output_management::OutputManagementState::new(
+				&dh, standalone,
+			),
+			output_power: crate::output_power::OutputPowerState::new(&dh, standalone),
+			pending_color_info: Vec::new(),
 			relay: None,
 			dmabuf: smithay::wayland::dmabuf::DmabufState::new(),
 			dh: dh.clone(),
@@ -419,7 +441,48 @@ impl ClientData for ClientState {
 }
 
 // Macros used to delegate protocol handling to types in the app state.
+impl smithay::wayland::shell::xdg::decoration::XdgDecorationHandler for App {
+	fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+		use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
+		toplevel.with_pending_state(|state| state.decoration_mode = Some(Mode::ServerSide));
+		toplevel.send_pending_configure();
+	}
+	fn request_mode(
+		&mut self,
+		toplevel: ToplevelSurface,
+		_mode: smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
+	) {
+		use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
+		toplevel.with_pending_state(|state| state.decoration_mode = Some(Mode::ServerSide));
+		toplevel.send_pending_configure();
+	}
+	fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+		use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
+		toplevel.with_pending_state(|state| state.decoration_mode = Some(Mode::ServerSide));
+		toplevel.send_pending_configure();
+	}
+}
+impl smithay::wayland::xdg_activation::XdgActivationHandler for App {
+	fn activation_state(&mut self) -> &mut smithay::wayland::xdg_activation::XdgActivationState {
+		&mut self.activation
+	}
+	fn request_activation(
+		&mut self,
+		_token: smithay::wayland::xdg_activation::XdgActivationToken,
+		token_data: smithay::wayland::xdg_activation::XdgActivationTokenData,
+		surface: WlSurface,
+	) {
+		if token_data.timestamp.elapsed().as_secs() < 10 {
+			self.activate_window(surface);
+		}
+	}
+}
+impl smithay::wayland::tablet_manager::TabletSeatHandler for App {}
 delegate_xdg_shell!(App);
+smithay::delegate_xdg_decoration!(App);
+smithay::delegate_xdg_activation!(App);
+smithay::delegate_cursor_shape!(App);
+smithay::delegate_text_input_manager!(App);
 delegate_compositor!(App);
 delegate_shm!(App);
 delegate_seat!(App);

@@ -101,14 +101,33 @@ impl Card {
 			if info.state() != connector::State::Connected {
 				continue;
 			}
-			let Some(&mode) = info
+			let preferred = info
 				.modes()
 				.iter()
 				.find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-				.or_else(|| info.modes().first())
+				.or_else(|| info.modes().first());
+			let Some(pref) = preferred else {
+				continue;
+			};
+			let pref_size = pref.size();
+			let Some(&mode) = info
+				.modes()
+				.iter()
+				.filter(|m| m.size() == pref_size)
+				.max_by_key(|m| (m.vrefresh(), m.clock()))
 			else {
 				continue;
 			};
+			if mode != *pref {
+				eprintln!(
+					"KMS {} selected {}x{} at {} Hz (preferred was {} Hz)",
+					info,
+					mode.size().0,
+					mode.size().1,
+					mode.vrefresh(),
+					pref.vrefresh()
+				);
+			}
 			let mut choices = Vec::new();
 			for &encoder in info.encoders() {
 				let mask = self.get_encoder(encoder)?.possible_crtcs();
@@ -191,6 +210,7 @@ struct DisplayHead {
 	color_props: atomic::ColorProps,
 	renderer: Scanout,
 	buffers: [(DumbBuffer, framebuffer::Handle); 2],
+	targets: [Option<wgpu::Texture>; 2],
 	back: usize,
 }
 
@@ -246,6 +266,30 @@ impl DisplayHead {
 			eprintln!("KMS initial color commit on {}: {err}", output.name);
 		}
 		let mut buffers = [card.buffer(size)?, card.buffer(size)?];
+		let targets = [
+			card.buffer_to_prime_fd(buffers[0].0.handle(), drm::RDWR | drm::CLOEXEC)
+				.ok()
+				.and_then(|fd| {
+					renderer
+						.import_scanout_target(fd, size.0, size.1, u64::from(buffers[0].0.pitch()))
+						.ok()
+				}),
+			card.buffer_to_prime_fd(buffers[1].0.handle(), drm::RDWR | drm::CLOEXEC)
+				.ok()
+				.and_then(|fd| {
+					renderer
+						.import_scanout_target(fd, size.0, size.1, u64::from(buffers[1].0.pitch()))
+						.ok()
+				}),
+		];
+		if targets[0].is_some() && targets[1].is_some() {
+			eprintln!("KMS zero-readback scanout enabled for {}", output.name);
+		} else {
+			eprintln!(
+				"KMS zero-readback scanout unavailable for {}, using dumb-buffer readback",
+				output.name
+			);
+		}
 		let pitch = buffers[0].0.pitch() as usize;
 		let initial = app
 			.frame
@@ -273,6 +317,7 @@ impl DisplayHead {
 			color_props,
 			renderer,
 			buffers,
+			targets,
 			back: 1,
 		};
 		head.restore(card)?;
@@ -385,7 +430,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 	// Report the device actually opened by the seat, including explicit card paths.
 	let feedback = smithay::wayland::dmabuf::DmabufFeedbackBuilder::new(
 		rustix::fs::fstat(&card)?.st_rdev,
-		[crate::direct::FORMAT, crate::direct::ALPHA_FORMAT],
+		crate::direct::LINEAR_FORMATS,
 	)
 	.build()?;
 	app.dmabuf
@@ -403,7 +448,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 	crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
 
 	let start = Instant::now();
-	let stats = std::env::var_os("RCOMP_FRAME_STATS").is_some();
+	let stats = std::env::var_os("RCOMP_FRAME_STATS").is_some_and(|v| v != "0" && !v.is_empty());
 	let mut previous_slide = 0.;
 	let mut animation = crate::pointer_image::Animation::default();
 	loop {
@@ -589,6 +634,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		}
 		let input_ready = ready[3].contains(PollFlags::IN);
 		display.dispatch_clients(&mut app)?;
+		crate::color::protocol::flush_pending_info(&mut app.pending_color_info);
 		if ready[2].contains(PollFlags::IN) {
 			feed.mark_dirty();
 		}

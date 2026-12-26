@@ -126,7 +126,7 @@ impl Dispatch<WpColorManagerV1, ()> for App {
 	fn request(
 		_state: &mut Self,
 		_client: &Client,
-		_manager: &WpColorManagerV1,
+		manager: &WpColorManagerV1,
 		request: wp_color_manager_v1::Request,
 		_data: &(),
 		_dh: &DisplayHandle,
@@ -148,6 +148,12 @@ impl Dispatch<WpColorManagerV1, ()> for App {
 			}
 			wp_color_manager_v1::Request::CreateIccCreator { obj } => {
 				data_init.init(obj, IccBuilder::default());
+			}
+			wp_color_manager_v1::Request::CreateWindowsScrgb { .. } => {
+				manager.post_error(
+					wp_color_manager_v1::Error::UnsupportedFeature,
+					"windows scRGB is not supported",
+				);
 			}
 			_ => {}
 		}
@@ -434,9 +440,68 @@ impl Dispatch<WpImageDescriptionCreatorParamsV1, ParamsBuilder> for App {
 	}
 }
 
+/// Queued `wp_image_description_info_v1` emission deferred until after client dispatch.
+pub struct PendingImageInfo {
+	info: WpImageDescriptionInfoV1,
+	state: SourceColorState,
+}
+
+/// Emit queued image description info events outside `dispatch_clients`.
+/// `wp_image_description_info_v1::done` is a destructor event, so sending it inside
+/// `get_information` removes the child ID before wayland-backend finishes attaching user data.
+pub fn flush_pending_info(pending: &mut Vec<PendingImageInfo>) {
+	for item in pending.drain(..) {
+		if !item.info.is_alive() {
+			continue;
+		}
+		let c = item.state.primaries.chromaticities();
+		let (r, g, b, w) = c.as_f32();
+		let s = |v: f32| (v * 1_000_000.0).round() as i32;
+		let (rx, ry, gx, gy, bx, by, wx, wy) = (
+			s(r[0]),
+			s(r[1]),
+			s(g[0]),
+			s(g[1]),
+			s(b[0]),
+			s(b[1]),
+			s(w[0]),
+			s(w[1]),
+		);
+		item.info.primaries(rx, ry, gx, gy, bx, by, wx, wy);
+		if let Some(named) = match item.state.primaries {
+			ColorPrimaries::Srgb => Some(Primaries::Srgb),
+			ColorPrimaries::Bt2020 => Some(Primaries::Bt2020),
+			ColorPrimaries::DisplayP3 => Some(Primaries::DisplayP3),
+			ColorPrimaries::Bt601Pal => Some(Primaries::Pal),
+			ColorPrimaries::Bt601Ntsc => Some(Primaries::Ntsc),
+			ColorPrimaries::AdobeRgb => Some(Primaries::AdobeRgb),
+			ColorPrimaries::Custom(_) => None,
+		} {
+			item.info.primaries_named(named);
+		}
+		match item.state.transfer {
+			TransferFunction::Gamma22 => item.info.tf_named(WpTf::Gamma22),
+			TransferFunction::Srgb => item.info.tf_named(WpTf::Srgb),
+			TransferFunction::Linear => item.info.tf_named(WpTf::ExtLinear),
+			TransferFunction::Pq => item.info.tf_named(WpTf::St2084Pq),
+			TransferFunction::Hlg => item.info.tf_named(WpTf::Hlg),
+			TransferFunction::Gamma(exp) => {
+				item.info.tf_power((exp.get() * 10_000.0).round() as u32);
+			}
+		}
+		let min_scaled = (item.state.luminance.min_nits.get() * 10_000.0).round() as u32;
+		let max_nits = item.state.luminance.max_nits.get().round() as u32;
+		let ref_nits = item.state.luminance.reference_nits.get().round() as u32;
+		item.info.luminances(min_scaled, max_nits, ref_nits);
+		item.info.target_primaries(rx, ry, gx, gy, bx, by, wx, wy);
+		item.info.target_luminance(min_scaled, max_nits);
+		item.info.done();
+	}
+}
+
 impl Dispatch<WpImageDescriptionV1, ImageDescriptionData> for App {
 	fn request(
-		_state: &mut Self,
+		state: &mut Self,
 		_client: &Client,
 		_resource: &WpImageDescriptionV1,
 		request: wp_image_description_v1::Request,
@@ -446,25 +511,10 @@ impl Dispatch<WpImageDescriptionV1, ImageDescriptionData> for App {
 	) {
 		if let wp_image_description_v1::Request::GetInformation { information } = request {
 			let info = data_init.init(information, ());
-			let c = data.state.primaries.chromaticities();
-			let (r, g, b, w) = c.as_f32();
-			let s = |v: f32| (v * 1_000_000.0).round() as i32;
-			info.primaries(
-				s(r[0]),
-				s(r[1]),
-				s(g[0]),
-				s(g[1]),
-				s(b[0]),
-				s(b[1]),
-				s(w[0]),
-				s(w[1]),
-			);
-			info.luminances(
-				(data.state.luminance.min_nits.get() * 10000.0).round() as u32,
-				data.state.luminance.max_nits.get().round() as u32,
-				data.state.luminance.reference_nits.get().round() as u32,
-			);
-			info.done();
+			state.pending_color_info.push(PendingImageInfo {
+				info,
+				state: data.state,
+			});
 		}
 	}
 }
@@ -565,5 +615,190 @@ impl Dispatch<WpImageDescriptionInfoV1, ()> for App {
 		_dh: &DisplayHandle,
 		_data_init: &mut DataInit<'_, Self>,
 	) {
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::os::unix::net::UnixStream;
+	use wayland_client::{
+		Connection, Dispatch as ClientDispatch, QueueHandle,
+		protocol::{wl_registry, wl_registry::WlRegistry},
+	};
+	use wayland_protocols::wp::color_management::v1::client::{
+		wp_color_manager_v1::{self, WpColorManagerV1},
+		wp_image_description_creator_params_v1::WpImageDescriptionCreatorParamsV1,
+		wp_image_description_info_v1::{self, WpImageDescriptionInfoV1},
+		wp_image_description_v1::{self, WpImageDescriptionV1},
+	};
+
+	#[derive(Default)]
+	struct TestClient {
+		manager: Option<WpColorManagerV1>,
+		desc: Option<WpImageDescriptionV1>,
+		info: Option<WpImageDescriptionInfoV1>,
+		got_ready: bool,
+		got_primaries: bool,
+		got_primaries_named: bool,
+		got_tf_named: bool,
+		got_luminances: bool,
+		got_target_primaries: bool,
+		got_target_luminance: bool,
+		got_done: bool,
+	}
+
+	impl ClientDispatch<WlRegistry, ()> for TestClient {
+		fn event(
+			state: &mut Self,
+			registry: &WlRegistry,
+			event: wl_registry::Event,
+			_: &(),
+			_: &Connection,
+			qh: &QueueHandle<Self>,
+		) {
+			if let wl_registry::Event::Global {
+				name,
+				interface,
+				version,
+			} = event && interface == "wp_color_manager_v1"
+			{
+				state.manager =
+					Some(registry.bind::<WpColorManagerV1, _, _>(name, version.min(1), qh, ()));
+			}
+		}
+	}
+
+	impl ClientDispatch<WpColorManagerV1, ()> for TestClient {
+		fn event(
+			_: &mut Self,
+			_: &WpColorManagerV1,
+			_: wp_color_manager_v1::Event,
+			_: &(),
+			_: &Connection,
+			_: &QueueHandle<Self>,
+		) {
+		}
+	}
+
+	impl ClientDispatch<WpImageDescriptionCreatorParamsV1, ()> for TestClient {
+		fn event(
+			_: &mut Self,
+			_: &WpImageDescriptionCreatorParamsV1,
+			_: wayland_protocols::wp::color_management::v1::client::wp_image_description_creator_params_v1::Event,
+			_: &(),
+			_: &Connection,
+			_: &QueueHandle<Self>,
+		) {
+		}
+	}
+
+	impl ClientDispatch<WpImageDescriptionV1, ()> for TestClient {
+		fn event(
+			state: &mut Self,
+			_: &WpImageDescriptionV1,
+			event: wp_image_description_v1::Event,
+			_: &(),
+			_: &Connection,
+			_: &QueueHandle<Self>,
+		) {
+			if matches!(event, wp_image_description_v1::Event::Ready { .. }) {
+				state.got_ready = true;
+			}
+		}
+	}
+
+	impl ClientDispatch<WpImageDescriptionInfoV1, ()> for TestClient {
+		fn event(
+			state: &mut Self,
+			_: &WpImageDescriptionInfoV1,
+			event: wp_image_description_info_v1::Event,
+			_: &(),
+			_: &Connection,
+			_: &QueueHandle<Self>,
+		) {
+			match event {
+				wp_image_description_info_v1::Event::Primaries { .. } => state.got_primaries = true,
+				wp_image_description_info_v1::Event::PrimariesNamed { .. } => {
+					state.got_primaries_named = true;
+				}
+				wp_image_description_info_v1::Event::TfNamed { .. } => state.got_tf_named = true,
+				wp_image_description_info_v1::Event::Luminances { .. } => {
+					state.got_luminances = true;
+				}
+				wp_image_description_info_v1::Event::TargetPrimaries { .. } => {
+					state.got_target_primaries = true;
+				}
+				wp_image_description_info_v1::Event::TargetLuminance { .. } => {
+					state.got_target_luminance = true;
+				}
+				wp_image_description_info_v1::Event::Done => state.got_done = true,
+				_ => {}
+			}
+		}
+	}
+
+	fn pump(
+		display: &mut smithay::reexports::wayland_server::Display<App>,
+		app: &mut App,
+		conn: &Connection,
+		queue: &mut wayland_client::EventQueue<TestClient>,
+		client: &mut TestClient,
+	) -> crate::Result<()> {
+		conn.flush()?;
+		display.dispatch_clients(app)?;
+		flush_pending_info(&mut app.pending_color_info);
+		display.flush_clients()?;
+		queue.dispatch_pending(client)?;
+		if let Some(guard) = conn.prepare_read() {
+			let _ = guard.read();
+		}
+		queue.dispatch_pending(client)?;
+		Ok(())
+	}
+
+	#[test]
+	fn test_color_protocol_get_information_emits_required_events_without_panic() -> crate::Result<()>
+	{
+		let (mut display, mut app, _listener) = crate::server::init(true)?;
+		let (client_sock, server_sock) = UnixStream::pair()?;
+		app.connect_client(server_sock)?;
+
+		let conn = Connection::from_socket(client_sock)?;
+		let mut queue = conn.new_event_queue();
+		let qh = queue.handle();
+		let mut client = TestClient::default();
+
+		let _registry = conn.display().get_registry(&qh, ());
+		pump(&mut display, &mut app, &conn, &mut queue, &mut client)?;
+
+		let manager = client
+			.manager
+			.as_ref()
+			.ok_or("wp_color_manager_v1 global not bound")?;
+		let creator = manager.create_parametric_creator(&qh, ());
+		creator.set_primaries_named(wp_color_manager_v1::Primaries::Srgb);
+		creator.set_tf_named(wp_color_manager_v1::TransferFunction::Srgb);
+		let desc = creator.create(&qh, ());
+		client.desc = Some(desc);
+		pump(&mut display, &mut app, &conn, &mut queue, &mut client)?;
+		assert!(client.got_ready);
+
+		let desc = client
+			.desc
+			.as_ref()
+			.ok_or("missing wp_image_description_v1")?;
+		let info = desc.get_information(&qh, ());
+		client.info = Some(info);
+		pump(&mut display, &mut app, &conn, &mut queue, &mut client)?;
+
+		assert!(client.got_primaries);
+		assert!(client.got_primaries_named);
+		assert!(client.got_tf_named);
+		assert!(client.got_luminances);
+		assert!(client.got_target_primaries);
+		assert!(client.got_target_luminance);
+		assert!(client.got_done);
+		Ok(())
 	}
 }

@@ -90,8 +90,12 @@ impl DisplayHead {
 				self.renderer.release_blur();
 			}
 		}
-		let refresh = app.dirty || app.direct.is_some();
-		if !sliding && let Some(frame) = &app.direct {
+		let composed = app.has_panels() || !app.tiles.is_empty() || app.has_window_popups();
+		let refresh = app.dirty;
+		if !sliding
+			&& refresh
+			&& let Some(frame) = &app.direct
+		{
 			let (w, h) = self.output.mode.size();
 			let source_state = app
 				.mapped
@@ -139,32 +143,46 @@ impl DisplayHead {
 					Err(error) => eprintln!("KMS direct scanout unavailable: {error}"),
 				}
 			}
-			match frame.copy() {
-				Ok(pixels) => app.frame = Some(pixels),
-				Err(error) => eprintln!("DMA-BUF read failed: {error}"),
-			}
-			app.direct = None;
-			if stats {
-				eprintln!("KMS DMA-BUF staging");
+			// Keep the DMA-BUF for zero-copy Vulkan import when compositing tiled windows.
+			if composed && !app.tiles.is_empty() && self.renderer.can_import_dmabuf(&frame.dma) {
+				// Reused directly in compose_tiles without a CPU staging copy.
+			} else {
+				match frame.copy() {
+					Ok(pixels) => app.frame = Some(pixels),
+					Err(error) => eprintln!("DMA-BUF read failed: {error}"),
+				}
+				app.direct = None;
+				if stats {
+					eprintln!("KMS DMA-BUF staging");
+				}
 			}
 		}
 		if stats && !refresh {
 			eprintln!("KMS cursor-only app_upload_bytes=0");
 		}
-		let composed = app.has_panels() || !app.tiles.is_empty() || app.has_window_popups();
 		if !sliding && refresh && composed {
 			self.renderer.compose_tiles(app, parked);
 		}
 		let (buffer, fb) = &mut self.buffers[self.back];
-		let pitch = buffer.pitch() as usize;
-		self.renderer.render(
-			app.frame.as_ref(),
-			app.frame.as_ref().and_then(|(w, h, _)| app.blit(*w, *h)),
-			card.map_dumb_buffer(buffer)?.as_mut(),
-			pitch,
-			self.cursor.overlay.as_ref(),
-			!sliding && refresh && !composed,
-		)?;
+		if let Some(target_tex) = self.targets[self.back].as_ref() {
+			self.renderer.render_to_dmabuf(
+				app.frame.as_ref(),
+				app.frame.as_ref().and_then(|(w, h, _)| app.blit(*w, *h)),
+				target_tex,
+				self.cursor.overlay.as_ref(),
+				!sliding && refresh && !composed,
+			)?;
+		} else {
+			let pitch = buffer.pitch() as usize;
+			self.renderer.render(
+				app.frame.as_ref(),
+				app.frame.as_ref().and_then(|(w, h, _)| app.blit(*w, *h)),
+				card.map_dumb_buffer(buffer)?.as_mut(),
+				pitch,
+				self.cursor.overlay.as_ref(),
+				!sliding && refresh && !composed,
+			)?;
+		}
 		card.page_flip(self.output.crtc, *fb, PageFlipFlags::EVENT, None)?;
 		self.retired = self.front.take();
 		self.back ^= 1;

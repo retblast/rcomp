@@ -1776,6 +1776,7 @@ dependencies = [
  "wayland-scanner",
  "wgpu",
  "winit",
+ "xcursor",
  "zbus",
 ]
 

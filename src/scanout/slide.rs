@@ -122,7 +122,7 @@ impl Scanout {
 		self.upload(None, None);
 		let target = &app.scenes[index];
 		self.prune_panels(target);
-		self.paint_panels(target, false);
+		self.paint_panels(target, false, None);
 		let width = self.image.width() as i32;
 		let offset = (progress * f64::from(width)).round() as i32;
 		let mut uploaded = 0;
@@ -208,7 +208,7 @@ impl Scanout {
 				}
 			}
 		}
-		self.paint_panels(target, true);
+		self.paint_panels(target, true, None);
 		if self.stats {
 			eprintln!(
 				"KMS slide output={index} uploaded={uploaded} reused={reused} offset={offset}"

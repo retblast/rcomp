@@ -12,6 +12,8 @@ mod kms;
 mod layers;
 mod lock;
 mod material;
+mod output_management;
+mod output_power;
 mod outputs;
 mod pointer_image;
 mod preferences;
@@ -240,6 +242,7 @@ fn main() -> Result<()> {
 			desktop.app.connect_client(stream)?;
 		}
 		display.dispatch_clients(&mut desktop.app)?;
+		crate::color::protocol::flush_pending_info(&mut desktop.app.pending_color_info);
 		if let Some(r) = &mut desktop.app.relay
 			&& r.pump()?
 		{

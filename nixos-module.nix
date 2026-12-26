@@ -23,7 +23,7 @@ let
   lock = "${pkgs.swaylock}/bin/swaylock -f";
   sessionShell = pkgs.writeShellScript "rcomp-start-shell" ''
     if ${pkgs.dbus}/bin/dbus-update-activation-environment --systemd \
-      WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE; then
+      WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE NIXOS_OZONE_WL; then
       ${pkgs.systemd}/bin/systemctl --user start rcomp-session.target
       # The portal frontend can outlive the previous compositor on fast relogin.
       ${lib.optionalString config.xdg.portal.wlr.enable ''
@@ -33,6 +33,10 @@ let
     exec "${cfg.shellPackage}/bin/rshell"
   '';
   launcher = pkgs.writeShellScriptBin "rcomp-session" ''
+    hm_vars="/etc/profiles/per-user/''${USER:-$(${pkgs.coreutils}/bin/id -un)}/etc/profile.d/hm-session-vars.sh"
+    if [[ -r "$hm_vars" ]]; then
+      . "$hm_vars"
+    fi
     export PATH="${lib.makeBinPath programs}:$PATH"
     export RCOMP_SHELL="${sessionShell}"
     export RCOMP_RESTART_SHELL=1
@@ -40,6 +44,7 @@ let
     export RCOMP_TERMINAL="${cfg.terminalPackage}/bin/rterm"
     export XDG_CURRENT_DESKTOP=rcomp
     export XDG_SESSION_TYPE=wayland
+    export NIXOS_OZONE_WL="''${NIXOS_OZONE_WL:-1}"
     status=0
     "${cfg.package}/bin/rcomp" --drm ${lib.escapeShellArg cfg.drmDevice} --rshell || status=$?
     if [[ -n "''${XDG_RUNTIME_DIR:-}" ]]; then
