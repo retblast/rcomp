@@ -162,7 +162,19 @@ impl Scene {
 		}
 		area
 	}
-	pub fn arrange_panels(&mut self) {
+	pub fn arrange_panels(&mut self) -> bool {
+		let before: Vec<(WlSurface, Rect, bool, u8)> = self
+			.panels
+			.iter()
+			.map(|p| {
+				(
+					p.surface().clone(),
+					p.rect,
+					p.has_content(),
+					p.state.layer as u8,
+				)
+			})
+			.collect();
 		let full = self.full_area();
 		let mut area = full;
 		self.panels.sort_by_key(|p| p.state.layer as u8);
@@ -190,7 +202,17 @@ impl Scene {
 				}
 			}
 		}
-		self.invalidate();
+		let changed = before.len() != self.panels.len()
+			|| before.iter().zip(self.panels.iter()).any(|(old, new)| {
+				old.0 != *new.surface()
+					|| old.1 != new.rect
+					|| old.2 != new.has_content()
+					|| old.3 != new.state.layer as u8
+			});
+		if changed {
+			self.invalidate();
+		}
+		changed
 	}
 	pub fn panel_hit(&self, x: f64, y: f64, above: bool) -> Option<(WlSurface, (f64, f64))> {
 		for p in self
@@ -266,6 +288,8 @@ impl App {
 				.post_error(Error::InvalidExclusiveEdge, "edge must be anchored");
 			return true;
 		}
+		let removed = matches!(buffer, Some(BufferAssignment::Removed));
+		let new_buffer = matches!(buffer, Some(BufferAssignment::NewBuffer(_)));
 		match buffer {
 			Some(BufferAssignment::NewBuffer(b)) => {
 				panel.revision = panel.revision.wrapping_add(1);
@@ -293,10 +317,16 @@ impl App {
 			}
 			None => {}
 		}
-		scene.arrange_panels();
-		self.configure_windows();
-		self.sync_focus();
-		self.refresh_pointer();
+		if scene.arrange_panels() || removed {
+			if removed {
+				scene.invalidate();
+			}
+			self.configure_windows();
+			self.sync_focus();
+			self.refresh_pointer();
+		} else if new_buffer {
+			scene.damage_panel(surface);
+		}
 		true
 	}
 	pub fn subsurface_commit(&mut self, surface: &WlSurface) -> bool {
@@ -342,24 +372,29 @@ impl App {
 			current.buffer.take()
 		});
 		let panel = &mut scene.panels[panel_index];
-		let sub = if let Some(pos) = panel.subsurfaces.iter().position(|s| s.surface == *surface) {
-			&mut panel.subsurfaces[pos]
-		} else {
-			panel.subsurfaces.push(Subsurface {
-				surface: surface.clone(),
-				location: offset,
-				frame: None,
-				direct: None,
-				revision: 0,
-			});
-			match panel.subsurfaces.last_mut() {
-				Some(sub) => sub,
-				None => return true,
-			}
-		};
+		let (sub, mut needs_full) =
+			if let Some(pos) = panel.subsurfaces.iter().position(|s| s.surface == *surface) {
+				let sub = &mut panel.subsurfaces[pos];
+				let moved = sub.location != offset;
+				(sub, moved)
+			} else {
+				panel.subsurfaces.push(Subsurface {
+					surface: surface.clone(),
+					location: offset,
+					frame: None,
+					direct: None,
+					revision: 0,
+				});
+				match panel.subsurfaces.last_mut() {
+					Some(sub) => (sub, true),
+					None => return true,
+				}
+			};
 		sub.location = offset;
+		let mut new_buffer = false;
 		match buffer {
 			Some(BufferAssignment::NewBuffer(b)) => {
+				new_buffer = true;
 				sub.revision = sub.revision.wrapping_add(1);
 				crate::scale::record_format(surface, &b);
 				if let Some(direct) = crate::direct::Frame::attach(&b, false, &sub.direct) {
@@ -372,12 +407,17 @@ impl App {
 				}
 			}
 			Some(BufferAssignment::Removed) => {
+				needs_full = true;
 				sub.direct = None;
 				sub.frame = None;
 			}
 			None => {}
 		}
-		scene.invalidate();
+		if needs_full {
+			scene.invalidate();
+		} else if new_buffer {
+			scene.damage_panel(&root);
+		}
 		true
 	}
 	pub fn remove_subsurface(&mut self, surface: &WlSurface) {

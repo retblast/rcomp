@@ -497,11 +497,25 @@ impl Scanout {
 		parked: &mut [crate::outputs::Parked],
 	) {
 		self.dmabufs.prune();
+		let changed_panel_rects = self.scoped_panel_rects(scene);
+		let panel_only = !scene.floating
+			&& !scene.has_window_popups()
+			&& scene.changed_tiles.is_empty()
+			&& changed_panel_rects.is_some()
+			&& self.tile_images.len() == scene.tiles.len();
+		if panel_only && let Some(panel_rects) = changed_panel_rects.as_deref() {
+			self.repaint_panels_only(scene, panel_rects);
+			if self.stats {
+				eprintln!("KMS panels_only={} app_upload_bytes=0", panel_rects.len());
+			}
+			return;
+		}
 		let partial = !scene.floating
 			&& !scene.has_window_popups()
 			&& !scene.changed_tiles.is_empty()
 			&& scene.changed_tiles.len() < scene.tiles.len()
-			&& self.tile_images.len() == scene.tiles.len();
+			&& self.tile_images.len() == scene.tiles.len()
+			&& (scene.changed_panels.is_empty() || changed_panel_rects.is_some());
 		// Layout changes invalidate the scene. Tile order is stable between
 		// full repaints, even when keyboard focus moves to another client.
 		if !partial {
@@ -674,10 +688,102 @@ impl Scanout {
 			self.queue.submit([encoder.finish()]);
 		}
 		self.paint_window_popups(scene);
-		self.paint_panels(scene, true, partial.then_some(dirty_rects.as_slice()));
+		if partial && let Some(panel_rects) = changed_panel_rects.as_deref() {
+			self.repaint_panels_only(scene, panel_rects);
+			// Also repaint any other upper panel touched by a changed tile.
+			let remaining: Vec<region::Region> = dirty_rects
+				.iter()
+				.copied()
+				.filter(|d| !panel_rects.iter().any(|p| p.intersects(*d)))
+				.collect();
+			if !remaining.is_empty() {
+				self.paint_panels(scene, true, Some(&remaining));
+			}
+		} else {
+			self.paint_panels(scene, true, partial.then_some(dirty_rects.as_slice()));
+		}
 		if self.stats {
 			eprintln!("KMS tiles uploaded={uploads} app_upload_bytes={bytes}");
 		}
+	}
+	fn scoped_panel_rects(&self, scene: &crate::outputs::Scene) -> Option<Vec<region::Region>> {
+		if scene.changed_panels.is_empty() {
+			return None;
+		}
+		let px = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
+		let (img_w, img_h) = (self.image.width(), self.image.height());
+		let mut rects = Vec::with_capacity(scene.changed_panels.len());
+		for surface in &scene.changed_panels {
+			let panel = scene.panels.iter().find(|p| p.surface() == surface)?;
+			if !panel.above() || !scene.visible_panel(panel) || !panel.popups.is_empty() {
+				return None;
+			}
+			let r = panel.rect;
+			let mut bounds = region::Region {
+				x: px(r.x).max(0) as u32,
+				y: px(r.y).max(0) as u32,
+				right: (px(r.x + r.w).max(0) as u32).min(img_w),
+				bottom: (px(r.y + r.h).max(0) as u32).min(img_h),
+			};
+			for sub in &panel.subsurfaces {
+				if sub.location != (0, 0) {
+					return None;
+				}
+			}
+			if bounds.right <= bounds.x || bounds.bottom <= bounds.y {
+				return None;
+			}
+			// Only clear a panel region directly when no tile lies behind it.
+			let hits_tile = self
+				.tile_images
+				.iter()
+				.flatten()
+				.any(|tile| tile.intersects(bounds));
+			if hits_tile {
+				return None;
+			}
+			// Also ensure no other panel (lower or upper) overlaps this rect,
+			// so clearing to black and repainting cannot clobber neighboring layers.
+			let hits_other_panel = scene.panels.iter().any(|other| {
+				other.surface() != surface && scene.visible_panel(other) && {
+					let or = other.rect;
+					let ob = region::Region {
+						x: px(or.x).max(0) as u32,
+						y: px(or.y).max(0) as u32,
+						right: (px(or.x + or.w).max(0) as u32).min(img_w),
+						bottom: (px(or.y + or.h).max(0) as u32).min(img_h),
+					};
+					ob.intersects(bounds)
+				}
+			});
+			if hits_other_panel {
+				return None;
+			}
+			bounds = region::Region {
+				x: bounds.x.min(img_w),
+				y: bounds.y.min(img_h),
+				right: bounds.right.min(img_w),
+				bottom: bounds.bottom.min(img_h),
+			};
+			rects.push(bounds);
+		}
+		Some(rects)
+	}
+	fn repaint_panels_only(
+		&mut self,
+		scene: &crate::outputs::Scene,
+		panel_rects: &[region::Region],
+	) {
+		let mut encoder = self.device.create_command_encoder(&Default::default());
+		let clear = self
+			.clear
+			.get_or_insert_with(|| blit::Clear::new(&self.device));
+		for &rect in panel_rects {
+			clear.draw(&mut encoder, &self.image_view, rect);
+			self.history.add(rect);
+		}
+		self.queue.submit([encoder.finish()]);
+		self.paint_panels(scene, true, Some(panel_rects));
 	}
 }
 

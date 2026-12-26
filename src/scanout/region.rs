@@ -24,6 +24,12 @@ impl Region {
 			..self
 		}
 	}
+	pub fn intersects(self, other: Self) -> bool {
+		self.x < other.right
+			&& self.right > other.x
+			&& self.y < other.bottom
+			&& self.bottom > other.y
+	}
 	pub fn union(self, other: Self) -> Self {
 		Self {
 			x: self.x.min(other.x),
