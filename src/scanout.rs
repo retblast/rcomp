@@ -389,9 +389,10 @@ impl Scanout {
 				encoder.copy_texture_to_texture(backup, region, rect);
 			}
 			self.queue.submit([encoder.finish()]);
-			// Avoid blocking the single compositor thread on GPU completion;
-			// i915/xe implicit DMA-BUF fencing serializes scanout on page_flip.
-			let _ = self.device.poll(gpu::PollType::Poll);
+			// Wait for the DMA-BUF copy to finish before handing the dumb buffer
+			// to KMS page_flip; imported external images are not guaranteed to
+			// carry an implicit write fence on every driver.
+			let _ = self.device.poll(gpu::PollType::wait_indefinitely());
 			if self.stats {
 				eprintln!(
 					"KMS present=dmabuf_copy readback_bytes=0 rect={}x{}",
