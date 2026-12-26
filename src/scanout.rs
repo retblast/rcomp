@@ -591,8 +591,8 @@ impl Scanout {
 			self.tile_images.clear();
 			self.tile_images.resize(tiles.len(), None);
 		}
-		if tiles.is_empty() && scene.has_window_popups() {
-			// A lone window has no tile. Draw it as the base for its popups.
+		if tiles.is_empty() && (scene.has_window_popups() || scene.has_panels()) {
+			// A lone window has no tile. Draw it as the base for popups or overlay panels.
 			let frame = scene.frame.as_ref();
 			let blit = frame.and_then(|(w, h, _)| scene.blit(*w, *h));
 			self.upload(frame, blit);
