@@ -510,7 +510,13 @@ impl Scanout {
 			}
 			return;
 		}
-		let partial = !scene.floating
+		// A partial clear cannot restore the lower layers behind a tile.
+		let lower_layer = scene
+			.panels
+			.iter()
+			.any(|p| !p.above() && scene.visible_panel(p));
+		let partial = !lower_layer
+			&& !scene.floating
 			&& !scene.has_window_popups()
 			&& !scene.changed_tiles.is_empty()
 			&& scene.changed_tiles.len() < scene.tiles.len()
@@ -519,6 +525,7 @@ impl Scanout {
 		// Layout changes invalidate the scene. Tile order is stable between
 		// full repaints, even when keyboard focus moves to another client.
 		if !partial {
+			self.history.add(region::Region::full(self.image.size()));
 			self.tile_images.clear();
 			self.tile_images.resize(scene.tiles.len(), None);
 		}
@@ -533,11 +540,6 @@ impl Scanout {
 		if !partial {
 			self.paint_panels(scene, false, None);
 		}
-		// Non-overlapping tiles without a lower layer only cover the clear color.
-		let lower_layer = scene
-			.panels
-			.iter()
-			.any(|p| !p.above() && scene.visible_panel(p));
 		let mut uploads = 0;
 		let mut bytes = 0usize;
 		let mut dirty_rects: Vec<region::Region> = Vec::new();

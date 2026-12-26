@@ -177,6 +177,48 @@ fn test_region_alternating_buffers_and_overlay() {
 }
 
 #[test]
+fn test_region_advance_full_composition_with_fixed_cursor() {
+	let mut history = History::default();
+	let size = Extent3d {
+		width: 1280,
+		height: 800,
+		depth_or_array_layers: 1,
+	};
+	let full = Region::full(size);
+	let tile = Region {
+		x: 13,
+		y: 13,
+		right: 633,
+		bottom: 787,
+	};
+	let cursor = Some(Region {
+		x: 700,
+		y: 100,
+		right: 732,
+		bottom: 132,
+	});
+	let scoped = Region { right: 732, ..tile };
+
+	// Prime the ring and confirm that tile damage is scoped with the cursor.
+	for _ in 0..3 {
+		history.add(tile);
+		assert_eq!(history.advance(size, cursor), full);
+	}
+	history.add(tile);
+	assert_eq!(history.advance(size, cursor), scoped);
+
+	// A full composition must reach each buffer before damage is scoped again.
+	history.add(full);
+	assert_eq!(history.advance(size, cursor), full);
+	for _ in 0..2 {
+		history.add(tile);
+		assert_eq!(history.advance(size, cursor), full);
+	}
+	history.add(tile);
+	assert_eq!(history.advance(size, cursor), scoped);
+}
+
+#[test]
 fn test_region_tile_footprints_clip_and_clear_old_pixels() {
 	let tile = Region {
 		x: 13,
