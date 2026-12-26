@@ -408,7 +408,8 @@ impl App {
 		match buffer {
 			Some(BufferAssignment::NewBuffer(b)) => {
 				new_buffer = true;
-				sub.revision = sub.revision.wrapping_add(1);
+				// The child record can be recreated before the next cache prune.
+				sub.revision = crate::scanout::slide::new_buffer(surface);
 				crate::scale::record_format(surface, &b);
 				if let Some(direct) = crate::direct::Frame::attach(&b, false, &sub.direct) {
 					sub.direct = Some(direct);

@@ -14,13 +14,15 @@ use std::{cell::Cell, collections::HashMap};
 #[derive(Default)]
 struct Revision(Cell<u64>);
 
-pub(crate) fn new_buffer(surface: &WlSurface) {
+pub(crate) fn new_buffer(surface: &WlSurface) -> u64 {
 	with_states(surface, |s| {
 		s.data_map.insert_if_missing(Revision::default);
-		if let Some(r) = s.data_map.get::<Revision>() {
-			r.0.set(r.0.get().wrapping_add(1));
-		}
-	});
+		s.data_map.get::<Revision>().map_or(0, |r| {
+			let next = r.0.get().wrapping_add(1);
+			r.0.set(next);
+			next
+		})
+	})
 }
 
 struct Preview {
@@ -121,7 +123,9 @@ impl Scanout {
 	pub fn slide(&mut self, app: &App, index: usize, progress: f64) {
 		self.upload(None, None);
 		let target = &app.scenes[index];
-		self.prune_panels(target);
+		self.tile_images.clear();
+		self.lower = None;
+		self.prune_panels(target, &app.window_children);
 		self.paint_panels(target, false, None);
 		let width = self.image.width() as i32;
 		let offset = (progress * f64::from(width)).round() as i32;

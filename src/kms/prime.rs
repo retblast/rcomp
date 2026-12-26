@@ -83,7 +83,7 @@ impl DisplayHead {
 			return Ok(());
 		}
 		if !sliding {
-			self.renderer.prune_panels(app);
+			self.renderer.prune_panels(app, children);
 			if !app.has_panels()
 				&& !app.has_window_popups()
 				&& (!app.floating || app.tiles.len() < 2)

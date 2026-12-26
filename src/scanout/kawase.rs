@@ -73,6 +73,22 @@ impl Pyramid {
 			scratch: None,
 		}
 	}
+	fn bind(&self, device: &Device, pipeline: &RenderPipeline, view: &TextureView) -> BindGroup {
+		device.create_bind_group(&BindGroupDescriptor {
+			label: Some("Backdrop input"),
+			layout: &pipeline.get_bind_group_layout(0),
+			entries: &[
+				BindGroupEntry {
+					binding: 0,
+					resource: BindingResource::TextureView(view),
+				},
+				BindGroupEntry {
+					binding: 1,
+					resource: BindingResource::Sampler(&self.sampler),
+				},
+			],
+		})
+	}
 	fn allocate(&self, device: &Device, output: &Texture, extent: [u32; 2]) -> Scratch {
 		let intermediate = TextureFormat::Rgba16Float;
 		let sampler = &self.sampler;
@@ -95,22 +111,7 @@ impl Pyramid {
 				.create_view(&Default::default())
 		};
 		let views = [output.create_view(&Default::default()), level(2), level(4)];
-		let bind = |pipeline: &RenderPipeline, index: usize| {
-			device.create_bind_group(&BindGroupDescriptor {
-				label: Some("Backdrop input"),
-				layout: &pipeline.get_bind_group_layout(0),
-				entries: &[
-					BindGroupEntry {
-						binding: 0,
-						resource: BindingResource::TextureView(&views[index]),
-					},
-					BindGroupEntry {
-						binding: 1,
-						resource: BindingResource::Sampler(sampler),
-					},
-				],
-			})
-		};
+		let bind = |pipeline, index: usize| self.bind(device, pipeline, &views[index]);
 		let sources = [
 			bind(&self.start, 0),
 			bind(&self.down, 1),
@@ -228,6 +229,7 @@ impl Scanout {
 		surface: &WlSurface,
 		blit: crate::scale::Blit,
 		scale: f64,
+		tiled: bool,
 	) {
 		let Some((crate::material::Material { rect, tag, optics }, mask)) =
 			crate::material::region(surface, blit, scale, self.preferences)
@@ -264,6 +266,15 @@ impl Scanout {
 		let Some(scratch) = &pyramid.scratch else {
 			return;
 		};
+		// Filter taps outside the tile must also see the clean wallpaper.
+		let start = if tiled && let Some(lower) = &mut self.lower {
+			&*lower.source.get_or_insert_with(|| {
+				let view = lower.texture.create_view(&Default::default());
+				pyramid.bind(&self.device, &pyramid.start, &view)
+			})
+		} else {
+			&scratch.sources[0]
+		};
 		let bytes = optics_bytes(params);
 		if pyramid.last_optics != Some(bytes) {
 			self.queue.write_buffer(&pyramid.optics, 0, &bytes);
@@ -298,7 +309,7 @@ impl Scanout {
 				2 => &pyramid.up,
 				_ => &pyramid.finish,
 			});
-			pass.set_bind_group(0, &scratch.sources[i], &[]);
+			pass.set_bind_group(0, if i == 0 { start } else { &scratch.sources[i] }, &[]);
 			let (dx, dy) = if target == 0 {
 				(0, 0)
 			} else {
