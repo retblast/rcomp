@@ -540,15 +540,13 @@ impl Scanout {
 			if bounds.right <= bounds.x || bounds.bottom <= bounds.y {
 				continue;
 			}
-			if partial {
+			let pending_clear = if partial {
 				let old = self.tile_images[index].take().unwrap_or(bounds);
 				self.history.add(old);
-				let mut encoder = self.device.create_command_encoder(&Default::default());
-				self.clear
-					.get_or_insert_with(|| blit::Clear::new(&self.device))
-					.draw(&mut encoder, &self.image_view, old);
-				self.queue.submit([encoder.finish()]);
-			}
+				Some(old)
+			} else {
+				None
+			};
 			let mut cached_meta: Option<(u32, u32, bool)> = None;
 			let mut cached_direct: Option<std::rc::Rc<crate::direct::Frame>> = None;
 			let mut fallback_frame = None;
@@ -621,6 +619,7 @@ impl Scanout {
 			if let Some(opaque) = opaque_override {
 				blit.opaque = opaque;
 			}
+			crate::scale::apply_window_geometry(&mut blit, surface, scene.scale.factor(), w, h);
 			blit.origin = [x, y];
 			blit.clip = [bounds.size().width, bounds.size().height];
 			let image = bounds.footprint(blit.dst);
@@ -630,6 +629,11 @@ impl Scanout {
 				dirty_rects.push(image);
 			}
 			let mut encoder = self.device.create_command_encoder(&Default::default());
+			if let Some(old) = pending_clear {
+				self.clear
+					.get_or_insert_with(|| blit::Clear::new(&self.device))
+					.draw(&mut encoder, &self.image_view, old);
+			}
 			if lower_layer || (scene.floating && uploads > 0) {
 				self.backdrop(&mut encoder, surface, blit, scene.scale.factor());
 			}
