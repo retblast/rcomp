@@ -30,7 +30,7 @@ pub struct Scanout {
 	history: region::History,
 	tile_images: Vec<Option<region::Region>>,
 	clear: Option<blit::Clear>,
-	stats: bool,
+	pub(crate) stats: bool,
 	overlay: Option<blit::Scaler>,
 	underlay: Option<gpu::Texture>,
 	saved: Option<(gpu::Origin3d, gpu::Extent3d)>,
@@ -495,14 +495,24 @@ impl Scanout {
 		&mut self,
 		scene: &crate::outputs::Scene,
 		parked: &mut [crate::outputs::Parked],
+		children: &crate::layers::WindowChildren,
 	) {
 		self.dmabufs.prune();
+		// Use the same cropped parent and GPU import path for a lone overlay.
+		let lone = scene
+			.lone_overlay(children)
+			.map(|root| (root.clone(), scene.full_area()));
+		let tiles = if scene.tiles.is_empty() {
+			lone.as_slice()
+		} else {
+			&scene.tiles
+		};
 		let changed_panel_rects = self.scoped_panel_rects(scene);
 		let panel_only = !scene.floating
 			&& !scene.has_window_popups()
 			&& scene.changed_tiles.is_empty()
 			&& changed_panel_rects.is_some()
-			&& self.tile_images.len() == scene.tiles.len();
+			&& self.tile_images.len() == tiles.len();
 		if panel_only && let Some(panel_rects) = changed_panel_rects.as_deref() {
 			self.repaint_panels_only(scene, panel_rects);
 			if self.stats {
@@ -519,17 +529,17 @@ impl Scanout {
 			&& !scene.floating
 			&& !scene.has_window_popups()
 			&& !scene.changed_tiles.is_empty()
-			&& scene.changed_tiles.len() < scene.tiles.len()
-			&& self.tile_images.len() == scene.tiles.len()
+			&& scene.changed_tiles.len() < tiles.len()
+			&& self.tile_images.len() == tiles.len()
 			&& (scene.changed_panels.is_empty() || changed_panel_rects.is_some());
 		// Layout changes invalidate the scene. Tile order is stable between
 		// full repaints, even when keyboard focus moves to another client.
 		if !partial {
 			self.history.add(region::Region::full(self.image.size()));
 			self.tile_images.clear();
-			self.tile_images.resize(scene.tiles.len(), None);
+			self.tile_images.resize(tiles.len(), None);
 		}
-		if scene.tiles.is_empty() && scene.has_window_popups() {
+		if tiles.is_empty() && scene.has_window_popups() {
 			// A lone window has no tile. Draw it as the base for its popups.
 			let frame = scene.frame.as_ref();
 			let blit = frame.and_then(|(w, h, _)| scene.blit(*w, *h));
@@ -543,7 +553,7 @@ impl Scanout {
 		let mut uploads = 0;
 		let mut bytes = 0usize;
 		let mut dirty_rects: Vec<region::Region> = Vec::new();
-		for (index, (surface, rect)) in scene.tiles.iter().enumerate() {
+		for (index, (surface, rect)) in tiles.iter().enumerate() {
 			if partial && !scene.changed_tiles.contains(surface) {
 				continue;
 			}
@@ -640,11 +650,17 @@ impl Scanout {
 			crate::scale::apply_window_geometry(&mut blit, surface, scene.scale.factor(), w, h);
 			blit.origin = [x, y];
 			blit.clip = [bounds.size().width, bounds.size().height];
-			let image = bounds.footprint(blit.dst);
+			// A child can extend past the parent buffer, up to the tile edges.
+			let overlays = children.get(surface);
+			let image = if overlays.is_some() {
+				bounds
+			} else {
+				bounds.footprint(blit.dst)
+			};
 			self.tile_images[index] = Some(image);
 			if partial {
 				self.history.add(image);
-				dirty_rects.push(image);
+				dirty_rects.push(pending_clear.map_or(image, |old| old.union(image)));
 			}
 			let mut encoder = self.device.create_command_encoder(&Default::default());
 			if let Some(old) = pending_clear {
@@ -688,6 +704,13 @@ impl Scanout {
 				);
 			}
 			self.queue.submit([encoder.finish()]);
+			if let Some(overlays) = overlays {
+				let (gx, gy) = crate::scale::window_geometry_origin(surface);
+				let base = (rect.x.saturating_sub(gx), rect.y.saturating_sub(gy));
+				for sub in overlays {
+					self.paint_subsurface(scene, sub, base, Some(bounds));
+				}
+			}
 		}
 		self.paint_window_popups(scene);
 		if partial && let Some(panel_rects) = changed_panel_rects.as_deref() {
@@ -924,7 +947,7 @@ impl Scanout {
 			self.queue.submit([encoder.finish()]);
 			// Composite child subsurfaces (e.g. Meniscus/GPUI overlay layer) above the panel base.
 			for sub in &panel.subsurfaces {
-				self.paint_subsurface(scene, sub, (panel.rect.x, panel.rect.y));
+				self.paint_subsurface(scene, sub, (panel.rect.x, panel.rect.y), None);
 			}
 			// Popups draw right after their panel. They are not clipped to it.
 			for popup in crate::layers::popups::placed(panel.surface(), &panel.popups, (0, 0))
@@ -940,6 +963,7 @@ impl Scanout {
 		scene: &crate::outputs::Scene,
 		sub: &crate::layers::Subsurface,
 		base: (i32, i32),
+		tile: Option<region::Region>,
 	) {
 		let px = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
 		let scaler = self
@@ -955,18 +979,20 @@ impl Scanout {
 			cached_meta = Some((tex.texture.width(), tex.texture.height(), tex.opaque));
 			cached_direct = Some(direct.clone());
 		}
-		let cpu_frame: Option<(u32, u32, Vec<u8>)>;
+		let fallback;
+		let cpu_frame;
 		let (w, h, opaque_override) = if let Some((w, h, opaque)) = cached_meta {
 			cpu_frame = None;
 			(w, h, Some(opaque))
 		} else if let Some(frame) = sub.frame.as_ref() {
-			cpu_frame = Some(frame.clone());
+			cpu_frame = Some(frame);
 			(frame.0, frame.1, None)
 		} else if let Some(direct) = sub.direct.as_ref() {
 			match direct.copy() {
 				Ok(frame) => {
 					let (w, h) = (frame.0, frame.1);
-					cpu_frame = Some(frame);
+					fallback = frame;
+					cpu_frame = Some(&fallback);
 					(w, h, None)
 				}
 				Err(err) => {
@@ -989,9 +1015,21 @@ impl Scanout {
 		if let Some(opaque) = opaque_override {
 			blit.opaque = opaque;
 		}
-		blit.origin = [px(base.0 + sub.location.0), px(base.1 + sub.location.1)];
+		blit.origin = [
+			px(base.0.saturating_add(sub.location.0)),
+			px(base.1.saturating_add(sub.location.1)),
+		];
+		if let Some(bounds) = tile {
+			let Some(clipped) = bounds.clip_child(blit) else {
+				return;
+			};
+			blit = clipped;
+		}
 		let mut encoder = self.device.create_command_encoder(&Default::default());
-		self.backdrop(&mut encoder, &sub.surface, blit, scene.scale.factor());
+		// A window-wide overlay hint would blur the terminal text already drawn.
+		if tile.is_none() {
+			self.backdrop(&mut encoder, &sub.surface, blit, scene.scale.factor());
+		}
 		let scaler = self
 			.overlay
 			.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
@@ -1012,7 +1050,7 @@ impl Scanout {
 					eprintln!("KMS subsurface dmabuf_import=1 {w}x{h} upload_bytes=0");
 				}
 			}
-		} else if let Some(frame) = &cpu_frame {
+		} else if let Some(frame) = cpu_frame {
 			let source = panels::Source {
 				surface: &sub.surface,
 				frame,

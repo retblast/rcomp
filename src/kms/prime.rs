@@ -54,10 +54,11 @@ impl DisplayHead {
 		card: &Card,
 		app: &mut Scene,
 		parked: &mut [crate::outputs::Parked],
+		children: &crate::layers::WindowChildren,
 		lock: Option<Option<&crate::lock::Entry>>,
-		stats: bool,
 		sliding: bool,
 	) -> Result<()> {
+		let stats = self.renderer.stats;
 		if let Some(entry) = lock {
 			self.renderer.release_blur();
 			let frame = entry.and_then(|e| e.frame.as_ref());
@@ -90,7 +91,9 @@ impl DisplayHead {
 				self.renderer.release_blur();
 			}
 		}
-		let composed = app.has_panels() || !app.tiles.is_empty() || app.has_window_popups();
+		let lone_overlay = app.lone_overlay(children).is_some();
+		let composed =
+			app.has_panels() || !app.tiles.is_empty() || app.has_window_popups() || lone_overlay;
 		let refresh = app.dirty;
 		if !sliding
 			&& refresh
@@ -122,10 +125,7 @@ impl DisplayHead {
 				&app.color.plane_caps,
 			) == crate::color::DirectScanoutDecision::Allowed;
 			if scanout_ok
-				&& !app.has_panels()
-				&& !app.has_window_popups()
-				&& app.tiles.is_empty()
-				&& self.cursor.overlay.is_none()
+				&& !composed && self.cursor.overlay.is_none()
 				&& frame.plain
 				&& frame.dma.format() == crate::direct::FORMAT
 				&& app.blit(frame.dma.width(), frame.dma.height()).is_none()
@@ -144,7 +144,9 @@ impl DisplayHead {
 				}
 			}
 			// Keep the DMA-BUF for zero-copy Vulkan import when compositing tiled windows.
-			if composed && !app.tiles.is_empty() && self.renderer.can_import_dmabuf(&frame.dma) {
+			if (!app.tiles.is_empty() || lone_overlay)
+				&& self.renderer.can_import_dmabuf(&frame.dma)
+			{
 				// Reused directly in compose_tiles without a CPU staging copy.
 			} else {
 				match frame.copy() {
@@ -161,7 +163,7 @@ impl DisplayHead {
 			eprintln!("KMS cursor-only app_upload_bytes=0");
 		}
 		if !sliding && refresh && composed {
-			self.renderer.compose_tiles(app, parked);
+			self.renderer.compose_tiles(app, parked, children);
 		}
 		let (buffer, fb) = &mut self.buffers[self.back];
 		if let Some(target_tex) = self.targets[self.back].as_ref() {

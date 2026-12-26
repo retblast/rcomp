@@ -287,6 +287,7 @@ pub struct App {
 	pub swipe: crate::swipe::Swipe,
 	pub strip: crate::workspace::Strip,
 	pub parked: Vec<crate::outputs::Parked>,
+	pub window_children: crate::layers::WindowChildren,
 	pub scenes: Vec<crate::outputs::Scene>,
 	pub standalone: bool,
 	pub logout_requested: bool,
@@ -353,6 +354,7 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 			swipe: Default::default(),
 			strip: Default::default(),
 			parked: Vec::new(),
+			window_children: Default::default(),
 			shortcuts,
 			scenes,
 			compositor_state,
@@ -497,6 +499,7 @@ delegate_data_device!(App);
 
 impl App {
 	fn unmap(&mut self, surface: &WlSurface) {
+		self.window_children.remove(surface);
 		self.popups_dismiss(surface);
 		self.floating.forget(
 			surface,

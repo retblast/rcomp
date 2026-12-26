@@ -630,7 +630,9 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			app.connect_client(stream)?;
 		}
 		let input_ready = ready[3].contains(PollFlags::IN);
-		display.dispatch_clients(&mut app)?;
+		if display.dispatch_clients(&mut app)? > 0 {
+			app.prune_window_children(None);
+		}
 		crate::color::protocol::flush_pending_info(&mut app.pending_color_info);
 		if ready[2].contains(PollFlags::IN) {
 			feed.mark_dirty();
@@ -793,8 +795,8 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						&card,
 						scene,
 						&mut app.parked,
+						&app.window_children,
 						lock_view,
-						stats,
 						!locked && slide != 0.,
 					)?;
 					let mut callbacks = scene.callbacks();
