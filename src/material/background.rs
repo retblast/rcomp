@@ -1,5 +1,5 @@
 //! Standard background blur for clients that supply a surface-local mask.
-use super::{App, Blit, Material, SurfaceTag, clip};
+use super::{App, Material, SurfaceTag};
 use smithay::{
 	reexports::wayland_server::{
 		Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
@@ -140,8 +140,7 @@ impl Dispatch<Effect, WlSurface> for App {
 
 pub(super) fn region(
 	surface: &WlSurface,
-	blit: Blit,
-	scale: f64,
+	clip: impl Fn([i32; 4]) -> Option<[i32; 4]>,
 ) -> Option<(Material, Vec<[i32; 4]>)> {
 	with_states(surface, |s| {
 		s.data_map.get::<Attached>()?;
@@ -150,7 +149,7 @@ pub(super) fn region(
 			.current()
 			.0
 			.iter()
-			.filter_map(|r| clip([r.loc.x, r.loc.y, r.size.w, r.size.h], blit, scale))
+			.filter_map(|r| clip([r.loc.x, r.loc.y, r.size.w, r.size.h]))
 			.collect();
 		let rect = parts.iter().copied().reduce(|a, b| {
 			[

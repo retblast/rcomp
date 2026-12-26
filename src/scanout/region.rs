@@ -24,6 +24,28 @@ impl Region {
 			..self
 		}
 	}
+	/// Clip all four edges without stretching the child's viewport.
+	pub fn clip_child(self, mut blit: crate::scale::Blit) -> Option<crate::scale::Blit> {
+		for (axis, (start, end)) in [(self.x, self.right), (self.y, self.bottom)]
+			.into_iter()
+			.enumerate()
+		{
+			let origin = i64::from(blit.origin[axis]);
+			let left = origin.max(i64::from(start));
+			let right =
+				(origin + i64::from(blit.dst[axis].min(blit.clip[axis]))).min(i64::from(end));
+			if left >= right {
+				return None;
+			}
+			let ratio = blit.src[axis + 2] / blit.dst[axis] as f32;
+			blit.src[axis] += (left - origin) as f32 * ratio;
+			blit.src[axis + 2] = (right - left) as f32 * ratio;
+			blit.origin[axis] = left as i32;
+			blit.dst[axis] = (right - left) as u32;
+		}
+		blit.clip = blit.dst;
+		Some(blit)
+	}
 	pub fn intersects(self, other: Self) -> bool {
 		self.x < other.right
 			&& self.right > other.x
@@ -106,6 +128,40 @@ impl History {
 }
 
 #[test]
+fn test_region_clip_child_offset_viewport_and_tile_edges() {
+	let tile = Region {
+		x: 20,
+		y: 30,
+		right: 100,
+		bottom: 90,
+	};
+	let child = crate::scale::Blit {
+		opaque: false,
+		origin: [12, 26],
+		dst: [100, 80],
+		clip: [100, 80],
+		src: [4., 8., 150., 120.],
+	};
+	assert_eq!(
+		tile.clip_child(child),
+		Some(crate::scale::Blit {
+			origin: [20, 30],
+			dst: [80, 60],
+			clip: [80, 60],
+			src: [16., 14., 120., 90.],
+			..child
+		})
+	);
+	assert_eq!(
+		tile.clip_child(crate::scale::Blit {
+			origin: [100, 30],
+			..child
+		}),
+		None
+	);
+}
+
+#[test]
 fn test_region_alternating_buffers_and_overlay() {
 	let mut history = History::default();
 	let size = Extent3d {
@@ -174,6 +230,48 @@ fn test_region_alternating_buffers_and_overlay() {
 	history.invalidate();
 	history.add(left);
 	assert_eq!(history.advance(size, None), full);
+}
+
+#[test]
+fn test_region_advance_full_composition_with_fixed_cursor() {
+	let mut history = History::default();
+	let size = Extent3d {
+		width: 1280,
+		height: 800,
+		depth_or_array_layers: 1,
+	};
+	let full = Region::full(size);
+	let tile = Region {
+		x: 13,
+		y: 13,
+		right: 633,
+		bottom: 787,
+	};
+	let cursor = Some(Region {
+		x: 700,
+		y: 100,
+		right: 732,
+		bottom: 132,
+	});
+	let scoped = Region { right: 732, ..tile };
+
+	// Prime the ring and confirm that tile damage is scoped with the cursor.
+	for _ in 0..3 {
+		history.add(tile);
+		assert_eq!(history.advance(size, cursor), full);
+	}
+	history.add(tile);
+	assert_eq!(history.advance(size, cursor), scoped);
+
+	// A full composition must reach each buffer before damage is scoped again.
+	history.add(full);
+	assert_eq!(history.advance(size, cursor), full);
+	for _ in 0..2 {
+		history.add(tile);
+		assert_eq!(history.advance(size, cursor), full);
+	}
+	history.add(tile);
+	assert_eq!(history.advance(size, cursor), scoped);
 }
 
 #[test]

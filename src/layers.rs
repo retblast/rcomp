@@ -12,16 +12,22 @@ use smithay::{
 	output::Output,
 	reexports::wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface},
 	wayland::{
-		compositor::{BufferAssignment, SurfaceAttributes, with_states},
+		compositor::{
+			BufferAssignment, SUBSURFACE_ROLE, SubsurfaceCachedState, SurfaceAttributes,
+			get_parent, get_role, with_states,
+		},
 		shell::{
 			wlr_layer::{
 				Anchor, ExclusiveZone, Layer, LayerSurface, LayerSurfaceCachedState as State,
 				WlrLayerShellHandler, WlrLayerShellState,
 			},
-			xdg::PopupSurface,
+			xdg::{PopupSurface, XDG_TOPLEVEL_ROLE},
 		},
 	},
 };
+
+// Synchronized children can commit before their toplevel maps or while it is parked.
+pub type WindowChildren = std::collections::HashMap<WlSurface, Vec<Subsurface>>;
 
 pub struct Subsurface {
 	pub surface: WlSurface,
@@ -139,6 +145,11 @@ fn reserve(s: State, area: &mut Rect) {
 }
 
 impl Scene {
+	pub fn lone_overlay(&self, children: &WindowChildren) -> Option<&WlSurface> {
+		self.mapped
+			.as_ref()
+			.filter(|root| self.tiles.is_empty() && children.contains_key(*root))
+	}
 	pub fn full_area(&self) -> Rect {
 		Rect {
 			x: 0,
@@ -329,13 +340,7 @@ impl App {
 		}
 		true
 	}
-	pub fn subsurface_commit(&mut self, surface: &WlSurface) -> bool {
-		use smithay::wayland::compositor::{
-			SUBSURFACE_ROLE, SubsurfaceCachedState, get_parent, get_role,
-		};
-		if get_role(surface) != Some(SUBSURFACE_ROLE) {
-			return false;
-		}
+	fn subsurface_root(surface: &WlSurface) -> Option<(WlSurface, (i32, i32))> {
 		let mut root = surface.clone();
 		let mut offset = (0i32, 0i32);
 		for _ in 0..16 {
@@ -347,22 +352,31 @@ impl App {
 			});
 			offset.0 = offset.0.saturating_add(loc.x);
 			offset.1 = offset.1.saturating_add(loc.y);
-			let Some(parent) = get_parent(&root) else {
-				return false;
-			};
-			if get_role(&parent) == Some(SUBSURFACE_ROLE) {
-				root = parent;
-			} else {
-				root = parent;
-				break;
+			root = get_parent(&root)?;
+			if get_role(&root) != Some(SUBSURFACE_ROLE) {
+				return Some((root, offset));
 			}
 		}
-		let Some((scene, panel_index)) = self.scenes.iter_mut().find_map(|s| {
+		None
+	}
+	pub fn subsurface_commit(&mut self, surface: &WlSurface) -> bool {
+		if get_role(surface) != Some(SUBSURFACE_ROLE) {
+			return false;
+		}
+		let Some((root, offset)) = Self::subsurface_root(surface) else {
+			return false;
+		};
+		let mut panel = self.scenes.iter_mut().find_map(|s| {
 			s.panels
 				.iter()
 				.position(|p| p.surface() == &root)
 				.map(|i| (s, i))
-		}) else {
+		});
+		let children = if let Some((scene, index)) = &mut panel {
+			&mut scene.panels[*index].subsurfaces
+		} else if self.standalone && get_role(&root) == Some(XDG_TOPLEVEL_ROLE) {
+			self.window_children.entry(root.clone()).or_default()
+		} else {
 			return false;
 		};
 		let buffer = with_states(surface, |s| {
@@ -371,21 +385,20 @@ impl App {
 			current.damage.clear();
 			current.buffer.take()
 		});
-		let panel = &mut scene.panels[panel_index];
 		let (sub, mut needs_full) =
-			if let Some(pos) = panel.subsurfaces.iter().position(|s| s.surface == *surface) {
-				let sub = &mut panel.subsurfaces[pos];
+			if let Some(pos) = children.iter().position(|s| s.surface == *surface) {
+				let sub = &mut children[pos];
 				let moved = sub.location != offset;
 				(sub, moved)
 			} else {
-				panel.subsurfaces.push(Subsurface {
+				children.push(Subsurface {
 					surface: surface.clone(),
 					location: offset,
 					frame: None,
 					direct: None,
 					revision: 0,
 				});
-				match panel.subsurfaces.last_mut() {
+				match children.last_mut() {
 					Some(sub) => (sub, true),
 					None => return true,
 				}
@@ -413,14 +426,44 @@ impl App {
 			}
 			None => {}
 		}
-		if needs_full {
-			scene.invalidate();
-		} else if new_buffer {
-			scene.damage_panel(&root);
+		if let Some((scene, _)) = panel {
+			if needs_full {
+				scene.invalidate();
+			} else if new_buffer {
+				scene.damage_panel(&root);
+			}
+		} else if let Some(scene) = self.scenes.iter_mut().find(|s| s.contains(&root)) {
+			scene.damage_surface(&root);
 		}
 		true
 	}
+	// Destroying wl_subsurface detaches the child without destroying wl_surface.
+	pub fn prune_window_children(&mut self, removed: Option<&WlSurface>) {
+		self.window_children.retain(|root, children| {
+			let before = children.len();
+			let mut moved = false;
+			children.retain_mut(|sub| {
+				if removed == Some(&sub.surface) || (sub.frame.is_none() && sub.direct.is_none()) {
+					return false;
+				}
+				let Some((owner, offset)) = Self::subsurface_root(&sub.surface) else {
+					return false;
+				};
+				moved |= sub.location != offset;
+				sub.location = offset;
+				owner == *root
+			});
+			if (moved || children.len() != before)
+				&& let Some(scene) = self.scenes.iter_mut().find(|s| s.contains(root))
+			{
+				scene.damage_surface(root);
+			}
+			!children.is_empty()
+		});
+	}
 	pub fn remove_subsurface(&mut self, surface: &WlSurface) {
+		self.window_children.remove(surface);
+		self.prune_window_children(Some(surface));
 		for scene in &mut self.scenes {
 			let mut changed = false;
 			for panel in &mut scene.panels {
