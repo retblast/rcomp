@@ -966,6 +966,20 @@ mode. Outputs report their connector name, navigation focus, logical origin
 and dimensions, scale in units of 1/120, visible workspace ID and output-local
 work area. A headless session reports an empty output list.
 
+Each output reports the numbered workspace ID in `underlying_workspace`.
+It equals `workspace` unless a special workspace covers it. Match this ID
+to `workspaces[].id` in the same snapshot for the number, window count
+and floating mode.
+
+Visible windows include `rect`. Each output lists visible layer surfaces in
+`layers` from back to front. Entries include `namespace`, `layer` and `rect`.
+Both rectangle types use output-local logical coordinates (`x`, `y`, `w`, `h`).
+
+In `set_color`, omit `peak_nits` to keep the override, send a number to set
+it or send `null` to clear it. Comparing with EDID defaults preserves saved
+overrides. A settings read or write failure returns `unavailable` and leaves
+the active color state unchanged.
+
 A floating window move adds `workspace_drag` to the snapshot. Both
 Super+left drag and an accepted XDG move request use the same fields.
 

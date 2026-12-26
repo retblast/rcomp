@@ -39,6 +39,7 @@ pub struct Subsurface {
 
 pub struct Panel {
 	pub role: LayerSurface,
+	pub namespace: std::rc::Rc<str>,
 	pub frame: Option<(u32, u32, Vec<u8>)>,
 	pub direct: Option<std::rc::Rc<crate::direct::Frame>>,
 	pub revision: u64,
@@ -511,7 +512,7 @@ impl WlrLayerShellHandler for App {
 		role: LayerSurface,
 		output: Option<WlOutput>,
 		layer: Layer,
-		_namespace: String,
+		namespace: String,
 	) {
 		let scene = if let Some(resource) = output {
 			let target = Output::from_resource(&resource);
@@ -533,6 +534,7 @@ impl WlrLayerShellHandler for App {
 		scene.scale.notify(role.wl_surface());
 		scene.panels.push(Panel {
 			role,
+			namespace: namespace.into(),
 			frame: None,
 			direct: None,
 			revision: 0,

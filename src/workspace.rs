@@ -66,6 +66,9 @@ impl Strip {
 		}
 		self.gaming_visible = visible;
 	}
+	pub fn underlying(&self, output: usize) -> Id {
+		self.slots[self.base + output]
+	}
 	pub fn at(&self, output: usize) -> Id {
 		if output == 0
 			&& self.gaming_visible
@@ -73,7 +76,7 @@ impl Strip {
 		{
 			return id;
 		}
-		self.slots[self.base + output]
+		self.underlying(output)
 	}
 	pub fn fit(&mut self, count: usize) {
 		while self.slots.len() < self.base + count {
@@ -347,12 +350,16 @@ fn test_workspace_gaming_survives_compaction_and_hotplug() {
 	strip.set_gaming(true);
 	let game = strip.at(0);
 	assert_ne!(game, desktop);
+	assert_eq!(strip.underlying(0), desktop);
+	assert_eq!(strip.underlying(1), right);
 	assert_eq!(strip.at(1), right);
 	let occupied = HashSet::from([desktop, right, game]);
 	strip.compact(1, &occupied);
 	assert_eq!(strip.at(0), game);
+	assert_eq!(strip.underlying(0), desktop);
 	strip.fit(2);
 	strip.set_gaming(false);
+	assert_eq!(strip.underlying(0), strip.at(0));
 	assert_eq!([strip.at(0), strip.at(1)], [desktop, right]);
 	strip.set_gaming(true);
 	assert_eq!(strip.at(0), game);

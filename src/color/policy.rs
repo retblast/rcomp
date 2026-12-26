@@ -9,8 +9,10 @@ use super::{
 use serde::{Deserialize, Serialize};
 use std::{
 	collections::BTreeMap,
-	fs, io,
+	fs,
+	io::{self, Write},
 	path::{Path, PathBuf},
+	sync::atomic::{AtomicU64, Ordering},
 	time::{Duration, Instant},
 };
 
@@ -165,12 +167,28 @@ impl ColorConfigStore {
 	}
 
 	pub fn save(&self, path: &Path) -> io::Result<()> {
-		if let Some(parent) = path.parent() {
-			fs::create_dir_all(parent)?;
-		}
+		static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+		let parent = path.parent().unwrap_or_else(|| Path::new("."));
+		fs::create_dir_all(parent)?;
 		let bytes = serde_json::to_vec_pretty(self)
 			.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-		fs::write(path, bytes)
+		let (pending, mut file) = loop {
+			let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+			let pending = parent.join(format!(".rcomp-color-{}-{id}.tmp", std::process::id()));
+			match fs::File::create_new(&pending) {
+				Ok(file) => break (pending, file),
+				Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+				Err(error) => return Err(error),
+			}
+		};
+		let result = file
+			.write_all(&bytes)
+			.and_then(|()| file.sync_all())
+			.and_then(|()| fs::rename(&pending, path));
+		if result.is_err() {
+			let _ = fs::remove_file(&pending);
+		}
+		result
 	}
 }
 
@@ -452,6 +470,9 @@ mod tests {
 			Some(ColorMode::SdrNative)
 		);
 		let _ = fs::remove_file(&path);
+		fs::create_dir(&path)?;
+		assert!(store.save(&path).is_err());
+		fs::remove_dir(path)?;
 		Ok(())
 	}
 }

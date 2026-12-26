@@ -3,13 +3,29 @@ pub mod action;
 use crate::{Result, server::App, tiling::Rect, workspace::Id};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::Serialize;
-use smithay::reexports::wayland_server::ListeningSocket;
+use smithay::{reexports::wayland_server::ListeningSocket, wayland::shell::wlr_layer::Layer};
 use std::{
 	ffi::{OsStr, OsString},
 	io::{BufRead, BufReader, Write},
 	os::unix::net::UnixStream,
 	path::PathBuf,
 };
+
+#[derive(Serialize, PartialEq)]
+struct LayerGeometry {
+	namespace: std::rc::Rc<str>,
+	layer: &'static str,
+	rect: Rect,
+}
+
+fn layer_name(layer: Layer) -> &'static str {
+	match layer {
+		Layer::Background => "background",
+		Layer::Bottom => "bottom",
+		Layer::Top => "top",
+		Layer::Overlay => "overlay",
+	}
+}
 
 #[derive(Serialize, PartialEq)]
 struct Output {
@@ -21,7 +37,9 @@ struct Output {
 	height: i32,
 	scale_120: u32,
 	workspace: Id,
+	underlying_workspace: Id,
 	work_area: Rect,
+	layers: Vec<LayerGeometry>,
 	color: crate::color::ColorTelemetry,
 }
 #[derive(Serialize, PartialEq)]
@@ -40,6 +58,8 @@ struct Window {
 	workspace: Id,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	output: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	rect: Option<Rect>,
 	focused: bool,
 	visible: bool,
 }
@@ -53,6 +73,20 @@ struct State {
 	outputs: Vec<Output>,
 	workspaces: Vec<Workspace>,
 }
+// A lone window without a tile uses the whole output. Tile rectangles
+// already include the work area offset and floating placement.
+fn window_rects<'a, T>(
+	mapped: Option<&'a T>,
+	tiles: &'a [(T, Rect)],
+	full: Rect,
+) -> impl Iterator<Item = (&'a T, Rect)> {
+	mapped
+		.filter(|_| tiles.is_empty())
+		.map(|s| (s, full))
+		.into_iter()
+		.chain(tiles.iter().map(|(s, rect)| (s, *rect)))
+}
+
 impl State {
 	fn capture(app: &App, connected: usize) -> Self {
 		let focus = app.navigation_output();
@@ -72,7 +106,19 @@ impl State {
 					height: s.size.1,
 					scale_120: s.scale.0,
 					workspace: app.strip.at(i),
+					underlying_workspace: app.strip.underlying(i),
 					work_area: s.work_area(),
+					// arrange_panels keeps the same stable back-to-front order as scanout.
+					layers: s
+						.panels
+						.iter()
+						.filter(|p| s.visible_panel(p))
+						.map(|p| LayerGeometry {
+							namespace: p.namespace.clone(),
+							layer: layer_name(p.state.layer),
+							rect: p.rect,
+						})
+						.collect(),
 					color: s.color.telemetry(),
 				}
 			})
@@ -87,16 +133,20 @@ impl State {
 		let focused = keyboard.and_then(|k| k.current_focus());
 		let mut owners = std::collections::HashMap::new();
 		for w in &app.parked {
-			owners.insert(&w.surface, (w.workspace, false, None));
+			owners.insert(&w.surface, (w.workspace, false, None, None));
 		}
 		for (i, s) in app.scenes.iter().enumerate() {
-			let placement = (app.strip.at(i), i < connected, Some(s.output.name()));
-			for surface in s
-				.mapped
-				.iter()
-				.chain(s.tiles.iter().map(|(surface, _)| surface))
-			{
-				owners.insert(surface, placement.clone());
+			let visible = i < connected;
+			for (surface, rect) in window_rects(s.mapped.as_ref(), &s.tiles, s.full_area()) {
+				owners.insert(
+					surface,
+					(
+						app.strip.at(i),
+						visible,
+						Some(s.output.name()),
+						visible.then_some(rect),
+					),
+				);
 			}
 		}
 		let windows = app
@@ -105,13 +155,14 @@ impl State {
 			.iter()
 			.filter_map(|top| {
 				let surface = top.wl_surface();
-				let (workspace, visible, output) = owners.get(surface)?.clone();
+				let (workspace, visible, output, rect) = owners.get(surface)?.clone();
 				let metadata = app.windows.get(surface)?;
 				*counts.entry(workspace).or_insert(0) += 1;
 				Some(Window {
 					metadata,
 					workspace,
 					output,
+					rect,
 					focused: focused.as_ref() == Some(surface),
 					visible,
 				})
@@ -280,4 +331,62 @@ pub fn read(watch: bool) -> Result<()> {
 			return Ok(());
 		}
 	}
+}
+
+#[test]
+fn test_ipc_window_rects_lone_tiled_and_floating() {
+	let full = Rect {
+		x: 0,
+		y: 0,
+		w: 1200,
+		h: 800,
+	};
+	let left = Rect {
+		x: 8,
+		y: 40,
+		w: 584,
+		h: 752,
+	};
+	let right = Rect { x: 600, ..left };
+	assert_eq!(
+		window_rects(Some(&1), &[], full).collect::<Vec<_>>(),
+		[(&1, full)]
+	);
+	let tiles = [(2, left), (1, right)];
+	assert_eq!(
+		window_rects(Some(&1), &tiles, full).collect::<Vec<_>>(),
+		[(&2, left), (&1, right)]
+	);
+	assert_eq!(
+		window_rects(Some(&2), &tiles[..1], full).next(),
+		Some((&2, left))
+	);
+	assert_eq!(window_rects::<u8>(None, &[], full).count(), 0);
+}
+
+#[test]
+fn test_ipc_layer_geometry_wire_format() -> Result<()> {
+	let rect = Rect {
+		x: 10,
+		y: 20,
+		w: 300,
+		h: 40,
+	};
+	let layers =
+		[Layer::Background, Layer::Bottom, Layer::Top, Layer::Overlay].map(|layer| LayerGeometry {
+			namespace: "test.panel".into(),
+			layer: layer_name(layer),
+			rect,
+		});
+	let json = serde_json::to_value(layers)?;
+	assert_eq!(json[0]["layer"], "background");
+	assert_eq!(json[1]["layer"], "bottom");
+	assert_eq!(json[2]["layer"], "top");
+	assert_eq!(json[3]["layer"], "overlay");
+	assert_eq!(json[2]["namespace"], "test.panel");
+	assert_eq!(
+		json[2]["rect"],
+		serde_json::json!({"x":10, "y":20, "w":300, "h":40})
+	);
+	Ok(())
 }

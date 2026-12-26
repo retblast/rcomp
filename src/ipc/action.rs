@@ -4,10 +4,11 @@ use crate::{
 	server::App,
 	workspace::{FocusError, Id},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
 	io::{self, BufRead, BufReader, Read, Write},
 	os::unix::net::UnixStream,
+	path::Path,
 };
 
 #[derive(Deserialize, Serialize)]
@@ -43,8 +44,12 @@ pub enum Command {
 		mode: Option<crate::color::ColorMode>,
 		#[serde(default)]
 		sdr_white_nits: Option<f32>,
-		#[serde(default)]
-		peak_nits: Option<f32>,
+		#[serde(
+			default,
+			deserialize_with = "deserialize_peak_nits",
+			skip_serializing_if = "Option::is_none"
+		)]
+		peak_nits: Option<Option<f32>>,
 		#[serde(default)]
 		tone_map: Option<crate::color::ToneMapMode>,
 		#[serde(default)]
@@ -84,6 +89,33 @@ enum Status {
 	UnknownWorkspace,
 	UnknownWindow,
 	Unavailable,
+}
+
+// A missing field leaves the override alone. An explicit null clears it.
+fn deserialize_peak_nits<'de, D: Deserializer<'de>>(
+	deserializer: D,
+) -> std::result::Result<Option<Option<f32>>, D::Error> {
+	Option::<f32>::deserialize(deserializer).map(Some)
+}
+
+fn persist_color(
+	path: &Path,
+	connector: &str,
+	color: &crate::color::SceneColor,
+	update: impl FnOnce(&mut crate::color::MonitorColorConfig),
+) -> io::Result<crate::color::MonitorColorConfig> {
+	let mut store = crate::color::ColorConfigStore::load(path)?;
+	let mut cfg = store
+		.monitors
+		.remove(connector)
+		.unwrap_or_else(|| color.to_config(connector.to_owned()));
+	update(&mut cfg);
+	for warning in cfg.validate_and_clamp() {
+		eprintln!("Color config {connector}: {warning}");
+	}
+	store.monitors.insert(connector.to_owned(), cfg.clone());
+	store.save(path)?;
+	Ok(cfg)
 }
 
 impl Request {
@@ -163,41 +195,42 @@ impl Request {
 				else {
 					return Status::Unavailable;
 				};
-				let mut cfg = scene.color.to_config(connector.clone());
-				if let Some(m) = mode {
-					cfg.mode = *m;
-				}
-				if let Some(w) = sdr_white_nits {
-					cfg.sdr_white_in_hdr_nits = *w;
-				}
-				if let Some(p) = peak_nits {
-					cfg.peak_luminance_nits = Some(*p);
-				}
-				if let Some(t) = tone_map {
-					cfg.tone_map = *t;
-				}
-				if let Some(k) = night_light_kelvin {
-					cfg.night_light_kelvin = *k;
-				}
-				if let Some(e) = auto_hdr_enabled {
-					cfg.auto_hdr.enabled = *e;
-				}
-				if let Some(edid_toggle) = use_edid_defaults {
-					cfg.use_edid_defaults = *edid_toggle;
-				}
-				for warning in cfg.validate_and_clamp() {
-					eprintln!("Color config {connector}: {warning}");
-				}
+				let path = crate::color::ColorConfigStore::default_path();
+				let cfg = match persist_color(&path, connector, &scene.color, |cfg| {
+					if let Some(m) = mode {
+						cfg.mode = *m;
+					}
+					if let Some(w) = sdr_white_nits {
+						cfg.sdr_white_in_hdr_nits = *w;
+					}
+					if let Some(p) = peak_nits {
+						cfg.peak_luminance_nits = *p;
+					}
+					if let Some(t) = tone_map {
+						cfg.tone_map = *t;
+					}
+					if let Some(k) = night_light_kelvin {
+						cfg.night_light_kelvin = *k;
+					}
+					if let Some(e) = auto_hdr_enabled {
+						cfg.auto_hdr.enabled = *e;
+					}
+					if let Some(edid_toggle) = use_edid_defaults {
+						cfg.use_edid_defaults = *edid_toggle;
+					}
+				}) {
+					Ok(cfg) => cfg,
+					Err(error) => {
+						eprintln!("Color config {connector}: {error}");
+						return Status::Unavailable;
+					}
+				};
 				scene.color.output = cfg.to_output_state_with_edid(&scene.color.edid);
 				scene.color.use_edid_defaults = cfg.use_edid_defaults;
 				scene.color.blend = scene.color.output.blend_state();
 				scene.color.auto_hdr = crate::color::AutoHdrState::new(cfg.auto_hdr);
 				scene.color.needs_apply = true;
 				scene.invalidate();
-				let path = crate::color::ColorConfigStore::default_path();
-				let mut store = crate::color::ColorConfigStore::load(&path).unwrap_or_default();
-				store.monitors.insert(connector.clone(), cfg);
-				let _ = store.save(&path);
 				Status::Applied
 			}
 			_ if app.is_locked() => Status::Unavailable,
@@ -431,7 +464,7 @@ fn test_ipc_color_commands_round_trip() -> Result<()> {
 		connector: "HDMI-A-1".into(),
 		mode: Some(crate::color::ColorMode::Bt2100Pq),
 		sdr_white_nits: Some(203.0),
-		peak_nits: Some(1000.0),
+		peak_nits: Some(Some(1000.0)),
 		tone_map: Some(crate::color::ToneMapMode::Bt2390),
 		night_light_kelvin: Some(4500),
 		auto_hdr_enabled: Some(false),
@@ -450,6 +483,69 @@ fn test_ipc_color_commands_round_trip() -> Result<()> {
 		serde_json::from_str::<Request>(reload_json)?.command,
 		Command::ReloadColor
 	);
+	Ok(())
+}
+
+#[test]
+fn test_ipc_color_peak_update_states() -> Result<()> {
+	for (field, expected) in [
+		("", None),
+		(r#","peak_nits":null"#, Some(None)),
+		(r#","peak_nits":1200"#, Some(Some(1200.0))),
+	] {
+		let raw = format!(r#"{{"connector":"HDMI-A-1"{field}}}"#);
+		let value = serde_json::from_str::<serde_json::Value>(&raw)?;
+		let command: Command = serde_json::from_value(serde_json::json!({"set_color": value}))?;
+		assert!(matches!(&command, Command::SetColor { peak_nits, .. } if *peak_nits == expected));
+		let encoded = serde_json::to_value(command)?;
+		assert_eq!(
+			encoded["set_color"].get("peak_nits"),
+			expected.map(|peak| serde_json::json!(peak)).as_ref()
+		);
+	}
+	Ok(())
+}
+
+#[test]
+fn test_ipc_color_persistence_preserves_edid_comparison_overrides() -> Result<()> {
+	use crate::color::{ColorConfigStore, ColorMode, SceneColor, ToneMapMode};
+	let connector = "HDMI-A-1";
+	let path = std::env::temp_dir().join(format!("rcomp-ipc-color-{}.json", std::process::id()));
+	let mut color = SceneColor::new(connector.into());
+	let compared = persist_color(&path, connector, &color, |cfg| {
+		cfg.mode = ColorMode::Bt2100Pq;
+		cfg.peak_luminance_nits = Some(1300.0);
+		cfg.sdr_white_in_hdr_nits = 300.0;
+		cfg.night_light_kelvin = 4000;
+		cfg.use_edid_defaults = true;
+	})?;
+	color.output = compared.to_output_state_with_edid(&color.edid);
+	color.use_edid_defaults = true;
+	assert_eq!(color.output.peak_luminance_override, None);
+
+	// An update during comparison must start with the saved overrides.
+	persist_color(&path, connector, &color, |cfg| {
+		cfg.tone_map = ToneMapMode::Bt2390;
+	})?;
+	let restored = persist_color(&path, connector, &color, |cfg| {
+		cfg.use_edid_defaults = false;
+	})?;
+	let output = restored.to_output_state_with_edid(&color.edid);
+	assert_eq!(output.peak_luminance_nits.get(), 1300.0);
+	assert_eq!(output.sdr_white_in_hdr_nits.get(), 300.0);
+	assert_eq!(output.night_light_kelvin, 4000);
+
+	persist_color(&path, connector, &color, |cfg| {
+		cfg.peak_luminance_nits = None;
+	})?;
+	let loaded = ColorConfigStore::load(&path)?;
+	assert_eq!(loaded.monitors[connector].peak_luminance_nits, None);
+
+	std::fs::write(&path, b"malformed")?;
+	let result = persist_color(&path, connector, &color, |_| {});
+	assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+	assert_eq!(std::fs::read(&path)?, b"malformed");
+	std::fs::remove_file(path)?;
 	Ok(())
 }
 
