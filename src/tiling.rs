@@ -1,5 +1,5 @@
 //! Logical tile rectangles drive XDG configure, input and Vulkan clipping.
-use crate::{outputs::Scene, server::App};
+use crate::{layers::WindowChildren, outputs::Scene, server::App};
 use smithay::{
 	reexports::wayland_server::protocol::wl_surface::WlSurface,
 	wayland::{
@@ -40,7 +40,7 @@ impl App {
 		let scene = self.at_x(x);
 		if scene.contains(surface)
 			&& let Some(p) = self.seat.get_pointer()
-			&& p.current_focus() != scene.hit(x, y).map(|(s, _)| s)
+			&& p.current_focus() != scene.hit(x, y, &self.window_children).map(|(s, _)| s)
 		{
 			self.refresh_pointer();
 		}
@@ -306,19 +306,79 @@ fn solve(
 	tiles
 }
 
+// Floating windows paint from back to front. Raising a parent must not
+// cover its dialog. Keep unrelated windows in their existing order.
+fn above_parent<T: PartialEq>(stack: &mut [(T, Rect)], child: &T, parent: &T) {
+	if let Some(i) = stack.iter().position(|(s, _)| s == child)
+		&& let Some(j) = stack.iter().position(|(s, _)| s == parent)
+		&& i < j
+	{
+		stack[i..=j].rotate_left(1);
+	}
+}
+
+fn child_point(
+	point: (f64, f64),
+	origin: (f64, f64),
+	dst: [u32; 2],
+	scale: f64,
+) -> Option<(i32, i32)> {
+	let (x, y) = (point.0 - origin.0, point.1 - origin.1);
+	((0.0..f64::from(dst[0]) / scale).contains(&x) && (0.0..f64::from(dst[1]) / scale).contains(&y))
+		.then(|| (x.floor() as i32, y.floor() as i32))
+}
+
 impl Scene {
 	pub fn contains(&self, surface: &WlSurface) -> bool {
 		self.mapped.as_ref() == Some(surface) || self.tiles.iter().any(|(s, _)| s == surface)
 	}
-	pub fn hit(&self, x: f64, y: f64) -> Option<(WlSurface, (f64, f64))> {
+	pub fn hit(
+		&self,
+		x: f64,
+		y: f64,
+		children: &WindowChildren,
+	) -> Option<(WlSurface, (f64, f64))> {
 		self.panel_hit(x, y, true)
-			.or_else(|| self.window_popup_hit(x, y))
-			.or_else(|| self.window_hit(x, y))
+			.or_else(|| self.window_popup_hit(x, y, children))
+			.or_else(|| self.window_hit(x, y, children))
 			.or_else(|| self.panel_hit(x, y, false))
 	}
-	fn window_hit(&self, x: f64, y: f64) -> Option<(WlSurface, (f64, f64))> {
+	// The root input region does not constrain a child's input region.
+	fn child_hit(
+		&self,
+		subs: &[crate::layers::Subsurface],
+		base: (f64, f64),
+		position: (f64, f64),
+	) -> Option<(WlSurface, (f64, f64))> {
+		use smithay::backend::allocator::Buffer;
+		let scale = self.scale.factor();
+		subs.iter().rev().find_map(|sub| {
+			let (w, h) = sub
+				.frame
+				.as_ref()
+				.map(|(w, h, _)| (*w, *h))
+				.or_else(|| sub.direct.as_ref().map(|f| (f.dma.width(), f.dma.height())))?;
+			let blit = self.surface_blit(&sub.surface, w, h)?;
+			let origin = (
+				base.0 + f64::from(sub.location.0),
+				base.1 + f64::from(sub.location.1),
+			);
+			let point = child_point(position, origin, blit.dst, scale)?;
+			crate::layers::popups::accepts(&sub.surface, point)
+				.then(|| (sub.surface.clone(), origin))
+		})
+	}
+	fn window_hit(
+		&self,
+		x: f64,
+		y: f64,
+		children: &WindowChildren,
+	) -> Option<(WlSurface, (f64, f64))> {
 		let offset = f64::from(self.output.current_location().x);
-		if self.tiles.is_empty() {
+		let lone = self
+			.lone_overlay(children)
+			.map(|s| (s.clone(), self.full_area()));
+		if self.tiles.is_empty() && lone.is_none() {
 			let surface = self.mapped.as_ref()?;
 			if let Some((w, h, _)) = &self.frame
 				&& self.direct.is_none()
@@ -344,16 +404,26 @@ impl Scene {
 			return crate::layers::popups::accepts(surface, local)
 				.then(|| (surface.clone(), (offset, 0.)));
 		}
-		self.tiles.iter().rev().find_map(|(s, r)| {
-			if !r.contains(x - offset, y) {
-				return None;
-			}
-			let (gx, gy) = crate::scale::window_geometry_origin(s);
-			let ox = offset + f64::from(r.x) - f64::from(gx);
-			let oy = f64::from(r.y) - f64::from(gy);
-			let local = ((x - ox).floor() as i32, (y - oy).floor() as i32);
-			crate::layers::popups::accepts(s, local).then(|| (s.clone(), (ox, oy)))
-		})
+		self.tiles
+			.iter()
+			.chain(lone.iter())
+			.rev()
+			.find_map(|(s, r)| {
+				if !r.contains(x - offset, y) {
+					return None;
+				}
+				let (gx, gy) = crate::scale::window_geometry_origin(s);
+				let ox = offset + f64::from(r.x) - f64::from(gx);
+				let oy = f64::from(r.y) - f64::from(gy);
+				if let Some(hit) = children
+					.get(s)
+					.and_then(|subs| self.child_hit(subs, (ox, oy), (x, y)))
+				{
+					return Some(hit);
+				}
+				let local = ((x - ox).floor() as i32, (y - oy).floor() as i32);
+				crate::layers::popups::accepts(s, local).then(|| (s.clone(), (ox, oy)))
+			})
 	}
 }
 
@@ -420,7 +490,13 @@ impl App {
 						frame.map(|(w, h, _)| (*w as i32, *h as i32)),
 					);
 				}
-				self.floating.ordered(&surfaces, available)
+				let mut stack = self.floating.ordered(&surfaces, available);
+				for top in self.xdg_shell_state.toplevel_surfaces() {
+					if let Some(parent) = top.parent() {
+						above_parent(&mut stack, top.wl_surface(), &parent);
+					}
+				}
+				stack
 			} else {
 				let slots = if surfaces.len() == 1 && scene.has_panels() {
 					vec![Rect {
@@ -479,6 +555,30 @@ impl App {
 		self.focus_window(Some(next));
 		true
 	}
+}
+
+#[test]
+fn test_tiling_child_point_fractional_viewport_edges() {
+	let origin = (1010., -4.);
+	assert_eq!(
+		child_point((1012.5, 2.), origin, [30, 15], 1.5),
+		Some((2, 6))
+	);
+	assert_eq!(child_point((1009.9, 2.), origin, [30, 15], 1.5), None);
+	assert_eq!(child_point((1012., 6.), origin, [30, 15], 1.5), None);
+}
+
+#[test]
+fn test_tiling_raise_parent_keeps_dialog_on_top() {
+	let r = Rect {
+		x: 0,
+		y: 0,
+		w: 100,
+		h: 100,
+	};
+	let mut stack = [(2, r), (3, r), (1, r)];
+	above_parent(&mut stack, &2, &1);
+	assert_eq!(stack.map(|(id, _)| id), [3, 1, 2]);
 }
 
 #[test]

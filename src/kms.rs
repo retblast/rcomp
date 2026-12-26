@@ -677,6 +677,13 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			animation = Default::default();
 		}
 		feed.dispatch(&mut app, active && !heads.is_empty());
+		if active
+			&& std::mem::take(&mut app.constraint_focus_dirty)
+			&& let Some(pointer) = app.seat.get_pointer()
+			&& let Some(surface) = pointer.current_focus()
+		{
+			app.activate_constraint(&pointer, &surface);
+		}
 		if app.logout_requested {
 			return Ok(());
 		}
@@ -813,7 +820,11 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					// Presentation feedback remains gated on the real PageFlip event.
 					callbacks.complete(start.elapsed().as_millis() as u32);
 					head.pending = Some(PendingFlip {
-						feedback: presentation::Feedback::submitted(scene, lock_view),
+						feedback: presentation::Feedback::submitted(
+							scene,
+							lock_view,
+							&app.window_children,
+						),
 						scene_changed: scene.dirty,
 						cursor_changed: head.cursor.dirty,
 						callbacks: Default::default(),
