@@ -111,6 +111,63 @@ pub fn import(device: &gpu::Device, dmabuf: &Dmabuf) -> Result<Imported> {
 	})
 }
 
+/// Imports a linear `Xrgb8888`/`Bgra8Unorm` DRM dumb buffer DMA-BUF as a
+/// GPU-side copy destination so composed frames can skip CPU readback.
+pub fn import_target(
+	device: &gpu::Device,
+	fd: std::os::unix::io::OwnedFd,
+	width: u32,
+	height: u32,
+	stride: u64,
+) -> Result<gpu::Texture> {
+	if !device_supports(device) {
+		return Err("Vulkan DMA-BUF import unavailable on this adapter".into());
+	}
+	if !crate::direct::valid_size(width, height) {
+		return Err("invalid scanout target dimensions".into());
+	}
+	let size = gpu::Extent3d {
+		width,
+		height,
+		depth_or_array_layers: 1,
+	};
+	let hal_usage = gpu::TextureUses::COPY_DST | gpu::TextureUses::COPY_SRC;
+	let hal_desc = hal::TextureDescriptor {
+		label: Some("KMS scanout target"),
+		size,
+		mip_level_count: 1,
+		sample_count: 1,
+		dimension: gpu::TextureDimension::D2,
+		format: TextureFormat::Bgra8Unorm,
+		usage: hal_usage,
+		memory_flags: hal::MemoryFlags::empty(),
+		view_formats: vec![],
+	};
+	// SAFETY: `fd` is an owned PRIME DMA-BUF descriptor for a linear XRGB8888
+	// dumb buffer matching `width`, `height`, and `stride`. Vulkan takes
+	// ownership on success and closes it on failure.
+	let hal_tex = unsafe {
+		device.as_hal::<hal::api::Vulkan>().and_then(|hal_device| {
+			hal_device
+				.texture_from_dmabuf_fd(fd, &hal_desc, 0, stride, 0)
+				.ok()
+		})
+	}
+	.ok_or("failed to import scanout target DMA-BUF into Vulkan")?;
+	let desc = gpu::TextureDescriptor {
+		label: Some("KMS scanout target"),
+		size,
+		mip_level_count: 1,
+		sample_count: 1,
+		dimension: gpu::TextureDimension::D2,
+		format: TextureFormat::Bgra8Unorm,
+		usage: TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+		view_formats: &[],
+	};
+	// SAFETY: `hal_tex` belongs to `device` and matches `desc`.
+	Ok(unsafe { device.create_texture_from_hal::<hal::api::Vulkan>(hal_tex, &desc, hal_usage) })
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

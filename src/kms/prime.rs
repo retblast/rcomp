@@ -164,15 +164,25 @@ impl DisplayHead {
 			self.renderer.compose_tiles(app, parked);
 		}
 		let (buffer, fb) = &mut self.buffers[self.back];
-		let pitch = buffer.pitch() as usize;
-		self.renderer.render(
-			app.frame.as_ref(),
-			app.frame.as_ref().and_then(|(w, h, _)| app.blit(*w, *h)),
-			card.map_dumb_buffer(buffer)?.as_mut(),
-			pitch,
-			self.cursor.overlay.as_ref(),
-			!sliding && refresh && !composed,
-		)?;
+		if let Some(target_tex) = self.targets[self.back].as_ref() {
+			self.renderer.render_to_dmabuf(
+				app.frame.as_ref(),
+				app.frame.as_ref().and_then(|(w, h, _)| app.blit(*w, *h)),
+				target_tex,
+				self.cursor.overlay.as_ref(),
+				!sliding && refresh && !composed,
+			)?;
+		} else {
+			let pitch = buffer.pitch() as usize;
+			self.renderer.render(
+				app.frame.as_ref(),
+				app.frame.as_ref().and_then(|(w, h, _)| app.blit(*w, *h)),
+				card.map_dumb_buffer(buffer)?.as_mut(),
+				pitch,
+				self.cursor.overlay.as_ref(),
+				!sliding && refresh && !composed,
+			)?;
+		}
 		card.page_flip(self.output.crtc, *fb, PageFlipFlags::EVENT, None)?;
 		self.retired = self.front.take();
 		self.back ^= 1;

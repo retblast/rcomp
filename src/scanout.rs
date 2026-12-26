@@ -30,6 +30,7 @@ pub struct Scanout {
 	tile_images: Vec<Option<region::Region>>,
 	clear: Option<blit::Clear>,
 	stats: bool,
+	bar_diag_logged: bool,
 	overlay: Option<blit::Scaler>,
 	underlay: Option<gpu::Texture>,
 	saved: Option<(gpu::Origin3d, gpu::Extent3d)>,
@@ -112,7 +113,8 @@ impl Scanout {
 			history: Default::default(),
 			tile_images: Vec::new(),
 			clear: None,
-			stats: std::env::var_os("RCOMP_FRAME_STATS").is_some(),
+			stats: std::env::var_os("RCOMP_FRAME_STATS").is_some_and(|v| v != "0" && !v.is_empty()),
+			bar_diag_logged: false,
 			overlay: None,
 			underlay: None,
 			saved: None,
@@ -200,12 +202,45 @@ impl Scanout {
 		}))
 	}
 
+	pub fn import_scanout_target(
+		&self,
+		fd: std::os::unix::io::OwnedFd,
+		width: u32,
+		height: u32,
+		stride: u64,
+	) -> Result<gpu::Texture> {
+		dmabuf::import_target(&self.device, fd, width, height, stride)
+	}
+
 	pub fn render(
 		&mut self,
 		frame: Option<&(u32, u32, Vec<u8>)>,
 		blit: Option<crate::scale::Blit>,
 		target: &mut [u8],
 		pitch: usize,
+		overlay: Option<&Overlay>,
+		refresh: bool,
+	) -> Result<()> {
+		self.render_with_target(frame, blit, Some((target, pitch)), None, overlay, refresh)
+	}
+
+	pub fn render_to_dmabuf(
+		&mut self,
+		frame: Option<&(u32, u32, Vec<u8>)>,
+		blit: Option<crate::scale::Blit>,
+		target_tex: &gpu::Texture,
+		overlay: Option<&Overlay>,
+		refresh: bool,
+	) -> Result<()> {
+		self.render_with_target(frame, blit, None, Some(target_tex), overlay, refresh)
+	}
+
+	fn render_with_target(
+		&mut self,
+		frame: Option<&(u32, u32, Vec<u8>)>,
+		blit: Option<crate::scale::Blit>,
+		cpu_target: Option<(&mut [u8], usize)>,
+		gpu_target: Option<&gpu::Texture>,
 		overlay: Option<&Overlay>,
 		refresh: bool,
 	) -> Result<()> {
@@ -339,6 +374,24 @@ impl Scanout {
 		let mut source = readback_tex.as_image_copy();
 		source.origin = rect.origin();
 		let extent = rect.size();
+		if let Some(dst_tex) = gpu_target {
+			let mut dst = dst_tex.as_image_copy();
+			dst.origin = rect.origin();
+			encoder.copy_texture_to_texture(source, dst, extent);
+			if let Some((region, backup, rect)) = covered {
+				encoder.copy_texture_to_texture(backup, region, rect);
+			}
+			self.queue.submit([encoder.finish()]);
+			let _ = self.device.poll(gpu::PollType::wait_indefinitely());
+			if self.stats {
+				eprintln!(
+					"KMS present=dmabuf_copy readback_bytes=0 rect={}x{}",
+					extent.width, extent.height
+				);
+			}
+			return Ok(());
+		}
+		let (target, pitch) = cpu_target.ok_or("missing scanout target")?;
 		if self.stats {
 			eprintln!(
 				"KMS readback_bytes={}",
@@ -441,7 +494,6 @@ impl Scanout {
 		parked: &mut [crate::outputs::Parked],
 	) {
 		let partial = !scene.floating
-			&& !scene.has_panels()
 			&& !scene.has_window_popups()
 			&& !scene.changed_tiles.is_empty()
 			&& scene.changed_tiles.len() < scene.tiles.len()
@@ -460,7 +512,9 @@ impl Scanout {
 		} else if !partial {
 			self.upload(None, None);
 		}
-		self.paint_panels(scene, false);
+		if !partial {
+			self.paint_panels(scene, false, None);
+		}
 		// Non-overlapping tiles without a lower layer only cover the clear color.
 		let lower_layer = scene
 			.panels
@@ -468,6 +522,7 @@ impl Scanout {
 			.any(|p| !p.above() && scene.visible_panel(p));
 		let mut uploads = 0;
 		let mut bytes = 0usize;
+		let mut dirty_rects: Vec<region::Region> = Vec::new();
 		for (index, (surface, rect)) in scene.tiles.iter().enumerate() {
 			if partial && !scene.changed_tiles.contains(surface) {
 				continue;
@@ -555,6 +610,7 @@ impl Scanout {
 			self.tile_images[index] = Some(image);
 			if partial {
 				self.history.add(image);
+				dirty_rects.push(image);
 			}
 			let mut encoder = self.device.create_command_encoder(&Default::default());
 			if lower_layer || (scene.floating && uploads > 0) {
@@ -591,7 +647,7 @@ impl Scanout {
 			self.queue.submit([encoder.finish()]);
 		}
 		self.paint_window_popups(scene);
-		self.paint_panels(scene, true);
+		self.paint_panels(scene, true, partial.then_some(dirty_rects.as_slice()));
 		if self.stats {
 			eprintln!("KMS tiles uploaded={uploads} app_upload_bytes={bytes}");
 		}
@@ -599,13 +655,33 @@ impl Scanout {
 }
 
 impl Scanout {
-	fn paint_panels(&mut self, scene: &crate::outputs::Scene, above: bool) {
+	fn paint_panels(
+		&mut self,
+		scene: &crate::outputs::Scene,
+		above: bool,
+		dirty: Option<&[region::Region]>,
+	) {
 		let px = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
 		for panel in scene
 			.panels
 			.iter()
 			.filter(|p| p.above() == above && scene.visible_panel(p))
 		{
+			let r = panel.rect;
+			if let Some(rects) = dirty {
+				let pr = region::Region {
+					x: px(r.x).max(0) as u32,
+					y: px(r.y).max(0) as u32,
+					right: px(r.x + r.w).max(0) as u32,
+					bottom: px(r.y + r.h).max(0) as u32,
+				};
+				let hits = rects.iter().any(|d| {
+					d.x < pr.right && d.right > pr.x && d.y < pr.bottom && d.bottom > pr.y
+				});
+				if !hits {
+					continue;
+				}
+			}
 			let imported = panel.direct.as_ref().and_then(|direct| {
 				match dmabuf::import(&self.device, &direct.dma) {
 					Ok(tex) => Some(tex),
@@ -664,6 +740,26 @@ impl Scanout {
 				.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
 			if let Some(tex) = &imported {
+				if !self.bar_diag_logged && above && h <= 120 {
+					self.bar_diag_logged = true;
+					let (fmt, modifier, non_zero_alpha) = panel
+						.direct
+						.as_ref()
+						.map(|d| {
+							use smithay::backend::allocator::Buffer as _;
+							let fmt = format!("{:?}", d.dma.format().code);
+							let modifier = u64::from(d.dma.format().modifier);
+							let nz = d.copy().ok().map(|(_, _, px)| {
+								px.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count()
+							});
+							(fmt, modifier, nz)
+						})
+						.unwrap_or_default();
+					eprintln!(
+						"KMS panel_diag {w}x{h} fmt={fmt} mod={modifier:#x} rect={},{},{}x{} blit_origin={:?} blit_dst={:?} blit_clip={:?} opaque={} non_zero_alpha={non_zero_alpha:?}",
+						r.x, r.y, r.w, r.h, blit.origin, blit.dst, blit.clip, blit.opaque
+					);
+				}
 				let group = scaler.bind_view(&self.device, &tex.view);
 				scaler.paint(
 					&mut encoder,
