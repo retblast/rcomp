@@ -361,16 +361,12 @@ impl Scanout {
 			if self.color_dither == crate::color::DitherMode::ShaderTemporal {
 				rect = full;
 			}
-			let mut src = self.image.as_image_copy();
-			src.origin = rect.origin();
-			let mut dst = self.color_pass.intermediate.as_image_copy();
-			dst.origin = rect.origin();
-			encoder.copy_texture_to_texture(src, dst, rect.size());
 			let scissor = (rect != full).then_some(rect);
 			self.color_pass.encode_to_output(
 				&mut encoder,
 				&self.device,
 				&self.queue,
+				&self.image_view,
 				scissor,
 				color_pass::EncodeRequest {
 					source_state: &self.color_source,

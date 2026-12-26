@@ -15,7 +15,12 @@ use wgpu::*;
 pub(super) struct ColorPass {
 	pipeline: RenderPipeline,
 	uniform: Buffer,
+	sampler: Sampler,
+	shaper_view: TextureView,
+	lut_view: TextureView,
+	#[cfg(test)]
 	bind_group: BindGroup,
+	src_bind_group: Option<BindGroup>,
 	frame_index: u32,
 	last_hash: Option<u64>,
 	target_format: TextureFormat,
@@ -95,6 +100,11 @@ impl ColorPass {
 		let src_view = intermediate.create_view(&Default::default());
 		let shaper_view = shaper.create_view(&Default::default());
 		let lut_view = lut3d.create_view(&Default::default());
+		#[cfg(test)]
+		let src_view = src_view;
+		#[cfg(not(test))]
+		let _ = src_view;
+		#[cfg(test)]
 		let bind_group = create_bind_group(
 			device,
 			&pipeline,
@@ -107,7 +117,12 @@ impl ColorPass {
 		Self {
 			pipeline,
 			uniform,
+			sampler,
+			shaper_view,
+			lut_view,
+			#[cfg(test)]
 			bind_group,
+			src_bind_group: None,
 			frame_index: 0,
 			last_hash: None,
 			target_format,
@@ -144,6 +159,10 @@ impl ColorPass {
 			&lut_view,
 			&self.uniform,
 		);
+		self.sampler = sampler;
+		self.shaper_view = shaper_view;
+		self.lut_view = lut_view;
+		self.src_bind_group = None;
 		self.last_hash = None;
 	}
 
@@ -230,6 +249,7 @@ impl ColorPass {
 		encoder: &mut CommandEncoder,
 		device: &Device,
 		queue: &Queue,
+		src_view: &TextureView,
 		scissor: Option<super::region::Region>,
 		req: EncodeRequest<'_>,
 	) -> &Texture {
@@ -252,9 +272,22 @@ impl ColorPass {
 		let dst_view = self
 			.output_view
 			.get_or_insert_with(|| output.create_view(&Default::default()));
+		// Sample the Bgra8Unorm scene directly; copying it into the Rgba16Float
+		// intermediate fails format compatibility validation.
+		let bind_group = self.src_bind_group.get_or_insert_with(|| {
+			create_bind_group(
+				device,
+				&self.pipeline,
+				src_view,
+				&self.sampler,
+				&self.shaper_view,
+				&self.lut_view,
+				&self.uniform,
+			)
+		});
 		Self::draw_pass(
 			&self.pipeline,
-			&self.bind_group,
+			bind_group,
 			encoder,
 			dst_view,
 			scissor.filter(|_| !created),
