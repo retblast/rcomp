@@ -86,25 +86,26 @@ fn finish(v: Vertex) -> @location(0) vec4f {
     let rel = v.position.xy - center;
     let dist = rounded_box_sdf(rel, half_size, radius);
     let band = max(refraction, 1.0);
-    if dist >= 0.0 || dist <= -band {
+    // Blend only the pixel footprint covered by the rounded face.
+    if dist >= 0.5 {
+        discard;
+    }
+    if dist <= -band {
         return expand(base) / 255;
     }
     // Smooth weight peaking at the outer rim and reaching zero at -band.
     let t = clamp(1.0 + dist / band, 0.0, 1.0);
     let weight = t * t * (3.0 - 2.0 * t);
     let normal = rounded_box_normal(rel, half_size, radius);
-    let shift = normal * (refraction * weight);
-    let rect_min = params.rect.xy + vec2f(0.5);
-    let rect_max = max(params.rect.zw - vec2f(0.5), rect_min);
-    let center_pos = clamp(v.position.xy + shift, rect_min, rect_max) - v.origin;
-    let center_sample = expand(center_pos) / 255;
+    // Limit each outward tap along the curved normal to the inner rim.
+    let limit = max(-dist - 0.5, 0.0);
+    let shift = refraction * weight;
+    let center_sample = expand(base + normal * min(shift, limit)) / 255;
     var color = center_sample;
     if fringe > 0.0 {
-        let delta = normal * (refraction * weight * fringe * 0.25);
-        let r_pos = clamp(v.position.xy + shift + delta, rect_min, rect_max) - v.origin;
-        let b_pos = clamp(v.position.xy + shift - delta, rect_min, rect_max) - v.origin;
-        let r = (expand(r_pos) / 255).r;
-        let b = (expand(b_pos) / 255).b;
+        let delta = shift * fringe * 0.25;
+        let r = (expand(base + normal * min(shift + delta, limit)) / 255).r;
+        let b = (expand(base + normal * min(shift - delta, limit)) / 255).b;
         color = vec4f(r, center_sample.g, b, center_sample.a);
     }
     if params.light.z > 0.5 {
@@ -114,5 +115,5 @@ fn finish(v: Vertex) -> @location(0) vec4f {
         let rim = pow(max(dot(normal, to_light), 0.0), 6.0) * weight * 0.14;
         color = vec4f(min(color.rgb + vec3f(rim), vec3f(1.0)), color.a);
     }
-    return color;
+    return color * clamp(0.5 - dist, 0.0, 1.0);
 }

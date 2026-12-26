@@ -604,6 +604,7 @@ impl Scanout {
 			self.retain_lower(lower_layer);
 		}
 		let mut uploads = 0;
+		let mut has_backdrop = lower_layer;
 		let mut bytes = 0usize;
 		let mut dirty_rects: Vec<region::Region> = Vec::new();
 		for (index, (surface, rect)) in tiles.iter().enumerate() {
@@ -717,7 +718,7 @@ impl Scanout {
 				self.restore_tile(&mut encoder, dirty);
 				dirty_rects.push(dirty);
 			}
-			if lower_layer || (scene.floating && uploads > 0) {
+			if has_backdrop {
 				self.backdrop(
 					&mut encoder,
 					surface,
@@ -742,12 +743,14 @@ impl Scanout {
 						group,
 						blit,
 					);
+					has_backdrop |= scene.floating;
 					if self.stats {
 						eprintln!("KMS tile dmabuf_import=1 {w}x{h} upload_bytes=0");
 					}
 				}
 			} else if let Some(frame) = frame {
 				uploads += 1;
+				has_backdrop |= scene.floating;
 				bytes += frame.2.len();
 				scaler.draw(
 					&mut encoder,

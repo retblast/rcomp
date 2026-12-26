@@ -37,7 +37,12 @@ impl Pyramid {
 					module: &shader,
 					entry_point: Some(entry),
 					compilation_options: Default::default(),
-					targets: &[Some(format.into())],
+					targets: &[Some(ColorTargetState {
+						format,
+						blend: (entry == "finish")
+							.then_some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+						write_mask: ColorWrites::ALL,
+					})],
 				}),
 				primitive: Default::default(),
 				multisample: Default::default(),
@@ -171,7 +176,7 @@ fn surface_optics(tag: SurfaceTag, prefs: Preferences) -> (f32, f32) {
 
 fn optics_params(
 	tag: SurfaceTag,
-	[l, t, r, b]: [u32; 4],
+	[l, t, r, b]: [i32; 4],
 	scale: f64,
 	prefs: Preferences,
 	cursor_light: Option<(f64, f64)>,
@@ -231,20 +236,32 @@ impl Scanout {
 		scale: f64,
 		tiled: bool,
 	) {
-		let Some((crate::material::Material { rect, tag, optics }, mask)) =
+		let Some((material, mask)) =
 			crate::material::region(surface, blit, scale, self.preferences)
 		else {
 			return;
 		};
+		self.draw_backdrop(encoder, material, &mask, scale, tiled);
+	}
+
+	fn draw_backdrop(
+		&mut self,
+		encoder: &mut CommandEncoder,
+		crate::material::Material { rect, tag, optics }: crate::material::Material,
+		mask: &[[i32; 4]],
+		scale: f64,
+		tiled: bool,
+	) {
 		let size = self.image.size();
 		let [l, t, r, b] = rect.map(|edge| edge.max(0) as u32);
 		let (r, b) = (r.min(size.width), b.min(size.height));
 		if l >= r || t >= b {
 			return;
 		}
+		// Clip the scissor to the output without moving the rounded corners.
 		let params = optics_params(
 			if optics { tag } else { SurfaceTag::None },
-			[l, t, r, b],
+			rect,
 			scale,
 			self.preferences,
 			self.cursor_light,
@@ -316,7 +333,7 @@ impl Scanout {
 				(ox / div, oy / div)
 			};
 			if target == 0 && !mask.is_empty() {
-				for part in &mask {
+				for part in mask {
 					let [x, y, end_x, end_y] = part.map(|v| v.max(0) as u32);
 					let w = end_x.min(r).saturating_sub(x);
 					let h = end_y.min(b).saturating_sub(y);
@@ -426,6 +443,10 @@ fn test_kawase_optics_params_respects_role_and_preferences() {
 	assert_eq!(frost[6], 12.0);
 	assert_eq!(frost[10], 0.0);
 
+	let clipped = optics_params(SurfaceTag::Glass, [-20, -8, 8, 24], 1.0, normal, None);
+	assert_eq!(&clipped[..4], &[-20.0, -8.0, 8.0, 24.0]);
+	assert_eq!(clipped[6], 12.0);
+
 	let reduced = Preferences {
 		reduced_transparency: true,
 		..normal
@@ -453,4 +474,72 @@ fn test_kawase_optics_params_respects_role_and_preferences() {
 	);
 	assert_eq!(saved[4], 0.0);
 	assert_eq!(saved[5], 0.0);
+}
+
+#[test]
+fn test_kawase_rounded_coverage_preserves_sharp_corners() -> crate::Result<()> {
+	let Ok(mut output) = Scanout::new(32, 32) else {
+		return Ok(());
+	};
+	// Alternating columns converge to mid-gray under either blur kernel.
+	let stripes = (32, 32, [0, 0, 0, 255, 255, 255, 255, 255].repeat(512));
+	for tag in [SurfaceTag::Glass, SurfaceTag::Frost] {
+		for optics in [false, true] {
+			output.upload(Some(&stripes), None);
+			let mut encoder = output.device.create_command_encoder(&Default::default());
+			let material = crate::material::Material {
+				tag,
+				rect: [0, 0, 32, 32],
+				optics,
+			};
+			output.draw_backdrop(&mut encoder, material, &[], 1.0, false);
+			output.queue.submit([encoder.finish()]);
+			let mut pixels = [0; 32 * 32 * 4];
+			output.render(None, None, &mut pixels, 128, None, false)?;
+			let pixel = |x: usize, y: usize| pixels[(y * 32 + x) * 4];
+			assert!((120..=136).contains(&pixel(16, 16)));
+			if optics {
+				assert_eq!(pixel(0, 0), 0);
+				assert_eq!(pixel(31, 31), 255);
+				assert!((150..230).contains(&pixel(3, 3)));
+			} else {
+				assert!(pixel(0, 0) > 0);
+			}
+		}
+	}
+	Ok(())
+}
+
+#[test]
+fn test_kawase_mixed_roles_filter_the_composed_backdrop() -> crate::Result<()> {
+	let Ok(mut output) = Scanout::new(64, 64) else {
+		return Ok(());
+	};
+	let row = [[0, 0, 0, 255].repeat(32), [255; 128].to_vec()].concat();
+	let edge = (64, 64, row.repeat(64));
+	let mut sample = |tags: &[SurfaceTag]| -> crate::Result<u8> {
+		output.upload(Some(&edge), None);
+		for &tag in tags {
+			let mut encoder = output.device.create_command_encoder(&Default::default());
+			let material = crate::material::Material {
+				tag,
+				rect: [0, 0, 64, 64],
+				optics: true,
+			};
+			output.draw_backdrop(&mut encoder, material, &[], 1.0, false);
+			output.queue.submit([encoder.finish()]);
+		}
+		let mut pixels = [0; 64 * 64 * 4];
+		output.render(None, None, &mut pixels, 256, None, false)?;
+		// Sample the dark side of the step, well away from the bevel.
+		Ok(pixels[(32 * 64 + 27) * 4])
+	};
+	let glass = sample(&[SurfaceTag::Glass])?;
+	let frost = sample(&[SurfaceTag::Frost])?;
+	let stacked = sample(&[SurfaceTag::Glass, SurfaceTag::Frost])?;
+	assert!(
+		glass < frost && frost < stacked,
+		"{glass} {frost} {stacked}"
+	);
+	Ok(())
 }
