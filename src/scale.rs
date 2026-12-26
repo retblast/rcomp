@@ -174,6 +174,17 @@ pub fn crop_to_geometry(blit: &mut Blit, geo: [f32; 4], scale: f64, tex_w: u32, 
 	blit.clip = blit.dst;
 }
 
+/// Returns the logical origin of `xdg_surface::set_window_geometry`, or `(0, 0)`.
+pub fn window_geometry_origin(surface: &WlSurface) -> (i32, i32) {
+	with_states(surface, |s| {
+		s.cached_state
+			.get::<smithay::wayland::shell::xdg::SurfaceCachedState>()
+			.current()
+			.geometry
+			.map_or((0, 0), |g| (g.loc.x, g.loc.y))
+	})
+}
+
 pub fn apply_window_geometry(
 	blit: &mut Blit,
 	surface: &WlSurface,
