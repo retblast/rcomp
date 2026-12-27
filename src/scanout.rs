@@ -796,11 +796,14 @@ impl Scanout {
 			// padding outside them, so a tiled shadow drawn in the tile
 			// loop would stack on neighbors every frame and flicker.
 			if scene.floating && !is_fullscreen {
+				// Size the shadow to the committed buffer footprint so it never
+				// jumps ahead of a window that is still catching up during resize.
+				let shadow_bounds = bounds.footprint(blit.dst);
 				let rect = [
-					bounds.x as i32,
-					bounds.y as i32,
-					bounds.right as i32,
-					bounds.bottom as i32,
+					shadow_bounds.x as i32,
+					shadow_bounds.y as i32,
+					shadow_bounds.right as i32,
+					shadow_bounds.bottom as i32,
 				];
 				let focused = scene.front_surface().as_ref() == Some(surface);
 				let params = crate::material::window_shadow(surface).map_or_else(
