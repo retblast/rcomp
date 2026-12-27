@@ -91,23 +91,28 @@ fn finish(v: Vertex) -> @location(0) vec4f {
         return (expand(base) / 255) * clamp(0.5 - dist, 0.0, 1.0);
     }
     let band = max(refraction, 1.0);
-    if dist <= -band {
+    let min_half = min(half_size.x, half_size.y);
+    let pebble_band = min(max(band * 2.5, 4.0), min_half);
+    if dist <= -pebble_band {
         return expand(base) / 255;
     }
-    // Smooth weight peaking at the outer rim and reaching zero at -band.
-    let t = clamp(1.0 + dist / band, 0.0, 1.0);
-    let weight = t * t * (3.0 - 2.0 * t);
     let normal = rounded_box_normal(rel, half_size, radius);
-    // Limit each outward tap along the curved normal to the inner rim.
-    let limit = max(-dist - 0.5, 0.0);
-    let shift = refraction * weight;
-    let center_sample = expand(base + normal * min(shift, limit)) / 255;
-    var color = center_sample;
-    if fringe > 0.0 {
-        let delta = shift * fringe * 0.25;
-        let r = (expand(base + normal * min(shift + delta, limit)) / 255).r;
-        let b = (expand(base + normal * min(shift - delta, limit)) / 255).b;
-        color = vec4f(r, center_sample.g, b, center_sample.a);
+    var color = expand(base) / 255;
+    if dist > -band {
+        // Smooth weight peaking at the outer rim and reaching zero at -band.
+        let t = clamp(1.0 + dist / band, 0.0, 1.0);
+        let weight = t * t * (3.0 - 2.0 * t);
+        // Limit each outward tap along the curved normal to the inner rim.
+        let limit = max(-dist - 0.5, 0.0);
+        let shift = refraction * weight;
+        let center_sample = expand(base + normal * min(shift, limit)) / 255;
+        color = center_sample;
+        if fringe > 0.0 {
+            let delta = shift * fringe * 0.25;
+            let r = (expand(base + normal * min(shift + delta, limit)) / 255).r;
+            let b = (expand(base + normal * min(shift - delta, limit)) / 255).b;
+            color = vec4f(r, center_sample.g, b, center_sample.a);
+        }
     }
     if params.light.z > 0.5 {
         let light_delta = params.light.xy - v.position.xy;
@@ -115,9 +120,12 @@ fn finish(v: Vertex) -> @location(0) vec4f {
         let falloff = 1.0 - smoothstep(0.0, 240.0, light_len);
         if falloff > 0.0 {
             let to_light = select(vec2f(0.0), light_delta / light_len, light_len > 1e-4);
-            let rim_strength = select(0.14, params.light.w, params.light.w > 0.0);
-            let rim = pow(max(dot(normal, to_light), 0.0), 6.0) * weight * rim_strength * falloff * falloff;
-            color = vec4f(min(color.rgb + vec3f(rim), vec3f(1.0)), color.a);
+            let pt = clamp(1.0 + dist / pebble_band, 0.0, 1.0);
+            let pebble_weight = pt * pt * (3.0 - 2.0 * pt);
+            let rim_strength = select(0.14, params.light.w, params.light.w > 0.0) * 0.75;
+            let rim = pow(max(dot(normal, to_light), 0.0), 2.8) * pebble_weight * rim_strength * falloff * falloff;
+            // Screen-like roll-off keeps rounded pills soft instead of harsh additive edges.
+            color = vec4f(color.rgb + (vec3f(1.0) - color.rgb) * clamp(rim, 0.0, 1.0), color.a);
         }
     }
     if params.optics.w > 0.0 {
