@@ -281,6 +281,25 @@ mod tests {
 	}
 
 	#[test]
+	fn test_rim_shader_keeps_glow_on_border() {
+		let shader = include_str!("rim.wgsl");
+		// The glint must not depend solely on the directional specular term,
+		// which is zero when the cursor is on or just inside the border.
+		assert!(
+			shader.contains("proximity"),
+			"rim shader needs proximity glow"
+		);
+		assert!(
+			shader.contains("intensity"),
+			"rim shader needs blended intensity"
+		);
+		assert!(
+			!shader.contains("ring * falloff * spec"),
+			"alpha must not be spec-only"
+		);
+	}
+
+	#[test]
 	fn test_rim_peak_opacity_is_subtle() {
 		let tokens = Meniscus::default();
 		let params = Params::from_tokens(
