@@ -16,6 +16,8 @@ use smithay::{
 };
 
 mod background;
+mod profiles;
+pub use profiles::{FxProfile, MotionProfile, ProfileTable, ShadowProfile};
 mod wire {
 	use smithay::reexports::wayland_server::{self, protocol::*};
 	pub mod __interfaces {
@@ -34,31 +36,58 @@ const LEGACY_RADIUS: f64 = 12.0;
 pub struct Light {
 	managers: std::collections::HashMap<ObjectId, Manager>,
 	last: Option<(ObjectId, f64, f64)>,
+	last_surface: Option<WlSurface>,
 }
 impl Light {
-	/// Publish the cursor light in compositor-global logical coordinates to
-	/// the focused client. The coordinates are not window-local.
-	pub fn publish(&mut self, focus: Option<WlSurface>, x: f64, y: f64) {
+	/// Publish the cursor light position.
+	///
+	/// Version 5 managers receive `surface_local_cursor_light` when `local`
+	/// is available and `cursor_light_leave` on focus loss or session lock.
+	/// Legacy v2–v3 managers continue receiving global `cursor_light`.
+	pub fn publish(&mut self, focus: Option<WlSurface>, x: f64, y: f64, local: Option<(f64, f64)>) {
 		let Some(surface) = focus else {
+			if let Some(prev) = self.last_surface.take() {
+				for manager in self.managers.values() {
+					if manager.version() >= 5 && manager.id().same_client_as(&prev.id()) {
+						manager.cursor_light_leave(&prev);
+					}
+				}
+			}
 			self.last = None;
 			return;
 		};
+		if let Some(prev) = self.last_surface.as_ref()
+			&& prev != &surface
+		{
+			for manager in self.managers.values() {
+				if manager.version() >= 5 && manager.id().same_client_as(&prev.id()) {
+					manager.cursor_light_leave(prev);
+				}
+			}
+		}
 		let current = (surface.id(), x, y);
 		if self.last.as_ref() == Some(&current) {
 			return;
 		}
 		for manager in self.managers.values() {
 			if manager.id().same_client_as(&current.0) {
-				manager.cursor_light(x, y);
+				if manager.version() >= 5 {
+					if let Some((lx, ly)) = local {
+						manager.surface_local_cursor_light(&surface, lx, ly);
+					}
+				} else {
+					manager.cursor_light(x, y);
+				}
 			}
 		}
 		self.last = Some(current);
+		self.last_surface = Some(surface);
 	}
 }
 
 pub fn init(dh: &DisplayHandle) {
 	background::init(dh);
-	dh.create_global::<App, Manager, _>(3, ());
+	dh.create_global::<App, Manager, _>(5, ());
 }
 impl GlobalDispatch<Manager, ()> for App {
 	fn bind(
@@ -102,12 +131,39 @@ pub struct Material {
 struct Hint {
 	material: Option<Material>,
 	regions: Vec<RegionHint>,
+	managed: Vec<ManagedRegionHint>,
+	intents: Vec<RegionIntent>,
 }
 #[derive(Clone, Copy)]
 struct RegionHint {
 	tag: SurfaceTag,
 	rect: [f64; 4],
 	radius: f64,
+}
+#[derive(Clone)]
+#[expect(
+	dead_code,
+	reason = "profile ids and region_id are retained for the v5 shader/shadow rendering pass"
+)]
+struct ManagedRegionHint {
+	region_id: u32,
+	tag: SurfaceTag,
+	rect: [f64; 4],
+	radius: f64,
+	profile_id: String,
+	motion_id: String,
+	shadow_id: String,
+}
+#[derive(Clone, Copy)]
+#[expect(
+	dead_code,
+	reason = "intent fields are retained for the v5 spring/light-anchor pass"
+)]
+struct RegionIntent {
+	region_id: u32,
+	state: u32,
+	timestamp_ms: u32,
+	anchor: [f64; 2],
 }
 
 impl Cacheable for Hint {
@@ -155,6 +211,60 @@ impl Hint {
 		};
 		self.regions.push(RegionHint { tag, rect, radius });
 	}
+	/// Append one v5 managed region with 4-corner quad geometry and profile refs.
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "mirrors meniscus_material_manager_v1::add_managed_region fields"
+	)]
+	fn add_managed_region(
+		&mut self,
+		region_id: u32,
+		tag: &str,
+		corners: [[f64; 2]; 4],
+		radius: f64,
+		profile_id: String,
+		motion_id: String,
+		shadow_id: String,
+	) {
+		self.material = None;
+		let Some(tag) = parse_tag(tag).filter(|tag| tag.wants_blur()) else {
+			return;
+		};
+		let Some(rect) = profiles::quad_bounds(corners) else {
+			return;
+		};
+		if self.managed.len() + self.regions.len() >= MAX_REGIONS {
+			return;
+		}
+		let radius = if radius.is_finite() {
+			radius.max(0.)
+		} else {
+			0.
+		};
+		self.managed.push(ManagedRegionHint {
+			region_id,
+			tag,
+			rect,
+			radius,
+			profile_id,
+			motion_id,
+			shadow_id,
+		});
+	}
+	/// Record the latest double-buffered interaction intent for `region_id`.
+	fn set_intent(&mut self, region_id: u32, state: u32, timestamp_ms: u32, anchor: [f64; 2]) {
+		let entry = RegionIntent {
+			region_id,
+			state,
+			timestamp_ms,
+			anchor,
+		};
+		if let Some(existing) = self.intents.iter_mut().find(|i| i.region_id == region_id) {
+			*existing = entry;
+		} else if self.intents.len() < MAX_REGIONS {
+			self.intents.push(entry);
+		}
+	}
 }
 
 fn parse_tag(role: &str) -> Option<SurfaceTag> {
@@ -181,13 +291,14 @@ fn effective_tag(tag: SurfaceTag, preferences: Preferences) -> SurfaceTag {
 }
 
 impl Dispatch<Manager, ()> for App {
-	fn destroyed(app: &mut Self, _: ClientId, manager: &Manager, _: &()) {
+	fn destroyed(app: &mut Self, client: ClientId, manager: &Manager, _: &()) {
 		app.light.managers.remove(&manager.id());
+		app.material_profiles.remove(&client);
 	}
 
 	fn request(
-		_: &mut Self,
-		_: &Client,
+		app: &mut Self,
+		client: &Client,
 		manager: &Manager,
 		request: Request,
 		_: &(),
@@ -236,6 +347,160 @@ impl Dispatch<Manager, ()> for App {
 					);
 				});
 			}
+			Request::SetProfile {
+				id,
+				hash,
+				kind,
+				refraction_px,
+				chromatic_fringe,
+				absorption,
+				press_shade,
+				rest_x,
+				rest_y,
+				rim_reach,
+				halo_radius,
+				halo_opacity,
+				rim_opacity,
+				nested_rim_opacity,
+				move_duration_ms,
+				rest_duration_ms,
+				blur_levels,
+				prefs,
+				compositor_owned,
+			} => {
+				app.material_profiles
+					.entry(client.id())
+					.or_default()
+					.insert_fx(
+						id,
+						FxProfile::new(
+							hash,
+							kind.into(),
+							refraction_px,
+							chromatic_fringe,
+							absorption,
+							press_shade,
+							rest_x,
+							rest_y,
+							rim_reach,
+							halo_radius,
+							halo_opacity,
+							rim_opacity,
+							nested_rim_opacity,
+							move_duration_ms,
+							rest_duration_ms,
+							blur_levels.into(),
+							prefs.into(),
+							compositor_owned,
+						),
+					);
+			}
+			Request::SetMotionProfile {
+				id,
+				hash,
+				duration_ms,
+				curve,
+				x1,
+				y1,
+				x2,
+				y2,
+				omega,
+				damping,
+				reduced_motion,
+			} => {
+				app.material_profiles
+					.entry(client.id())
+					.or_default()
+					.insert_motion(
+						id,
+						MotionProfile::new(
+							hash,
+							duration_ms,
+							curve.into(),
+							x1,
+							y1,
+							x2,
+							y2,
+							omega,
+							damping,
+							reduced_motion.into(),
+						),
+					);
+			}
+			Request::SetShadowProfile {
+				id,
+				hash,
+				offset_x,
+				offset_y,
+				sigma,
+				spread,
+				color,
+				focused_opacity,
+				unfocused_opacity,
+			} => {
+				app.material_profiles
+					.entry(client.id())
+					.or_default()
+					.insert_shadow(
+						id,
+						ShadowProfile::new(
+							hash,
+							offset_x,
+							offset_y,
+							sigma,
+							spread,
+							&color,
+							focused_opacity,
+							unfocused_opacity,
+						),
+					);
+			}
+			Request::AddManagedRegion {
+				surface,
+				region_id,
+				tag,
+				x1,
+				y1,
+				x2,
+				y2,
+				x3,
+				y3,
+				x4,
+				y4,
+				radius,
+				profile_id,
+				motion_id,
+				shadow_id,
+			} => {
+				with_states(&surface, |s| {
+					s.cached_state.get::<Hint>().pending().add_managed_region(
+						region_id,
+						&tag,
+						[[x1, y1], [x2, y2], [x3, y3], [x4, y4]],
+						radius,
+						profile_id,
+						motion_id,
+						shadow_id,
+					);
+				});
+			}
+			Request::SetIntent {
+				surface,
+				region_id,
+				state,
+				timestamp_ms,
+				anchor_x,
+				anchor_y,
+			} => {
+				with_states(&surface, |s| {
+					s.cached_state.get::<Hint>().pending().set_intent(
+						region_id,
+						state.into(),
+						timestamp_ms,
+						[anchor_x, anchor_y],
+					);
+				});
+			}
 			Request::Destroy => {}
 		}
 	}
@@ -246,7 +511,7 @@ pub fn has_hint(surface: &WlSurface) -> bool {
 	with_states(surface, |s| {
 		let mut state = s.cached_state.get::<Hint>();
 		let current = state.current();
-		current.material.is_some() || !current.regions.is_empty()
+		current.material.is_some() || !current.regions.is_empty() || !current.managed.is_empty()
 	})
 }
 
@@ -270,6 +535,9 @@ pub fn regions(
 		(0, 0)
 	};
 	let hint = with_states(surface, |s| s.cached_state.get::<Hint>().current().clone());
+	if !hint.managed.is_empty() {
+		return resolve_managed(&hint.managed, blit, scale, preferences, origin);
+	}
 	if !hint.regions.is_empty() {
 		return resolve_regions(&hint.regions, blit, scale, preferences, origin);
 	}
@@ -306,6 +574,31 @@ pub fn regions(
 			rect,
 			radius: clamp_radius(LEGACY_RADIUS, rect, scale),
 			optics: false,
+		})
+		.collect()
+}
+
+fn resolve_managed(
+	regions: &[ManagedRegionHint],
+	blit: Blit,
+	scale: f64,
+	preferences: Preferences,
+	(gx, gy): (i32, i32),
+) -> Vec<Placement> {
+	regions
+		.iter()
+		.filter_map(|region| {
+			let tag = effective_tag(region.tag, preferences);
+			if !tag.wants_blur() {
+				return None;
+			}
+			let rect = clip_f64(region.rect, blit, scale, (gx, gy))?;
+			Some(Placement {
+				tag,
+				rect,
+				radius: clamp_radius(region.radius, rect, scale),
+				optics: true,
+			})
 		})
 		.collect()
 }

@@ -288,6 +288,10 @@ pub struct App {
 	pub pending_color_info: Vec<crate::color::protocol::PendingImageInfo>,
 	pub cursor: smithay::input::pointer::CursorImageStatus,
 	pub light: crate::material::Light,
+	pub material_profiles: std::collections::HashMap<
+		smithay::reexports::wayland_server::backend::ClientId,
+		crate::material::ProfileTable,
+	>,
 	shortcuts: crate::shortcuts::Shortcuts,
 	pub captured: Option<WlSurface>,
 	pub(crate) constraint_focus_dirty: bool,
@@ -361,6 +365,7 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 			focus: Default::default(),
 			cursor: smithay::input::pointer::CursorImageStatus::default_named(),
 			light: Default::default(),
+			material_profiles: Default::default(),
 			floating: Default::default(),
 			stacked: std::env::var("RCOMP_LAYOUT").as_deref() == Ok("stack"),
 			fullscreen: Vec::new(),
@@ -945,6 +950,7 @@ impl App {
 		// Route through Smithay after motion updates the effective grab focus.
 		let relative = delta.filter(|_| !self.is_locked() && follow);
 		let relative_focus = relative.as_ref().and_then(|_| focus.clone());
+		let focus_origin = focus.as_ref().map(|(s, o)| (s.clone(), *o));
 		p.motion(
 			self,
 			focus,
@@ -970,7 +976,12 @@ impl App {
 		{
 			self.activate_constraint(&p, s);
 		}
-		self.light.publish(recipient, location.x, location.y);
+		let local = recipient.as_ref().and_then(|target| {
+			focus_origin.as_ref().and_then(|(s, origin)| {
+				(s == target).then_some((location.x - origin.x, location.y - origin.y))
+			})
+		});
+		self.light.publish(recipient, location.x, location.y, local);
 		self.sync_cursor_capture_at(Some((location.x, location.y)));
 	}
 	pub fn pointer_position(&self) -> (f64, f64) {
