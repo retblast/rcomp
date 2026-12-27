@@ -21,6 +21,7 @@ pub(super) struct Params {
 	pub light_xy: [f32; 2],
 	pub reach_px: f32,
 	pub color_rgb: [f32; 3],
+	pub dark_rgba: [f32; 4],
 }
 
 impl Params {
@@ -68,6 +69,7 @@ impl Params {
 		if opacity <= 0.001 {
 			return None;
 		}
+		let dark = tokens.glass.rim.dark;
 		Some(Self {
 			rect: rect_f,
 			radius_px: tokens.radii.container * s,
@@ -80,10 +82,16 @@ impl Params {
 				f32::from(rim.green) / 255.0,
 				f32::from(rim.blue) / 255.0,
 			],
+			dark_rgba: [
+				f32::from(dark.red) / 255.0,
+				f32::from(dark.green) / 255.0,
+				f32::from(dark.blue) / 255.0,
+				f32::from(dark.alpha) / 255.0,
+			],
 		})
 	}
 
-	fn pack(self) -> [u8; 64] {
+	fn pack(self) -> [u8; 80] {
 		let values = [
 			self.rect[0],
 			self.rect[1],
@@ -101,8 +109,12 @@ impl Params {
 			self.color_rgb[1],
 			self.color_rgb[2],
 			0.0,
+			self.dark_rgba[0],
+			self.dark_rgba[1],
+			self.dark_rgba[2],
+			self.dark_rgba[3],
 		];
-		let mut out = [0u8; 64];
+		let mut out = [0u8; 80];
 		for (chunk, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
 			chunk.copy_from_slice(&v.to_le_bytes());
 		}
@@ -110,10 +122,11 @@ impl Params {
 	}
 
 	fn scissor(self, target_size: (u32, u32)) -> Option<[u32; 4]> {
-		let x0 = self.rect[0].floor().max(0.0) as u32;
-		let y0 = self.rect[1].floor().max(0.0) as u32;
-		let x1 = self.rect[2].ceil().min(target_size.0 as f32) as u32;
-		let y1 = self.rect[3].ceil().min(target_size.1 as f32) as u32;
+		let pad = 2.0;
+		let x0 = (self.rect[0] - pad).floor().max(0.0) as u32;
+		let y0 = (self.rect[1] - pad).floor().max(0.0) as u32;
+		let x1 = (self.rect[2] + pad).ceil().min(target_size.0 as f32) as u32;
+		let y1 = (self.rect[3] + pad).ceil().min(target_size.1 as f32) as u32;
 		(x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
 	}
 }
@@ -148,7 +161,7 @@ impl RimPass {
 		});
 		let uniform = device.create_buffer(&BufferDescriptor {
 			label: Some("Window rim uniform"),
-			size: 64,
+			size: 80,
 			usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
 			mapped_at_creation: false,
 		});
@@ -218,7 +231,7 @@ mod tests {
 		assert_eq!(params.radius_px, tokens.radii.container * 2.0);
 		assert_eq!(params.width_px, tokens.droplet.rim_light.width * 2.0);
 		assert!(params.scissor((1920, 1080)).is_some());
-		assert_eq!(params.pack().len(), 64);
+		assert_eq!(params.pack().len(), 80);
 	}
 
 	#[test]

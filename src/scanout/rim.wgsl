@@ -7,6 +7,8 @@ struct RimUniform {
     light: vec4f,
     // color r, g, b (0..1), reserved.
     color: vec4f,
+    // outer dark bevel r, g, b, a (0..1) from Meniscus glass.rim.dark.
+    dark_color: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> params: RimUniform;
@@ -44,8 +46,8 @@ fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let radius = min(max(params.shape.x, 0.0), min(half_size.x, half_size.y));
     let rel = pos.xy - center;
     let dist = rounded_box_sdf(rel, half_size, radius);
-    // Restrict strictly to the thin inner bevel ring with zero outer bleed.
-    if dist >= 0.5 || dist <= -(width + 1.0) {
+    // Dual sea-glass bevel: inner light rim plus 1 px outer dark hairline.
+    if dist >= 1.5 || dist <= -(width + 1.0) {
         discard;
     }
     let reach = max(params.light.z, 1.0);
@@ -56,7 +58,8 @@ fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     }
     let outer_cov = clamp(0.5 - dist, 0.0, 1.0);
     let inner_cov = clamp((dist + width + 0.5) / max(width, 0.5), 0.0, 1.0);
-    let ring = outer_cov * inner_cov;
+    let inner_ring = outer_cov * inner_cov;
+    let outer_ring = clamp(dist + 0.5, 0.0, 1.0) * clamp(1.5 - dist, 0.0, 1.0);
     let falloff = 1.0 - smoothstep(0.0, reach, light_len);
     let smooth_falloff = falloff * falloff;
     let to_light = select(vec2f(0.0), light_delta / light_len, light_len > 1e-4);
@@ -67,9 +70,13 @@ fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     // proximity envelope so the glint fades in with zero abrupt pop.
     let proximity = smooth_falloff;
     let intensity = mix(0.55, 1.0, spec) * proximity;
-    let alpha = params.shape.z * ring * intensity;
-    if alpha <= 0.001 {
+    let light_alpha = params.shape.z * inner_ring * intensity;
+    let dark_alpha = params.dark_color.a * outer_ring * proximity;
+    let out_alpha = light_alpha + dark_alpha * (1.0 - light_alpha);
+    if out_alpha <= 0.001 {
         discard;
     }
-    return vec4f(params.color.rgb * alpha, alpha);
+    let out_rgb = params.color.rgb * light_alpha
+                + params.dark_color.rgb * dark_alpha * (1.0 - light_alpha);
+    return vec4f(out_rgb, out_alpha);
 }
