@@ -606,6 +606,35 @@ impl Scanout {
 		parked: &mut [crate::outputs::Parked],
 		children: &crate::layers::WindowChildren,
 	) {
+		self.compose_tiles_inner(scene, parked, children, false);
+	}
+
+	/// Repaint only the border-glint tiles recorded in `scene.rim_tiles`.
+	///
+	/// Skips wallpaper clears, lower panels, drop shadows, and any upper
+	/// panel (and its Kawase blur passes) that does not intersect a repainted
+	/// tile. Returns `false` when the scene cannot be updated partially
+	/// (for example in floating mode, with open popups, or before the first
+	/// full composition), so the caller can fall back to `compose_tiles`.
+	pub fn repaint_rim_only(
+		&mut self,
+		scene: &crate::outputs::Scene,
+		parked: &mut [crate::outputs::Parked],
+		children: &crate::layers::WindowChildren,
+	) -> bool {
+		if scene.floating || scene.has_window_popups() || scene.rim_tiles.is_empty() {
+			return false;
+		}
+		self.compose_tiles_inner(scene, parked, children, true)
+	}
+
+	fn compose_tiles_inner(
+		&mut self,
+		scene: &crate::outputs::Scene,
+		parked: &mut [crate::outputs::Parked],
+		children: &crate::layers::WindowChildren,
+		rim_only: bool,
+	) -> bool {
 		self.dmabufs.prune();
 		// Use the same cropped parent and GPU import path for a lone overlay.
 		let lone = scene
@@ -621,8 +650,16 @@ impl Scanout {
 			.iter()
 			.any(|p| !p.above() && scene.visible_panel(p));
 		let reusable = self.tile_images.len() == tiles.len() && self.lower.is_some() == lower_layer;
-		let changed_panel_rects = self.scoped_panel_rects(scene);
-		let panel_only = !scene.floating
+		if rim_only && !reusable {
+			return false;
+		}
+		let changed_panel_rects = if rim_only {
+			None
+		} else {
+			self.scoped_panel_rects(scene)
+		};
+		let panel_only = !rim_only
+			&& !scene.floating
 			&& !scene.has_window_popups()
 			&& scene.changed_tiles.is_empty()
 			&& changed_panel_rects.is_some()
@@ -632,14 +669,23 @@ impl Scanout {
 			if self.stats {
 				eprintln!("KMS panels_only={} app_upload_bytes=0", panel_rects.len());
 			}
-			return;
+			return true;
 		}
-		let partial = reusable
-			&& !scene.floating
-			&& !scene.has_window_popups()
-			&& !scene.changed_tiles.is_empty()
-			&& scene.changed_tiles.len() < tiles.len()
-			&& (scene.changed_panels.is_empty() || changed_panel_rects.is_some());
+		let target_tiles = if rim_only {
+			&scene.rim_tiles
+		} else {
+			&scene.changed_tiles
+		};
+		let partial = if rim_only {
+			true
+		} else {
+			reusable
+				&& !scene.floating
+				&& !scene.has_window_popups()
+				&& !scene.changed_tiles.is_empty()
+				&& scene.changed_tiles.len() < tiles.len()
+				&& (scene.changed_panels.is_empty() || changed_panel_rects.is_some())
+		};
 		// Layout changes invalidate the scene. Tile order is stable between
 		// full repaints, even when keyboard focus moves to another client.
 		if !partial {
@@ -664,7 +710,7 @@ impl Scanout {
 		let mut bytes = 0usize;
 		let mut dirty_rects: Vec<region::Region> = Vec::new();
 		for (index, (surface, rect)) in tiles.iter().enumerate() {
-			if partial && !scene.changed_tiles.contains(surface) {
+			if partial && !target_tiles.contains(surface) {
 				continue;
 			}
 			let area = scene.scale.tile_bounds(*rect);
@@ -945,8 +991,16 @@ impl Scanout {
 			self.paint_panels(scene, true, partial.then_some(dirty_rects.as_slice()));
 		}
 		if self.stats {
-			eprintln!("KMS tiles uploaded={uploads} app_upload_bytes={bytes}");
+			if rim_only {
+				eprintln!(
+					"KMS rim_only={} app_upload_bytes={bytes}",
+					dirty_rects.len()
+				);
+			} else {
+				eprintln!("KMS tiles uploaded={uploads} app_upload_bytes={bytes}");
+			}
 		}
+		true
 	}
 	fn scoped_panel_rects(&self, scene: &crate::outputs::Scene) -> Option<Vec<region::Region>> {
 		if scene.changed_panels.is_empty() {
@@ -1582,4 +1636,20 @@ fn test_damage_scoped_rects_fractional_scale() {
 	// Empty damage falls back to the full panel bounds.
 	let rects = Scanout::damage_scoped_rects(5, 3, bounds, &[]);
 	assert_eq!(rects, [bounds]);
+}
+
+#[test]
+fn test_scanout_repaint_rim_only_rejects_unreusable_scene() -> Result<()> {
+	use smithay::reexports::wayland_server::Display;
+
+	let Ok(mut output) = Scanout::new(4, 2) else {
+		return Ok(());
+	};
+	let display = Display::<crate::server::App>::new()?;
+	let mut scene = crate::outputs::Scene::new(&display.handle(), "test");
+	let children = crate::layers::WindowChildren::default();
+	assert!(!output.repaint_rim_only(&scene, &mut [], &children));
+	scene.floating = true;
+	assert!(!output.repaint_rim_only(&scene, &mut [], &children));
+	Ok(())
 }

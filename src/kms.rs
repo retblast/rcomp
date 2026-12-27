@@ -896,6 +896,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					});
 					scene.dirty = false;
 					scene.rim_dirty = false;
+					scene.rim_tiles.clear();
 					scene.changed_tiles.clear();
 					scene.changed_panels.clear();
 					scene.pending_damage.clear();

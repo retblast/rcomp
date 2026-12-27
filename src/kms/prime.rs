@@ -95,6 +95,7 @@ impl DisplayHead {
 		let composed =
 			app.has_panels() || !app.tiles.is_empty() || app.has_window_popups() || lone_overlay;
 		let refresh = app.dirty;
+		let rim_only = !refresh && app.rim_dirty;
 		if !sliding
 			&& refresh
 			&& let Some(frame) = &app.direct
@@ -159,10 +160,13 @@ impl DisplayHead {
 				}
 			}
 		}
-		if stats && !refresh {
+		if stats && !refresh && !rim_only {
 			eprintln!("KMS cursor-only app_upload_bytes=0");
 		}
-		if !sliding && refresh && composed {
+		if !sliding
+			&& composed
+			&& (refresh || (rim_only && !self.renderer.repaint_rim_only(app, parked, children)))
+		{
 			self.renderer.compose_tiles(app, parked, children);
 		}
 		let (buffer, fb) = &mut self.buffers[self.back];

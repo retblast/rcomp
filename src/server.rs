@@ -1112,13 +1112,19 @@ impl App {
 				// Redraw any tile that just exited the border band one final
 				// time so its last rim glint is erased cleanly instead of stuck.
 				let prev = std::mem::replace(&mut self.rim_active, hit.clone());
-				let dirty_count = hit.len() + prev.iter().filter(|s| !hit.contains(s)).count();
-				if dirty_count > 0 {
+				let exiting: Vec<WlSurface> =
+					prev.into_iter().filter(|s| !hit.contains(s)).collect();
+				if !hit.is_empty() || !exiting.is_empty() {
 					let scene = &mut self.scenes[idx];
 					// Only mark `rim_dirty` — never `scene.dirty` / `invalidate()` —
 					// so moving the cursor near a border never forces a full-output
 					// repaint or wakes up rshell with frame callbacks.
 					scene.rim_dirty = true;
+					for surface in hit.into_iter().chain(exiting) {
+						if !scene.rim_tiles.contains(&surface) {
+							scene.rim_tiles.push(surface);
+						}
+					}
 				}
 			}
 		}
