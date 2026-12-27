@@ -197,6 +197,11 @@ struct PendingFlip {
 	started: Instant,
 }
 
+struct ReadyFlip {
+	fb: framebuffer::Handle,
+	pending: PendingFlip,
+}
+
 const BUFFER_COUNT: usize = 3;
 // A missing page flip event must not freeze the head forever.
 const FLIP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -215,6 +220,7 @@ struct DisplayHead {
 	power_failed: bool,
 	cursor: cursor::Cursor,
 	pending: Option<PendingFlip>,
+	ready: Option<ReadyFlip>,
 	front: Option<prime::ScanoutBuffer>,
 	retired: Option<prime::ScanoutBuffer>,
 	output: Output,
@@ -316,6 +322,7 @@ impl DisplayHead {
 			power_failed: false,
 			cursor: cursor::Cursor::new(),
 			pending: None,
+			ready: None,
 			front: None,
 			retired: None,
 			output,
@@ -346,6 +353,7 @@ impl DisplayHead {
 	}
 
 	fn disable(mut self, card: &Card) -> Result<()> {
+		self.ready = None;
 		self.cursor.disable(card, self.output.crtc)?;
 		self.color_props.destroy_previous_blob(card);
 		card.set_crtc(self.output.crtc, None, (0, 0), &[], None)?;
@@ -635,6 +643,21 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					if stats {
 						eprintln!("KMS flip complete sequence={}", flip.frame);
 					}
+					if let Some(mut next) = head.ready.take() {
+						match head.flip_ready(&card, next.fb) {
+							Ok(()) => {
+								next.pending.started = Instant::now();
+								head.pending = Some(next.pending);
+								if stats {
+									eprintln!("KMS triple-buffer flip promoted");
+								}
+							}
+							Err(error) => {
+								eprintln!("KMS ready flip failed on {}: {error}", head.output.name);
+								app.scenes[index].invalidate();
+							}
+						}
+					}
 				}
 			}
 		}
@@ -651,6 +674,12 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				let Some(flip_data) = head.pending.take() else {
 					continue;
 				};
+				if let Some(dropped) = head.ready.take() {
+					dropped
+						.pending
+						.callbacks
+						.complete(start.elapsed().as_millis() as u32);
+				}
 				eprintln!(
 					"KMS page flip stalled on {} after {} ms; releasing pending state",
 					head.output.name,
@@ -843,7 +872,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					continue;
 				}
 				let scene = &mut app.scenes[i];
-				if (scene.dirty || scene.rim_dirty || head.cursor.dirty) && head.pending.is_none() {
+				let needs_frame = scene.dirty || scene.rim_dirty || head.cursor.dirty;
+				let can_submit = head.pending.is_none();
+				let can_prepare = head.pending.is_some() && head.ready.is_none() && !locked;
+				if needs_frame && (can_submit || can_prepare) {
 					let rim_only = !scene.dirty && scene.rim_dirty;
 					if !locked && slide != 0. {
 						head.renderer.slide(&app, i, slide);
@@ -864,14 +896,26 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						px - f64::from(origin.x),
 						py - f64::from(origin.y),
 					)));
-					head.submit(
-						&card,
-						scene,
-						&mut app.parked,
-						&app.window_children,
-						lock_view,
-						!locked && slide != 0.,
-					)?;
+					let prepared_fb = if can_submit {
+						head.submit(
+							&card,
+							scene,
+							&mut app.parked,
+							&app.window_children,
+							lock_view,
+							!locked && slide != 0.,
+						)?;
+						None
+					} else {
+						head.prepare_next(
+							&card,
+							scene,
+							&mut app.parked,
+							&app.window_children,
+							lock_view,
+							!locked && slide != 0.,
+						)?
+					};
 					// Only release frame callbacks when the scene actually
 					// changed; compositor-only rim/cursor redraws must not
 					// wake up rshell or client apps at 60 Hz.
@@ -882,7 +926,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						}
 						callbacks.complete(start.elapsed().as_millis() as u32);
 					}
-					head.pending = Some(PendingFlip {
+					let flip_state = PendingFlip {
 						feedback: presentation::Feedback::submitted(
 							scene,
 							lock_view,
@@ -893,7 +937,15 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						callbacks: Default::default(),
 						lock_epoch: app.lock.pending_epoch(),
 						started: Instant::now(),
-					});
+					};
+					if can_submit {
+						head.pending = Some(flip_state);
+					} else if let Some(fb) = prepared_fb {
+						head.ready = Some(ReadyFlip {
+							fb,
+							pending: flip_state,
+						});
+					}
 					scene.dirty = false;
 					scene.rim_dirty = false;
 					scene.rim_tiles.clear();

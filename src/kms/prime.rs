@@ -58,6 +58,51 @@ impl DisplayHead {
 		lock: Option<Option<&crate::lock::Entry>>,
 		sliding: bool,
 	) -> Result<()> {
+		self.submit_inner(card, app, parked, children, lock, sliding, true)
+			.map(|_| ())
+	}
+
+	/// Pre-render the next frame into the spare 3rd buffer without calling
+	/// `page_flip` while another flip is still in flight. Returns the
+	/// framebuffer handle to flip once the pending flip completes, or `None`
+	/// when pre-rendering should be skipped (lock screen or direct scanout).
+	pub(super) fn prepare_next(
+		&mut self,
+		card: &Card,
+		app: &mut Scene,
+		parked: &mut [crate::outputs::Parked],
+		children: &crate::layers::WindowChildren,
+		lock: Option<Option<&crate::lock::Entry>>,
+		sliding: bool,
+	) -> Result<Option<framebuffer::Handle>> {
+		if lock.is_some() {
+			return Ok(None);
+		}
+		self.submit_inner(card, app, parked, children, None, sliding, false)
+	}
+
+	/// Flip a previously pre-rendered framebuffer right after the pending flip
+	/// finishes.
+	pub(super) fn flip_ready(&mut self, card: &Card, fb: framebuffer::Handle) -> Result<()> {
+		card.page_flip(self.output.crtc, fb, PageFlipFlags::EVENT, None)?;
+		self.retired = self.front.take();
+		Ok(())
+	}
+
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "keeps submit and prepare_next on one rendering path"
+	)]
+	fn submit_inner(
+		&mut self,
+		card: &Card,
+		app: &mut Scene,
+		parked: &mut [crate::outputs::Parked],
+		children: &crate::layers::WindowChildren,
+		lock: Option<Option<&crate::lock::Entry>>,
+		sliding: bool,
+		flip: bool,
+	) -> Result<Option<framebuffer::Handle>> {
 		let stats = self.renderer.stats;
 		if let Some(entry) = lock {
 			self.renderer.release_blur();
@@ -80,7 +125,7 @@ impl DisplayHead {
 			card.page_flip(self.output.crtc, *fb, PageFlipFlags::EVENT, None)?;
 			self.retired = self.front.take();
 			self.back = (self.back + 1) % super::BUFFER_COUNT;
-			return Ok(());
+			return Ok(None);
 		}
 		if !sliding {
 			self.renderer.prune_panels(app, children);
@@ -96,7 +141,8 @@ impl DisplayHead {
 			app.has_panels() || !app.tiles.is_empty() || app.has_window_popups() || lone_overlay;
 		let refresh = app.dirty;
 		let rim_only = !refresh && app.rim_dirty;
-		if !sliding
+		if flip
+			&& !sliding
 			&& refresh
 			&& let Some(frame) = &app.direct
 		{
@@ -139,7 +185,7 @@ impl DisplayHead {
 						if stats {
 							eprintln!("KMS direct upload_bytes=0");
 						}
-						return Ok(());
+						return Ok(None);
 					}
 					Err(error) => eprintln!("KMS direct scanout unavailable: {error}"),
 				}
@@ -189,10 +235,13 @@ impl DisplayHead {
 				!sliding && refresh && !composed,
 			)?;
 		}
-		card.page_flip(self.output.crtc, *fb, PageFlipFlags::EVENT, None)?;
-		self.retired = self.front.take();
+		let ready_fb = *fb;
+		if flip {
+			card.page_flip(self.output.crtc, ready_fb, PageFlipFlags::EVENT, None)?;
+			self.retired = self.front.take();
+		}
 		self.back = (self.back + 1) % super::BUFFER_COUNT;
-		Ok(())
+		Ok((!flip).then_some(ready_fb))
 	}
 
 	pub(super) fn retire(&mut self, card: &Card) -> Result<()> {
