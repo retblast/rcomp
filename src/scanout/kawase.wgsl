@@ -77,19 +77,20 @@ fn finish(v: Vertex) -> @location(0) vec4f {
     let base = v.position.xy - v.origin;
     let refraction = params.optics.x;
     let fringe = params.optics.y;
-    if refraction <= 0.0 && fringe <= 0.0 {
-        return expand(base) / 255;
-    }
     let center = (params.rect.xy + params.rect.zw) * 0.5;
     let half_size = max((params.rect.zw - params.rect.xy) * 0.5, vec2f(1.0));
     let radius = min(params.optics.z, min(half_size.x, half_size.y));
     let rel = v.position.xy - center;
     let dist = rounded_box_sdf(rel, half_size, radius);
-    let band = max(refraction, 1.0);
-    // Blend only the pixel footprint covered by the rounded face.
+    // Rounded clipping ALWAYS applies, even when refraction/fringe are
+    // disabled: discard outside the rounded box and anti-alias the rim.
     if dist >= 0.5 {
         discard;
     }
+    if refraction <= 0.0 && fringe <= 0.0 {
+        return (expand(base) / 255) * clamp(0.5 - dist, 0.0, 1.0);
+    }
+    let band = max(refraction, 1.0);
     if dist <= -band {
         return expand(base) / 255;
     }

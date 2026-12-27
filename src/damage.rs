@@ -1,7 +1,5 @@
 //! Physical damage for the single, untransformed nested surface.
-use smithay::wayland::compositor::Damage;
-#[cfg(test)]
-use smithay::wayland::compositor::SurfaceAttributes;
+use smithay::wayland::compositor::{Damage, SurfaceAttributes};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct Rect(pub i32, pub i32, pub i32, pub i32);
@@ -41,7 +39,6 @@ pub fn regions(changes: &[Damage], size: (i32, i32), full: bool) -> Vec<Rect> {
 /// buffer-coordinate rectangle list. Rects are clamped to `size`. A full
 /// surface damage is returned when the buffer changed size/scale/transform,
 /// or when damage is empty or missing.
-#[cfg(test)]
 pub fn committed_damage(
 	attrs: &SurfaceAttributes,
 	size: (i32, i32),

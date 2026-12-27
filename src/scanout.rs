@@ -126,7 +126,10 @@ impl Scanout {
 			color_bpc: 8,
 			color_dither: crate::color::DitherMode::None,
 			last_apply_color: false,
-			preferences: Default::default(),
+			preferences: meniscus_core::theme::Preferences {
+				compositor_blur: meniscus_core::theme::BlurCapability::Supported,
+				..Default::default()
+			},
 			cursor_light: None,
 			history: Default::default(),
 			backdrop_cache: Default::default(),
@@ -764,16 +767,16 @@ impl Scanout {
 				dirty_rects.push(dirty);
 			}
 			if has_backdrop {
-				// `partial` means this tile's image (and its backdrop) is
-				// retained in the output, so an unchanged cached blur can be
-				// skipped instead of re-running the Kawase passes.
+				// `restore_tile` above overwrote the tile area with the clean
+				// lower layer, so the previous blur is no longer on `image`.
+				// Always re-run the backdrop pass instead of skipping via cache.
 				self.backdrop(
 					&mut encoder,
 					surface,
 					blit,
 					scene.scale.factor(),
 					!scene.floating,
-					(partial, None),
+					(false, None),
 				);
 			}
 			let scaler = self
@@ -900,7 +903,43 @@ impl Scanout {
 				right: bounds.right.min(img_w),
 				bottom: bounds.bottom.min(img_h),
 			};
-			rects.push(bounds);
+			// Narrow to committed buffer damage rects when safe (no subsurfaces
+			// and no material backdrop that would double-blend outside the rect).
+			let sub_rects = if panel.subsurfaces.is_empty() && !crate::material::has_hint(surface) {
+				scene
+					.pending_damage
+					.iter()
+					.find(|(s, _)| s == surface)
+					.map(|(_, d)| d)
+					.filter(|d| !d.is_empty())
+			} else {
+				None
+			};
+			if let Some(damage_rects) = sub_rects {
+				let mut pushed = false;
+				for d in damage_rects {
+					let left = px(r.x.saturating_add(d.0)).max(bounds.x as i32) as u32;
+					let top = px(r.y.saturating_add(d.1)).max(bounds.y as i32) as u32;
+					let right = (px(r.x.saturating_add(d.0).saturating_add(d.2)).max(0) as u32)
+						.min(bounds.right);
+					let bottom = (px(r.y.saturating_add(d.1).saturating_add(d.3)).max(0) as u32)
+						.min(bounds.bottom);
+					if right > left && bottom > top {
+						rects.push(region::Region {
+							x: left,
+							y: top,
+							right,
+							bottom,
+						});
+						pushed = true;
+					}
+				}
+				if !pushed {
+					rects.push(bounds);
+				}
+			} else {
+				rects.push(bounds);
+			}
 		}
 		Some(rects)
 	}
@@ -932,20 +971,27 @@ impl Scanout {
 			.filter(|p| p.above() == above && scene.visible_panel(p))
 		{
 			let r = panel.rect;
-			if let Some(rects) = dirty {
+			let panel_clips: Vec<region::Region> = if let Some(rects) = dirty {
 				let pr = region::Region {
 					x: px(r.x).max(0) as u32,
 					y: px(r.y).max(0) as u32,
 					right: px(r.x + r.w).max(0) as u32,
 					bottom: px(r.y + r.h).max(0) as u32,
 				};
-				let hits = rects.iter().any(|d| {
-					d.x < pr.right && d.right > pr.x && d.y < pr.bottom && d.bottom > pr.y
-				});
-				if !hits {
+				let matching: Vec<region::Region> = rects
+					.iter()
+					.copied()
+					.filter(|d| {
+						d.x < pr.right && d.right > pr.x && d.y < pr.bottom && d.bottom > pr.y
+					})
+					.collect();
+				if matching.is_empty() {
 					continue;
 				}
-			}
+				matching
+			} else {
+				Vec::new()
+			};
 			let scaler = self
 				.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
@@ -1026,14 +1072,28 @@ impl Scanout {
 					.dmabufs
 					.get_or_import(&self.device, direct, |v| scaler.bind_view(&self.device, v))
 				{
-					scaler.paint(
-						&mut encoder,
-						&self.queue,
-						&self.image_view,
-						(self.image.width(), self.image.height()),
-						group,
-						blit,
-					);
+					if panel_clips.is_empty() {
+						scaler.paint(
+							&mut encoder,
+							&self.queue,
+							&self.image_view,
+							(self.image.width(), self.image.height()),
+							group,
+							blit,
+						);
+					} else {
+						for clip in &panel_clips {
+							scaler.paint_clipped(
+								&mut encoder,
+								&self.queue,
+								&self.image_view,
+								(self.image.width(), self.image.height()),
+								group,
+								blit,
+								Some(*clip),
+							);
+						}
+					}
 					if self.stats {
 						eprintln!("KMS panel dmabuf_import=1 {w}x{h} upload_bytes=0");
 					}
@@ -1048,14 +1108,28 @@ impl Scanout {
 					self.panels
 						.texture(source, scaler, &self.device, &self.queue, self.stats)
 				{
-					scaler.paint(
-						&mut encoder,
-						&self.queue,
-						&self.image_view,
-						(self.image.width(), self.image.height()),
-						&group,
-						blit,
-					);
+					if panel_clips.is_empty() {
+						scaler.paint(
+							&mut encoder,
+							&self.queue,
+							&self.image_view,
+							(self.image.width(), self.image.height()),
+							&group,
+							blit,
+						);
+					} else {
+						for clip in &panel_clips {
+							scaler.paint_clipped(
+								&mut encoder,
+								&self.queue,
+								&self.image_view,
+								(self.image.width(), self.image.height()),
+								&group,
+								blit,
+								Some(*clip),
+							);
+						}
+					}
 				}
 			}
 			self.queue.submit([encoder.finish()]);

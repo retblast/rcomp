@@ -2,6 +2,8 @@
 //! the requested rectangle plus the filter footprint of subsequent passes.
 use super::Scanout;
 use crate::material::Placement;
+#[cfg(test)]
+use meniscus_core::theme::BlurCapability;
 use meniscus_core::theme::{Preferences, SurfaceTag};
 use smithay::reexports::wayland_server::{
 	Resource, backend::ObjectId, protocol::wl_surface::WlSurface,
@@ -521,7 +523,10 @@ fn test_kawase_filter_padding_includes_outer_channel() {
 			tag,
 			[0, 0, 133, 40],
 			200. / 120.,
-			Preferences::default(),
+			Preferences {
+				compositor_blur: BlurCapability::Supported,
+				..Default::default()
+			},
 			None,
 			12.0,
 		)
@@ -546,7 +551,10 @@ fn test_kawase_filter_padding_includes_outer_channel() {
 
 #[test]
 fn test_kawase_optics_params_respects_role_and_preferences() {
-	let normal = Preferences::default();
+	let normal = Preferences {
+		compositor_blur: BlurCapability::Supported,
+		..Default::default()
+	};
 	let glass = optics_params(
 		SurfaceTag::Glass,
 		[10, 20, 110, 60],
@@ -630,7 +638,7 @@ fn test_kawase_rounded_coverage_preserves_sharp_corners() -> crate::Result<()> {
 				assert_eq!(pixel(31, 31), 255);
 				assert!((150..230).contains(&pixel(3, 3)));
 			} else {
-				assert!(pixel(0, 0) > 0);
+				assert_eq!(pixel(0, 0), 0);
 			}
 		}
 	}

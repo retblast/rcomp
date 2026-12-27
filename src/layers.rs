@@ -9,6 +9,7 @@ use crate::{
 };
 pub use focus::Focus;
 use smithay::{
+	backend::allocator::Buffer as _,
 	output::Output,
 	reexports::wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface},
 	wayland::{
@@ -278,13 +279,24 @@ impl App {
 		};
 		let panel = &mut scene.panels[panel_index];
 		panel.committed = true;
-		let buffer = with_states(surface, |s| {
+		let prev_size = panel
+			.frame
+			.as_ref()
+			.map(|(w, h, _)| (*w as i32, *h as i32))
+			.or_else(|| {
+				panel
+					.direct
+					.as_ref()
+					.map(|d| (d.dma.width() as i32, d.dma.height() as i32))
+			});
+		let (raw_damage, buffer) = with_states(surface, |s| {
 			panel.state = *s.cached_state.get::<State>().current();
 			panel.edge = panel.pending_edge;
 			let mut attrs = s.cached_state.get::<SurfaceAttributes>();
 			let current = attrs.current();
+			let dmg = prev_size.map(|sz| crate::damage::committed_damage(current, sz, false));
 			current.damage.clear();
-			current.buffer.take()
+			(dmg, current.buffer.take())
 		});
 		if panel
 			.edge
@@ -337,6 +349,22 @@ impl App {
 			self.sync_focus();
 			self.refresh_pointer();
 		} else if new_buffer {
+			let panel = &scene.panels[panel_index];
+			let new_size = panel
+				.frame
+				.as_ref()
+				.map(|(w, h, _)| (*w as i32, *h as i32))
+				.or_else(|| {
+					panel
+						.direct
+						.as_ref()
+						.map(|d| (d.dma.width() as i32, d.dma.height() as i32))
+				});
+			if let (Some(dmg), Some(size)) = (raw_damage, new_size)
+				&& prev_size == Some(size)
+			{
+				scene.record_panel_damage(surface, dmg);
+			}
 			scene.damage_panel(surface);
 		}
 		true

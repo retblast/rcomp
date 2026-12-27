@@ -1,5 +1,7 @@
 //! Optional, double-buffered Meniscus backdrop hints.
 use crate::{scale::Blit, server::App};
+#[cfg(test)]
+use meniscus_core::theme::BlurCapability;
 use meniscus_core::theme::{Preferences, SurfaceTag};
 use smithay::{
 	reexports::wayland_server::{
@@ -239,6 +241,15 @@ impl Dispatch<Manager, ()> for App {
 	}
 }
 
+/// Returns true when the surface currently has committed material hint regions.
+pub fn has_hint(surface: &WlSurface) -> bool {
+	with_states(surface, |s| {
+		let mut state = s.cached_state.get::<Hint>();
+		let current = state.current();
+		current.material.is_some() || !current.regions.is_empty()
+	})
+}
+
 /// Resolve all pending hint regions into output-pixel placements, bottom-to-top.
 ///
 /// Returns empty when the surface is opaque or blur is disabled by
@@ -466,7 +477,10 @@ fn test_material_region_clipping_radius_clamp_and_preference_gate() {
 	};
 	let mut hint = Hint::default();
 	hint.add_region("glass", [0., 0., 80., 40.], 40.);
-	let normal = Preferences::default();
+	let normal = Preferences {
+		compositor_blur: BlurCapability::Supported,
+		..Default::default()
+	};
 	let list = resolve_regions(&hint.regions, blit, 2., normal, (0, 0));
 	assert_eq!(list.len(), 1);
 	assert_eq!(list[0].rect, [10, 20, 110, 100]);

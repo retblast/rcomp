@@ -162,6 +162,20 @@ impl Scene {
 		}
 		self.dirty = true;
 	}
+	pub fn record_panel_damage(&mut self, surface: &WlSurface, rects: Vec<crate::damage::Rect>) {
+		if rects.is_empty() {
+			return;
+		}
+		if let Some((_, existing)) = self.pending_damage.iter_mut().find(|(s, _)| s == surface) {
+			if existing.len().saturating_add(rects.len()) <= 32 {
+				existing.extend(rects);
+			} else {
+				existing.clear();
+			}
+		} else {
+			self.pending_damage.push((surface.clone(), rects));
+		}
+	}
 	pub fn front_surface(&self) -> Option<WlSurface> {
 		if self.floating
 			&& let Some((top, _)) = self.tiles.last()
