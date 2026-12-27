@@ -564,6 +564,43 @@ fn allow_activation(has_serial: bool, age_secs: u64) -> bool {
 	has_serial && age_secs < 10
 }
 
+/// True when `(x, y)` lies within `reach` logical pixels of any edge of `rect`
+/// (either inside or outside), so static windows only redraw their rim glint
+/// while the cursor actually moves inside the border band.
+fn pointer_near_border(x: f64, y: f64, rect: crate::tiling::Rect, reach: f64) -> bool {
+	let left = f64::from(rect.x);
+	let top = f64::from(rect.y);
+	let right = left + f64::from(rect.w);
+	let bottom = top + f64::from(rect.h);
+	if x < left - reach || x > right + reach || y < top - reach || y > bottom + reach {
+		return false;
+	}
+	let inside = x >= left && x <= right && y >= top && y <= bottom;
+	if !inside {
+		return true;
+	}
+	let edge_dist = (x - left).min(right - x).min(y - top).min(bottom - y);
+	edge_dist <= reach
+}
+
+#[test]
+fn test_server_pointer_near_border_checks_perimeter_band() {
+	let rect = crate::tiling::Rect {
+		x: 100,
+		y: 100,
+		w: 600,
+		h: 500,
+	};
+	// Deep inside center: skip redraw.
+	assert!(!pointer_near_border(400.0, 350.0, rect, 140.0));
+	// Just inside left edge: redraw.
+	assert!(pointer_near_border(150.0, 350.0, rect, 140.0));
+	// Just outside top edge: redraw.
+	assert!(pointer_near_border(400.0, 40.0, rect, 140.0));
+	// Far outside: skip redraw.
+	assert!(!pointer_near_border(400.0, -200.0, rect, 140.0));
+}
+
 #[test]
 fn test_server_allow_activation_requires_serial_and_fresh_token() {
 	assert!(!allow_activation(false, 0));
@@ -1009,6 +1046,7 @@ impl App {
 		{
 			self.follow_window(&Self::input_root(surface));
 		}
+		let prev_location = p.current_location();
 		let location = position
 			.map(Into::into)
 			.unwrap_or_else(|| p.current_location());
@@ -1047,6 +1085,39 @@ impl App {
 			})
 		});
 		self.light.publish(recipient, location.x, location.y, local);
+		if self.standalone
+			&& !self.is_locked()
+			&& position.is_some()
+			&& (location.x != prev_location.x || location.y != prev_location.y)
+		{
+			let ox = f64::from(self.at_x(location.x).output.current_location().x);
+			let idx = self
+				.scenes
+				.iter()
+				.rposition(|s| s.enabled && location.x >= f64::from(s.output.current_location().x))
+				.unwrap_or(0);
+			let scene = &mut self.scenes[idx];
+			if !(scene.fullscreen && scene.tiles.len() == 1) {
+				let lx = location.x - ox;
+				let ly = location.y;
+				let reach = 140.0;
+				let hit: Vec<WlSurface> = scene
+					.tiles
+					.iter()
+					.filter(|(_, r)| pointer_near_border(lx, ly, *r, reach))
+					.map(|(s, _)| s.clone())
+					.collect();
+				if !hit.is_empty() {
+					if scene.floating {
+						scene.invalidate();
+					} else {
+						for s in hit {
+							scene.damage_surface(&s);
+						}
+					}
+				}
+			}
+		}
 		self.sync_cursor_capture_at(Some((location.x, location.y)));
 	}
 	pub fn pointer_position(&self) -> (f64, f64) {
