@@ -235,9 +235,7 @@ impl DisplayHead {
 			for warning in cfg.validate_and_clamp() {
 				eprintln!("Color config {}: {warning}", output.name);
 			}
-			app.color.output = cfg.to_output_state_with_edid(&app.color.edid);
-			app.color.use_edid_defaults = cfg.use_edid_defaults;
-			app.color.auto_hdr = crate::color::AutoHdrState::new(cfg.auto_hdr);
+			app.color.apply_config(cfg);
 		}
 		let clock_mhz = f64::from(output.mode.clock()) / 1000.0;
 		let encoding = if output.name.starts_with("DP-") || output.name.starts_with("eDP-") {

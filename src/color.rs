@@ -37,7 +37,7 @@ pub struct SceneColor {
 	pub auto_hdr: AutoHdrState,
 	pub cache: TransformCache,
 	pub tx: KmsTransaction,
-	pub use_edid_defaults: bool,
+	pub requested: MonitorColorConfig,
 	pub needs_apply: bool,
 }
 
@@ -56,6 +56,7 @@ impl SceneColor {
 			dither_mode: DitherMode::None,
 			fallback_reason: None,
 		};
+		let requested = MonitorColorConfig::sdr_default(connector.clone());
 		let tx = KmsTransaction::new(KmsColorState::safe_sdr(connector, 0x3432_5258));
 		Self {
 			output,
@@ -66,23 +67,25 @@ impl SceneColor {
 			auto_hdr: AutoHdrState::new(AutoHdrConfig::default()),
 			cache: TransformCache::new(),
 			tx,
-			use_edid_defaults: false,
+			requested,
 			needs_apply: false,
 		}
 	}
 
-	/// Builds a persistable `MonitorColorConfig` snapshot from the current state.
+	/// Builds a persistable `MonitorColorConfig` snapshot from the requested
+	/// settings, keeping saved overrides while EDID comparison mode is active.
 	pub fn to_config(&self, connector: String) -> MonitorColorConfig {
-		MonitorColorConfig {
-			connector,
-			mode: self.output.mode,
-			sdr_white_in_hdr_nits: self.output.sdr_white_in_hdr_nits.get(),
-			peak_luminance_nits: self.output.peak_luminance_override.map(|v| v.get()),
-			tone_map: self.output.tone_map,
-			night_light_kelvin: self.output.night_light_kelvin,
-			auto_hdr: self.auto_hdr.config,
-			use_edid_defaults: self.use_edid_defaults,
-		}
+		let mut config = self.requested.clone();
+		config.connector = connector;
+		config
+	}
+
+	/// Applies validated requested settings to the active output state.
+	pub fn apply_config(&mut self, config: MonitorColorConfig) {
+		self.output = config.to_output_state_with_edid(&self.edid);
+		self.blend = self.output.blend_state();
+		self.auto_hdr = AutoHdrState::new(config.auto_hdr);
+		self.requested = config;
 	}
 
 	/// Recomputes blend state and link plan for the current monitor mode.
@@ -117,8 +120,8 @@ impl SceneColor {
 			math::luminance_scale_factor(state::Luminance::sdr_default(), self.output.luminance());
 		ColorTelemetry::from_state(
 			&self.plan,
+			&self.requested,
 			luminance_factor,
-			self.use_edid_defaults,
 			&self.edid,
 			self.cache.hits,
 			self.cache.misses,

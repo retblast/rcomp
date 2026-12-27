@@ -170,6 +170,7 @@ fn main() -> Result<()> {
 			return ipc::action::send(generation, command, next()?.parse()?);
 		}
 		if (option == "--drop-window" && args.len() == 4)
+			|| (args.len() == 2 && option == "--cursor-position")
 			|| (args.len() == 3
 				&& matches!(
 					option.to_str(),
@@ -190,6 +191,8 @@ fn main() -> Result<()> {
 					serial: next()?.parse()?,
 					workspace: workspace::Id::from_raw(next()?.parse()?),
 				}
+			} else if option == "--cursor-position" {
+				ipc::action::Command::CursorPosition
 			} else {
 				ipc::action::parse(option.to_str().ok_or("invalid option")?, next()?)?
 			};
@@ -216,7 +219,7 @@ fn main() -> Result<()> {
 			return kms::run(std::path::Path::new(&path), &inputs, rshell);
 		}
 		return Err(
-			"usage: rcomp [--snapshot | --watch | --drop-window GENERATION SERIAL WORKSPACE ACTION | --logout GENERATION confirm ACTION | --keyboard-layout GENERATION es|us|next ACTION | (--focus-workspace | --focus-window | --close-window) GENERATION ID ACTION | --drm DEVICE|auto [--rshell] [--input DEVICE]...]"
+			"usage: rcomp [--snapshot | --watch | --drop-window GENERATION SERIAL WORKSPACE ACTION | --cursor-position GENERATION ACTION | --logout GENERATION confirm ACTION | --keyboard-layout GENERATION es|us|next ACTION | (--focus-workspace | --focus-window | --close-window) GENERATION ID ACTION | --drm DEVICE|auto [--rshell] [--input DEVICE]...]"
 				.into(),
 		);
 	}

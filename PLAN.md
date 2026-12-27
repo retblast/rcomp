@@ -978,7 +978,16 @@ Both rectangle types use output-local logical coordinates (`x`, `y`, `w`, `h`).
 In `set_color`, omit `peak_nits` to keep the override, send a number to set
 it or send `null` to clear it. Comparing with EDID defaults preserves saved
 overrides. A settings read or write failure returns `unavailable` and leaves
-the active color state unchanged.
+the active color state unchanged. `outputs[].color` reports the requested
+`sdr_white_in_hdr_nits`, `peak_luminance_nits`, `tone_map`,
+`night_light_kelvin` and `auto_hdr` fields next to the effective state.
+Comparison mode keeps the saved requested values in those fields.
+
+For passive pointer sampling and drag tracking, send
+`{"version":1,"generation":"SESSION_UUID","action":N,"cursor_position":null}`.
+The reply includes `"cursor":{"x":...,"y":...}` in global logical
+coordinates. `rcomp --cursor-position GENERATION ACTION` prints the same
+reply. The query changes no compositor state and starts no timer.
 
 A floating window move adds `workspace_drag` to the snapshot. Both
 Super+left drag and an accepted XDG move request use the same fields.
