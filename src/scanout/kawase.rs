@@ -1,6 +1,7 @@
 //! Reuse one pair of intermediate targets per output. Each pass only writes
 //! the requested rectangle plus the filter footprint of subsequent passes.
 use super::Scanout;
+use crate::material::Placement;
 use meniscus_core::theme::{Preferences, SurfaceTag};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use wgpu::*;
@@ -37,7 +38,12 @@ impl Pyramid {
 					module: &shader,
 					entry_point: Some(entry),
 					compilation_options: Default::default(),
-					targets: &[Some(format.into())],
+					targets: &[Some(ColorTargetState {
+						format,
+						blend: (entry == "finish")
+							.then_some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+						write_mask: ColorWrites::ALL,
+					})],
 				}),
 				primitive: Default::default(),
 				multisample: Default::default(),
@@ -171,16 +177,17 @@ fn surface_optics(tag: SurfaceTag, prefs: Preferences) -> (f32, f32) {
 
 fn optics_params(
 	tag: SurfaceTag,
-	[l, t, r, b]: [u32; 4],
+	[l, t, r, b]: [i32; 4],
 	scale: f64,
 	prefs: Preferences,
 	cursor_light: Option<(f64, f64)>,
+	radius: f32,
 ) -> [f32; 12] {
 	let (refraction_px, chromatic_fringe) = surface_optics(tag, prefs);
 	let scale_f = scale as f32;
 	let width = r.saturating_sub(l) as f32;
 	let height = b.saturating_sub(t) as f32;
-	let radius = (12.0 * scale_f).min(width.min(height) * 0.5);
+	let radius = radius.min(width.min(height) * 0.5);
 	let (lx, ly, active) = match cursor_light {
 		Some((x, y)) => ((x * scale) as f32, (y * scale) as f32, 1.0),
 		None => (0.0, 0.0, 0.0),
@@ -231,107 +238,131 @@ impl Scanout {
 		scale: f64,
 		tiled: bool,
 	) {
-		let Some((crate::material::Material { rect, tag, optics }, mask)) =
-			crate::material::region(surface, blit, scale, self.preferences)
-		else {
-			return;
-		};
-		let size = self.image.size();
-		let [l, t, r, b] = rect.map(|edge| edge.max(0) as u32);
-		let (r, b) = (r.min(size.width), b.min(size.height));
-		if l >= r || t >= b {
+		let placements = crate::material::regions(surface, blit, scale, self.preferences);
+		if placements.is_empty() {
 			return;
 		}
-		let params = optics_params(
-			if optics { tag } else { SurfaceTag::None },
-			[l, t, r, b],
-			scale,
-			self.preferences,
-			self.cursor_light,
-		);
-		let glass = tag == SurfaceTag::Glass;
-		let pads = filter_padding(glass, &params);
+		self.draw_backdrop(encoder, &placements, scale, tiled);
+	}
+
+	/// Paint every pending region bottom-to-top. Each region renders its own
+	/// Kawase pyramid over the current output (glass: half-res only, frost:
+	/// half plus quarter-res) and blends into it, so mixed Glass/Frost roles
+	/// keep distinct blur results per region.
+	fn draw_backdrop(
+		&mut self,
+		encoder: &mut CommandEncoder,
+		placements: &[Placement],
+		scale: f64,
+		tiled: bool,
+	) {
+		let size = self.image.size();
 		let pyramid = self
 			.pyramid
 			.get_or_insert_with(|| Pyramid::new(&self.device, &self.image));
-		let old = pyramid.scratch.as_ref().map_or([0; 2], |s| s.extent);
-		let (ox, w) = span(l, r, size.width, old[0], pads[0]);
-		let (oy, h) = span(t, b, size.height, old[1], pads[0]);
-		if old != [w, h] {
-			pyramid.scratch = Some(pyramid.allocate(&self.device, &self.image, [w, h]));
-			if self.stats {
-				eprintln!("KMS blur_scratch_bytes={}", bytes([w, h]));
-			}
-		}
-		let Some(scratch) = &pyramid.scratch else {
-			return;
-		};
-		// Filter taps outside the tile must also see the clean wallpaper.
-		let start = if tiled && let Some(lower) = &mut self.lower {
-			&*lower.source.get_or_insert_with(|| {
-				let view = lower.texture.create_view(&Default::default());
-				pyramid.bind(&self.device, &pyramid.start, &view)
-			})
-		} else {
-			&scratch.sources[0]
-		};
-		let bytes = optics_bytes(params);
-		if pyramid.last_optics != Some(bytes) {
-			self.queue.write_buffer(&pyramid.optics, 0, &bytes);
-			pyramid.last_optics = Some(bytes);
-		}
-		// The instance index carries the aligned origin in quarter pixels.
-		let origin = (ox / 4) | ((oy / 4) << 16);
-		for (i, (target, pad)) in [1, 2, 1, 0].into_iter().zip(pads).enumerate() {
-			if glass && (i == 1 || i == 2) {
+		for placement in placements {
+			let [l, t, r, b] = placement.rect.map(|edge| edge.max(0) as u32);
+			let (r, b) = (r.min(size.width), b.min(size.height));
+			if l >= r || t >= b {
 				continue;
 			}
-			let div = 1 << target;
-			let x = l.saturating_sub(pad) / div;
-			let y = t.saturating_sub(pad) / div;
-			let right = (r + pad).min(size.width).div_ceil(div);
-			let bottom = (b + pad).min(size.height).div_ceil(div);
-			let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-				color_attachments: &[Some(RenderPassColorAttachment {
-					view: &scratch.views[target],
-					depth_slice: None,
-					resolve_target: None,
-					ops: Operations {
-						load: LoadOp::Load,
-						store: StoreOp::Store,
-					},
-				})],
-				..Default::default()
-			});
-			pass.set_pipeline(match i {
-				0 => &pyramid.start,
-				1 => &pyramid.down,
-				2 => &pyramid.up,
-				_ => &pyramid.finish,
-			});
-			pass.set_bind_group(0, if i == 0 { start } else { &scratch.sources[i] }, &[]);
-			let (dx, dy) = if target == 0 {
-				(0, 0)
-			} else {
-				(ox / div, oy / div)
-			};
-			if target == 0 && !mask.is_empty() {
-				for part in &mask {
-					let [x, y, end_x, end_y] = part.map(|v| v.max(0) as u32);
-					let w = end_x.min(r).saturating_sub(x);
-					let h = end_y.min(b).saturating_sub(y);
-					if w > 0 && h > 0 {
-						pass.set_scissor_rect(x, y, w, h);
-						pass.draw(0..3, origin..origin + 1);
-					}
+			let glass = placement.tag == SurfaceTag::Glass;
+			let params = optics_params(
+				if placement.optics {
+					placement.tag
+				} else {
+					SurfaceTag::None
+				},
+				placement.rect,
+				scale,
+				self.preferences,
+				self.cursor_light,
+				placement.radius,
+			);
+			let pads = filter_padding(glass, &params);
+			// Clip the scissor to the output without moving the rounded corners.
+			let old = pyramid.scratch.as_ref().map_or([0; 2], |s| s.extent);
+			let (ox, w) = span(l, r, size.width, old[0], pads[0]);
+			let (oy, h) = span(t, b, size.height, old[1], pads[0]);
+			if old != [w, h] {
+				pyramid.scratch = Some(pyramid.allocate(&self.device, &self.image, [w, h]));
+				if self.stats {
+					eprintln!("KMS blur_scratch_bytes={}", bytes([w, h]));
 				}
-				continue;
 			}
-			pass.set_scissor_rect(x - dx, y - dy, right - x, bottom - y);
-			pass.draw(0..3, origin..origin + 1);
-		}
-		if self.stats {
-			eprintln!("KMS material={} bounds={l},{t},{r},{b}", tag.as_str());
+			let Some(scratch) = &pyramid.scratch else {
+				return;
+			};
+			// Filter taps outside the tile must also see the clean wallpaper.
+			let start = if tiled && let Some(lower) = &mut self.lower {
+				&*lower.source.get_or_insert_with(|| {
+					let view = lower.texture.create_view(&Default::default());
+					pyramid.bind(&self.device, &pyramid.start, &view)
+				})
+			} else {
+				&scratch.sources[0]
+			};
+			let bytes = optics_bytes(params);
+			if pyramid.last_optics != Some(bytes) {
+				self.queue.write_buffer(&pyramid.optics, 0, &bytes);
+				pyramid.last_optics = Some(bytes);
+			}
+			// The instance index carries the aligned origin in quarter pixels.
+			let origin = (ox / 4) | ((oy / 4) << 16);
+			for (i, (target, pad)) in [1, 2, 1, 0].into_iter().zip(pads).enumerate() {
+				if glass && (i == 1 || i == 2) {
+					continue;
+				}
+				let div = 1 << target;
+				let x = l.saturating_sub(pad) / div;
+				let y = t.saturating_sub(pad) / div;
+				let right = (r + pad).min(size.width).div_ceil(div);
+				let bottom = (b + pad).min(size.height).div_ceil(div);
+				let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+					color_attachments: &[Some(RenderPassColorAttachment {
+						view: &scratch.views[target],
+						depth_slice: None,
+						resolve_target: None,
+						ops: Operations {
+							load: LoadOp::Load,
+							store: StoreOp::Store,
+						},
+					})],
+					..Default::default()
+				});
+				pass.set_pipeline(match i {
+					0 => &pyramid.start,
+					1 => &pyramid.down,
+					2 => &pyramid.up,
+					_ => &pyramid.finish,
+				});
+				pass.set_bind_group(0, if i == 0 { start } else { &scratch.sources[i] }, &[]);
+				let (dx, dy) = if target == 0 {
+					(0, 0)
+				} else {
+					(ox / div, oy / div)
+				};
+				if target == 0 && !placement.mask.is_empty() {
+					for part in &placement.mask {
+						let [x, y, end_x, end_y] = part.map(|v| v.max(0) as u32);
+						let w = end_x.min(r).saturating_sub(x);
+						let h = end_y.min(b).saturating_sub(y);
+						if w > 0 && h > 0 {
+							pass.set_scissor_rect(x, y, w, h);
+							pass.draw(0..3, origin..origin + 1);
+						}
+					}
+					continue;
+				}
+				pass.set_scissor_rect(x - dx, y - dy, right - x, bottom - y);
+				pass.draw(0..3, origin..origin + 1);
+			}
+			if self.stats {
+				eprintln!(
+					"KMS material={} bounds={l},{t},{r},{b}",
+					placement.tag.as_str()
+				);
+			}
 		}
 	}
 	pub fn release_blur(&mut self) {
@@ -384,6 +415,7 @@ fn test_kawase_filter_padding_includes_outer_channel() {
 			200. / 120.,
 			Preferences::default(),
 			None,
+			12.0,
 		)
 	};
 	assert_eq!(
@@ -413,6 +445,7 @@ fn test_kawase_optics_params_respects_role_and_preferences() {
 		2.0,
 		normal,
 		Some((50.0, 25.0)),
+		20.0,
 	);
 	assert_eq!(&glass[0..4], &[10.0, 20.0, 110.0, 60.0]);
 	assert_eq!(glass[4], 36.0);
@@ -420,11 +453,15 @@ fn test_kawase_optics_params_respects_role_and_preferences() {
 	assert_eq!(glass[6], 20.0);
 	assert_eq!(&glass[8..11], &[100.0, 50.0, 1.0]);
 
-	let frost = optics_params(SurfaceTag::Frost, [0, 0, 200, 100], 1.0, normal, None);
+	let frost = optics_params(SurfaceTag::Frost, [0, 0, 200, 100], 1.0, normal, None, 12.0);
 	assert_eq!(frost[4], 6.0);
 	assert_eq!(frost[5], 0.12);
 	assert_eq!(frost[6], 12.0);
 	assert_eq!(frost[10], 0.0);
+
+	let clipped = optics_params(SurfaceTag::Glass, [-20, -8, 8, 24], 1.0, normal, None, 12.0);
+	assert_eq!(&clipped[..4], &[-20.0, -8.0, 8.0, 24.0]);
+	assert_eq!(clipped[6], 12.0);
 
 	let reduced = Preferences {
 		reduced_transparency: true,
@@ -436,6 +473,7 @@ fn test_kawase_optics_params_respects_role_and_preferences() {
 		1.0,
 		reduced,
 		Some((10.0, 10.0)),
+		12.0,
 	);
 	assert_eq!(disabled[4], 0.0);
 	assert_eq!(disabled[5], 0.0);
@@ -450,7 +488,79 @@ fn test_kawase_optics_params_respects_role_and_preferences() {
 		1.0,
 		power,
 		Some((10.0, 10.0)),
+		12.0,
 	);
 	assert_eq!(saved[4], 0.0);
 	assert_eq!(saved[5], 0.0);
+}
+
+#[test]
+fn test_kawase_rounded_coverage_preserves_sharp_corners() -> crate::Result<()> {
+	let Ok(mut output) = Scanout::new(32, 32) else {
+		return Ok(());
+	};
+	// Alternating columns converge to mid-gray under either blur kernel.
+	let stripes = (32, 32, [0, 0, 0, 255, 255, 255, 255, 255].repeat(512));
+	for tag in [SurfaceTag::Glass, SurfaceTag::Frost] {
+		for optics in [false, true] {
+			output.upload(Some(&stripes), None);
+			let mut encoder = output.device.create_command_encoder(&Default::default());
+			let placement = crate::material::Placement {
+				tag,
+				rect: [0, 0, 32, 32],
+				radius: 12.0,
+				optics,
+				mask: Vec::new(),
+			};
+			output.draw_backdrop(&mut encoder, &[placement], 1.0, false);
+			output.queue.submit([encoder.finish()]);
+			let mut pixels = [0; 32 * 32 * 4];
+			output.render(None, None, &mut pixels, 128, None, false)?;
+			let pixel = |x: usize, y: usize| pixels[(y * 32 + x) * 4];
+			assert!((120..=136).contains(&pixel(16, 16)));
+			if optics {
+				assert_eq!(pixel(0, 0), 0);
+				assert_eq!(pixel(31, 31), 255);
+				assert!((150..230).contains(&pixel(3, 3)));
+			} else {
+				assert!(pixel(0, 0) > 0);
+			}
+		}
+	}
+	Ok(())
+}
+
+#[test]
+fn test_kawase_mixed_roles_filter_the_composed_backdrop() -> crate::Result<()> {
+	let Ok(mut output) = Scanout::new(64, 64) else {
+		return Ok(());
+	};
+	let row = [[0, 0, 0, 255].repeat(32), [255; 128].to_vec()].concat();
+	let edge = (64, 64, row.repeat(64));
+	let placement = |tag: SurfaceTag, optics: bool| crate::material::Placement {
+		tag,
+		rect: [0, 0, 64, 64],
+		radius: 12.0,
+		optics,
+		mask: Vec::new(),
+	};
+	let mut sample = |tags: &[SurfaceTag]| -> crate::Result<u8> {
+		output.upload(Some(&edge), None);
+		let mut encoder = output.device.create_command_encoder(&Default::default());
+		let placements: Vec<_> = tags.iter().map(|&tag| placement(tag, true)).collect();
+		output.draw_backdrop(&mut encoder, &placements, 1.0, false);
+		output.queue.submit([encoder.finish()]);
+		let mut pixels = [0; 64 * 64 * 4];
+		output.render(None, None, &mut pixels, 256, None, false)?;
+		// Sample the dark side of the step, well away from the bevel.
+		Ok(pixels[(32 * 64 + 27) * 4])
+	};
+	let glass = sample(&[SurfaceTag::Glass])?;
+	let frost = sample(&[SurfaceTag::Frost])?;
+	let stacked = sample(&[SurfaceTag::Glass, SurfaceTag::Frost])?;
+	assert!(
+		glass < frost && frost < stacked,
+		"{glass} {frost} {stacked}"
+	);
+	Ok(())
 }

@@ -17,6 +17,7 @@ pub struct Scene {
 	pub popups: Vec<crate::layers::popups::Frame>,
 	pub output: Output,
 	global: GlobalId,
+	pub enabled: bool,
 	pub scale: Scale,
 	pub size: (i32, i32),
 	pub floating: bool,
@@ -27,6 +28,7 @@ pub struct Scene {
 	pub dirty: bool,
 	pub changed_tiles: Vec<WlSurface>,
 	pub changed_panels: Vec<WlSurface>,
+	pub pending_damage: Vec<(WlSurface, Vec<crate::damage::Rect>)>,
 }
 impl Scene {
 	pub fn new(dh: &DisplayHandle, name: &str) -> Self {
@@ -44,6 +46,7 @@ impl Scene {
 			color: crate::color::SceneColor::new(name.into()),
 			output,
 			global,
+			enabled: true,
 			panels: Vec::new(),
 			popups: Vec::new(),
 			fullscreen: false,
@@ -57,6 +60,7 @@ impl Scene {
 			dirty: false,
 			changed_tiles: Vec::new(),
 			changed_panels: Vec::new(),
+			pending_damage: Vec::new(),
 		}
 	}
 	pub fn configure(&mut self, mode: Mode, scale: Scale, x: i32) {
@@ -83,9 +87,53 @@ impl Scene {
 		}
 		self.arrange_panels();
 	}
+	/// Apply a runtime output configuration while preserving omitted fields.
+	pub fn apply_config(
+		&mut self,
+		mode: Option<Mode>,
+		scale: Option<Scale>,
+		position: Option<(i32, i32)>,
+	) {
+		if let Some(scale) = scale {
+			self.scale = scale;
+		}
+		let old = self.output.current_mode();
+		let effective = mode.or(old);
+		if let Some(mode) = effective {
+			self.size = (
+				self.scale.logical(mode.size.w as u32),
+				self.scale.logical(mode.size.h as u32),
+			);
+		}
+		let location = position.unwrap_or_else(|| {
+			let location = self.output.current_location();
+			(location.x, location.y)
+		});
+		self.output.change_current_state(
+			mode,
+			None,
+			Some(smithay::output::Scale::Fractional(self.scale.factor())),
+			Some(location.into()),
+		);
+		if let Some(mode) = mode
+			&& old != Some(mode)
+		{
+			self.output.add_mode(mode);
+			self.output.set_preferred(mode);
+			if let Some(old) = old {
+				self.output.delete_mode(old);
+			}
+		}
+		if let Some(surface) = &self.mapped {
+			self.scale.notify(surface);
+		}
+		self.arrange_panels();
+		self.invalidate();
+	}
 	pub fn invalidate(&mut self) {
 		self.changed_tiles.clear();
 		self.changed_panels.clear();
+		self.pending_damage.clear();
 		self.dirty = true;
 	}
 	pub fn damage_surface(&mut self, surface: &WlSurface) {
@@ -153,14 +201,20 @@ impl App {
 					|| s.owns_window_popup(surface)
 					|| s.panels.iter().any(|p| p.owns(surface))
 			})
-			.or_else(|| self.scenes.iter().position(|s| s.mapped.is_none()))
+			.or_else(|| {
+				self.scenes
+					.iter()
+					.position(|s| s.enabled && s.mapped.is_none())
+			})
+			.or_else(|| self.scenes.iter().position(|s| s.enabled))
 			.unwrap_or(0)
 	}
 	pub fn at_x(&self, x: f64) -> &Scene {
 		self.scenes
 			.iter()
 			.rev()
-			.find(|s| x >= f64::from(s.output.current_location().x))
+			.find(|s| s.enabled && x >= f64::from(s.output.current_location().x))
+			.or_else(|| self.scenes.iter().find(|s| s.enabled))
 			.unwrap_or(&self.scenes[0])
 	}
 	pub fn output_size(&self) -> (u32, u32) {
@@ -277,7 +331,7 @@ impl App {
 		} else {
 			let Some(other) = (1..self.scenes.len())
 				.map(|offset| (current + offset) % self.scenes.len())
-				.find(|&i| self.scenes[i].mapped.is_some())
+				.find(|&i| self.scenes[i].enabled && self.scenes[i].mapped.is_some())
 			else {
 				return;
 			};

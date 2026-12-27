@@ -7,7 +7,17 @@ mod panels;
 mod region;
 pub(crate) mod slide;
 use crate::Result;
+use std::time::{Duration, Instant};
 use wgpu::{self as gpu, TextureUsages as Usage};
+
+// A lost GPU fence must not block the compositor thread forever.
+const COPY_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn remaining_wait(deadline: Instant, now: Instant) -> Option<Duration> {
+	deadline
+		.checked_duration_since(now)
+		.filter(|wait| !wait.is_zero())
+}
 
 pub struct Overlay {
 	pub frame: (u32, u32, Vec<u8>),
@@ -147,14 +157,49 @@ impl Scanout {
 		self.color_dither = dither;
 	}
 
+	fn wait_device(&self, deadline: Instant, operation: &str) -> Result<()> {
+		loop {
+			let Some(wait) = remaining_wait(deadline, Instant::now()) else {
+				return Err(format!(
+					"{operation} timed out after {} ms",
+					COPY_TIMEOUT.as_millis()
+				)
+				.into());
+			};
+			match self.device.poll(gpu::PollType::Wait {
+				submission_index: None,
+				timeout: Some(wait),
+			}) {
+				Ok(_) => return Ok(()),
+				Err(gpu::PollError::Timeout) => {}
+				Err(error) => {
+					return Err(format!("{operation} poll failed: {error}").into());
+				}
+			}
+		}
+	}
+
 	fn mapped_pixels(&self) -> Result<gpu::BufferView> {
 		let slice = self.staging.slice(..);
 		let (tx, rx) = std::sync::mpsc::sync_channel(1);
 		slice.map_async(gpu::MapMode::Read, move |outcome| {
 			let _ = tx.send(outcome);
 		});
-		self.device.poll(gpu::PollType::wait_indefinitely())?;
-		rx.recv()??;
+		let deadline = Instant::now() + COPY_TIMEOUT;
+		self.wait_device(deadline, "GPU readback")?;
+		match rx.try_recv() {
+			Ok(outcome) => outcome?,
+			// The map callback runs during the successful poll. Bound the wait
+			// anyway so an unexpected driver ordering cannot block the thread.
+			Err(std::sync::mpsc::TryRecvError::Empty) => {
+				let wait = remaining_wait(deadline, Instant::now())
+					.ok_or("GPU readback timed out waiting for map callback")?;
+				rx.recv_timeout(wait)??;
+			}
+			Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+				return Err("GPU readback map callback dropped".into());
+			}
+		}
 		let pixels = slice.get_mapped_range()?;
 		Ok(pixels)
 	}
@@ -361,16 +406,12 @@ impl Scanout {
 			if self.color_dither == crate::color::DitherMode::ShaderTemporal {
 				rect = full;
 			}
-			let mut src = self.image.as_image_copy();
-			src.origin = rect.origin();
-			let mut dst = self.color_pass.intermediate.as_image_copy();
-			dst.origin = rect.origin();
-			encoder.copy_texture_to_texture(src, dst, rect.size());
 			let scissor = (rect != full).then_some(rect);
 			self.color_pass.encode_to_output(
 				&mut encoder,
 				&self.device,
 				&self.queue,
+				&self.image_view,
 				scissor,
 				color_pass::EncodeRequest {
 					source_state: &self.color_source,
@@ -393,9 +434,11 @@ impl Scanout {
 				encoder.copy_texture_to_texture(backup, region, rect);
 			}
 			self.queue.submit([encoder.finish()]);
-			// Avoid blocking the single compositor thread on GPU completion;
-			// i915/xe implicit DMA-BUF fencing serializes scanout on page_flip.
-			let _ = self.device.poll(gpu::PollType::Poll);
+			// Wait for the DMA-BUF copy to finish before handing the dumb buffer
+			// to KMS page_flip; imported external images are not guaranteed to
+			// carry an implicit write fence on every driver. Fail the frame on
+			// timeout instead of flipping an unfinished copy or tearing.
+			self.wait_device(Instant::now() + COPY_TIMEOUT, "DMA-BUF copy sync")?;
 			if self.stats {
 				eprintln!(
 					"KMS present=dmabuf_copy readback_bytes=0 rect={}x{}",
@@ -591,8 +634,8 @@ impl Scanout {
 			self.tile_images.clear();
 			self.tile_images.resize(tiles.len(), None);
 		}
-		if tiles.is_empty() && scene.has_window_popups() {
-			// A lone window has no tile. Draw it as the base for its popups.
+		if tiles.is_empty() && (scene.has_window_popups() || scene.has_panels()) {
+			// A lone window has no tile. Draw it as the base for popups or overlay panels.
 			let frame = scene.frame.as_ref();
 			let blit = frame.and_then(|(w, h, _)| scene.blit(*w, *h));
 			self.upload(frame, blit);
@@ -604,6 +647,7 @@ impl Scanout {
 			self.retain_lower(lower_layer);
 		}
 		let mut uploads = 0;
+		let mut has_backdrop = lower_layer;
 		let mut bytes = 0usize;
 		let mut dirty_rects: Vec<region::Region> = Vec::new();
 		for (index, (surface, rect)) in tiles.iter().enumerate() {
@@ -717,7 +761,7 @@ impl Scanout {
 				self.restore_tile(&mut encoder, dirty);
 				dirty_rects.push(dirty);
 			}
-			if lower_layer || (scene.floating && uploads > 0) {
+			if has_backdrop {
 				self.backdrop(
 					&mut encoder,
 					surface,
@@ -742,12 +786,14 @@ impl Scanout {
 						group,
 						blit,
 					);
+					has_backdrop |= scene.floating;
 					if self.stats {
 						eprintln!("KMS tile dmabuf_import=1 {w}x{h} upload_bytes=0");
 					}
 				}
 			} else if let Some(frame) = frame {
 				uploads += 1;
+				has_backdrop |= scene.floating;
 				bytes += frame.2.len();
 				scaler.draw(
 					&mut encoder,
@@ -1204,6 +1250,18 @@ impl Scanout {
 	) {
 		self.panels.prune(scene, children);
 	}
+}
+
+#[test]
+fn test_scanout_remaining_wait_expires_at_deadline() {
+	let now = Instant::now();
+	let deadline = now + COPY_TIMEOUT;
+	assert_eq!(remaining_wait(deadline, now), Some(COPY_TIMEOUT));
+	assert_eq!(remaining_wait(deadline, deadline), None);
+	assert_eq!(
+		remaining_wait(deadline, deadline + Duration::from_millis(1)),
+		None
+	);
 }
 
 #[test]

@@ -7,7 +7,7 @@ use drm::{
 	control::{Device, crtc, dumbbuffer::DumbBuffer},
 };
 
-const SIDE: usize = 64;
+pub(crate) const SIDE: usize = 64;
 const ARROW: [&[u8]; 23] = [
 	b"#",
 	b"##",
@@ -99,25 +99,14 @@ impl Cursor {
 			return None;
 		}
 		let (x, y) = self.position?;
-		let mut pixels = vec![0; SIDE * SIDE * 4];
-		let origin = if let Some(image) = &self.image {
-			draw_client(&mut pixels, SIDE * 4, image, scale);
-			let offset = |n: f64| (n * scale).round() as i32;
-			(
-				x.saturating_sub(offset(image.hotspot.0)),
-				y.saturating_sub(offset(image.hotspot.1)),
-			)
-		} else {
-			draw(
-				&mut pixels,
-				SIDE * 4,
-				(24. * scale).round().clamp(1., SIDE as f64) as usize,
-			);
-			(x, y)
-		};
+		let hotspot = effective_hotspot(self.image.as_ref(), scale);
 		Some(crate::scanout::Overlay {
-			frame: (SIDE as u32, SIDE as u32, pixels),
-			origin,
+			frame: (
+				SIDE as u32,
+				SIDE as u32,
+				render_pixels(self.image.as_ref(), scale),
+			),
+			origin: (x.saturating_sub(hotspot.0), y.saturating_sub(hotspot.1)),
 		})
 	}
 	pub fn invalidate(&mut self) {
@@ -285,7 +274,41 @@ fn test_cursor_fractional_arrow_and_padding() {
 	assert!(data[39 * 260..].iter().all(|b| *b == 0));
 }
 
-fn draw_client(data: &mut [u8], pitch: usize, image: &Image, scale: f64) {
+pub(crate) fn physical_size(image: Option<&Image>, scale: f64) -> (i32, i32) {
+	if let Some(image) = image {
+		let physical = |logical: f64| (logical * scale).round().max(1.);
+		(
+			(physical(image.destination.w) as usize).min(SIDE) as i32,
+			(physical(image.destination.h) as usize).min(SIDE) as i32,
+		)
+	} else {
+		let size = (24. * scale).round().clamp(1., SIDE as f64) as i32;
+		(size, size)
+	}
+}
+
+pub(crate) fn effective_hotspot(image: Option<&Image>, scale: f64) -> (i32, i32) {
+	image.map_or((0, 0), |image| {
+		let offset = |n: f64| (n * scale).round() as i32;
+		(offset(image.hotspot.0), offset(image.hotspot.1))
+	})
+}
+
+pub(crate) fn render_pixels(image: Option<&Image>, scale: f64) -> Vec<u8> {
+	let mut pixels = vec![0; SIDE * SIDE * 4];
+	if let Some(image) = image {
+		draw_client(&mut pixels, SIDE * 4, image, scale);
+	} else {
+		draw(
+			&mut pixels,
+			SIDE * 4,
+			(24. * scale).round().clamp(1., SIDE as f64) as usize,
+		);
+	}
+	pixels
+}
+
+pub(crate) fn draw_client(data: &mut [u8], pitch: usize, image: &Image, scale: f64) {
 	data.fill(0);
 	let src = &image.bitmap;
 	let physical = |logical: f64| (logical * scale).round().max(1.);

@@ -100,6 +100,7 @@ impl History {
 		let full = Region::full(size);
 		let current = self.current.take();
 		let old_overlay = self.overlay_history[2];
+		let mid_overlay = self.overlay_history[1];
 		let prev_overlay = self.overlay_history[0];
 		self.overlay_history = [overlay, self.overlay_history[0], self.overlay_history[1]];
 		if !self.primed {
@@ -108,7 +109,11 @@ impl History {
 			self.previous = [Some(full), Some(full)];
 			return full;
 		}
-		if current.is_none() && overlay.is_none() && prev_overlay.is_none() && old_overlay.is_none()
+		if current.is_none()
+			&& overlay.is_none()
+			&& prev_overlay.is_none()
+			&& mid_overlay.is_none()
+			&& old_overlay.is_none()
 		{
 			self.previous = [Some(full), Some(full)];
 			return full;
@@ -117,9 +122,17 @@ impl History {
 		let prev0 = self.previous[0];
 		self.previous = [current, prev0];
 		let mut out: Option<Region> = None;
-		for region in [prev1, prev0, current, old_overlay, prev_overlay, overlay]
-			.into_iter()
-			.flatten()
+		for region in [
+			prev1,
+			prev0,
+			current,
+			old_overlay,
+			mid_overlay,
+			prev_overlay,
+			overlay,
+		]
+		.into_iter()
+		.flatten()
 		{
 			out = Some(out.map_or(region, |r| r.union(region)));
 		}

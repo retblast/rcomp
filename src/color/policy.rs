@@ -49,7 +49,6 @@ fn default_night_light() -> u32 {
 }
 
 impl MonitorColorConfig {
-	#[cfg(test)]
 	pub fn sdr_default(connector: String) -> Self {
 		Self {
 			connector,
@@ -288,6 +287,11 @@ pub struct ColorTelemetry {
 	pub dither_mode: DitherMode,
 	pub luminance_factor: f32,
 	pub use_edid_defaults: bool,
+	pub sdr_white_in_hdr_nits: f32,
+	pub peak_luminance_nits: Option<f32>,
+	pub tone_map: ToneMapMode,
+	pub night_light_kelvin: u32,
+	pub auto_hdr: AutoHdrConfig,
 	pub hdr_metadata: Option<HdrOutputMetadata>,
 	pub fallback_reason: Option<FallbackReason>,
 	pub edid: super::link::EdidCapabilities,
@@ -302,8 +306,8 @@ impl ColorTelemetry {
 	#[expect(clippy::too_many_arguments, reason = "flat telemetry snapshot builder")]
 	pub fn from_state(
 		plan: &LinkPlan,
+		requested: &MonitorColorConfig,
 		luminance_factor: f32,
-		use_edid_defaults: bool,
 		edid: &super::link::EdidCapabilities,
 		cache_hits: u64,
 		cache_misses: u64,
@@ -317,7 +321,12 @@ impl ColorTelemetry {
 			buffer_bpc: plan.buffer_bpc,
 			dither_mode: plan.dither_mode,
 			luminance_factor,
-			use_edid_defaults,
+			use_edid_defaults: requested.use_edid_defaults,
+			sdr_white_in_hdr_nits: requested.sdr_white_in_hdr_nits,
+			peak_luminance_nits: requested.peak_luminance_nits,
+			tone_map: requested.tone_map,
+			night_light_kelvin: requested.night_light_kelvin,
+			auto_hdr: requested.auto_hdr,
 			hdr_metadata: plan.hdr_metadata,
 			fallback_reason: plan.fallback_reason,
 			edid: edid.clone(),

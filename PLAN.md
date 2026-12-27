@@ -978,7 +978,16 @@ Both rectangle types use output-local logical coordinates (`x`, `y`, `w`, `h`).
 In `set_color`, omit `peak_nits` to keep the override, send a number to set
 it or send `null` to clear it. Comparing with EDID defaults preserves saved
 overrides. A settings read or write failure returns `unavailable` and leaves
-the active color state unchanged.
+the active color state unchanged. `outputs[].color` reports the requested
+`sdr_white_in_hdr_nits`, `peak_luminance_nits`, `tone_map`,
+`night_light_kelvin` and `auto_hdr` fields next to the effective state.
+Comparison mode keeps the saved requested values in those fields.
+
+For passive pointer sampling and drag tracking, send
+`{"version":1,"generation":"SESSION_UUID","action":N,"cursor_position":null}`.
+The reply includes `"cursor":{"x":...,"y":...}` in global logical
+coordinates. `rcomp --cursor-position GENERATION ACTION` prints the same
+reply. The query changes no compositor state and starts no timer.
 
 A floating window move adds `workspace_drag` to the snapshot. Both
 Super+left drag and an accepted XDG move request use the same fields.
@@ -1007,6 +1016,34 @@ The compositor resolves the window from the serial. It must still be
 visible on its release workspace. An applied request consumes the serial,
 even if the target is the source. A stale or consumed serial returns
 `unavailable`. RShell still needs to connect its drag pane to this API.
+
+During an active drag (`"phase":"begin"`), the socket accepts four
+workspace-drag commands. They identify the dragged window by the same opaque
+`window` ID used by the snapshot.
+
+- `preview_drag_window` takes `{"window":"ID","workspace":ID,"x":0.0,"y":0.0}`
+  and stores the target workspace and global logical position on the drag
+  record. The snapshot adds `"preview":{"workspace":ID,"x":0.0,"y":0.0}`.
+- `shrink_drag_window` takes `{"window":"ID"}` and marks the record
+  `"shrunk":true`.
+- `restore_drag_window` takes `{"window":"ID"}` and clears both fields.
+  It accepts a matching end record so a late cleanup can clear a drag that
+  already released.
+- `refresh_drag_layout` takes `null` and returns `applied`. The snapshot feed
+  already carries current window rectangles, output work areas and workspace
+  IDs, so no separate layout transport exists.
+
+`preview_drag_window` rejects an unknown workspace or window, requires finite
+coordinates, and applies only to an active begin record. `shrink_drag_window`
+applies only to an active begin record. `restore_drag_window` applies to any
+record for the window. These requests return `unavailable` when the record or
+state does not match. Releasing a drag clears both fields before publishing
+the end phase. Unmap, drop, lock and output rearrangement remove the record.
+
+`WallpaperBorder` stays client-side and is out of scope for compositor IPC.
+RComp does not own wallpaper images, border geometry or theme accents. RShell
+paints the wallpaper and its accent border with its own theme tokens. Do not
+add a compositor command for this control.
 
 Run `RCOMP_TEST_DROP=1 scripts/test-kms` for the complete cross-output
 move and drop. The VM rejects stale sessions, old serials, missing targets

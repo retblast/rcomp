@@ -1,5 +1,7 @@
 //! Physical damage for the single, untransformed nested surface.
 use smithay::wayland::compositor::Damage;
+#[cfg(test)]
+use smithay::wayland::compositor::SurfaceAttributes;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct Rect(pub i32, pub i32, pub i32, pub i32);
@@ -33,6 +35,26 @@ pub fn regions(changes: &[Damage], size: (i32, i32), full: bool) -> Vec<Rect> {
 		})
 		.collect()
 }
+/// Extract committed surface damage rects from Smithay surface attributes.
+///
+/// Buffer-local and surface-local damage are both converted to the same
+/// buffer-coordinate rectangle list. Rects are clamped to `size`. A full
+/// surface damage is returned when the buffer changed size/scale/transform,
+/// or when damage is empty or missing.
+#[cfg(test)]
+pub fn committed_damage(
+	attrs: &SurfaceAttributes,
+	size: (i32, i32),
+	buffer_changed: bool,
+) -> Vec<Rect> {
+	let full = buffer_changed
+		|| attrs.damage.is_empty()
+		|| attrs.buffer_scale != 1
+		|| attrs.buffer_transform
+			!= smithay::reexports::wayland_server::protocol::wl_output::Transform::Normal;
+	regions(&attrs.damage, size, full)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -64,6 +86,62 @@ mod tests {
 				false
 			),
 			[Rect(0, 0, 80, 60)]
+		);
+	}
+	#[test]
+	fn test_damage_committed_partial() {
+		let mut attrs = SurfaceAttributes::default();
+		attrs
+			.damage
+			.push(Damage::Buffer(smithay::utils::Rectangle::new(
+				(2, 3).into(),
+				(4, 5).into(),
+			)));
+		assert_eq!(
+			committed_damage(&attrs, (80, 60), false),
+			vec![Rect(2, 3, 4, 5)]
+		);
+	}
+	#[test]
+	fn test_damage_committed_empty_fallback() {
+		let attrs = SurfaceAttributes::default();
+		assert_eq!(
+			committed_damage(&attrs, (80, 60), false),
+			vec![Rect(0, 0, 80, 60)]
+		);
+	}
+	#[test]
+	fn test_damage_committed_multi_rect_union() {
+		let mut attrs = SurfaceAttributes::default();
+		attrs
+			.damage
+			.push(Damage::Buffer(smithay::utils::Rectangle::new(
+				(0, 0).into(),
+				(4, 4).into(),
+			)));
+		attrs
+			.damage
+			.push(Damage::Surface(smithay::utils::Rectangle::new(
+				(10, 10).into(),
+				(5, 5).into(),
+			)));
+		assert_eq!(
+			committed_damage(&attrs, (80, 60), false),
+			vec![Rect(0, 0, 4, 4), Rect(10, 10, 5, 5)]
+		);
+	}
+	#[test]
+	fn test_damage_committed_buffer_resize_full() {
+		let mut attrs = SurfaceAttributes::default();
+		attrs
+			.damage
+			.push(Damage::Buffer(smithay::utils::Rectangle::new(
+				(2, 3).into(),
+				(4, 5).into(),
+			)));
+		assert_eq!(
+			committed_damage(&attrs, (80, 60), true),
+			vec![Rect(0, 0, 80, 60)]
 		);
 	}
 }

@@ -25,6 +25,17 @@ pub struct WorkspaceDrag {
 	window: String,
 	#[serde(flatten)]
 	phase: Phase,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	preview: Option<Preview>,
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	shrunk: bool,
+}
+
+#[derive(Clone, PartialEq, serde::Serialize)]
+struct Preview {
+	workspace: crate::workspace::Id,
+	x: f64,
+	y: f64,
 }
 
 #[derive(Clone, PartialEq, serde::Serialize)]
@@ -35,6 +46,14 @@ enum Phase {
 		position: (f64, f64),
 		source: crate::workspace::Id,
 	},
+}
+
+impl WorkspaceDrag {
+	fn end(&mut self, position: (f64, f64), source: crate::workspace::Id) {
+		self.phase = Phase::End { position, source };
+		self.preview = None;
+		self.shrunk = false;
+	}
 }
 
 #[derive(Default)]
@@ -179,6 +198,47 @@ impl Floating {
 			let window = self.windows.remove(i);
 			self.windows.push(window);
 		}
+	}
+	pub fn preview_drag(
+		&mut self,
+		window: &str,
+		workspace: crate::workspace::Id,
+		x: f64,
+		y: f64,
+	) -> bool {
+		if !x.is_finite() || !y.is_finite() {
+			return false;
+		}
+		let Some(drag) = self.workspace_drag.as_mut() else {
+			return false;
+		};
+		if drag.window != window || !matches!(drag.phase, Phase::Begin) {
+			return false;
+		}
+		Rc::make_mut(drag).preview = Some(Preview { workspace, x, y });
+		true
+	}
+	pub fn shrink_drag(&mut self, window: &str) -> bool {
+		let Some(drag) = self.workspace_drag.as_mut() else {
+			return false;
+		};
+		if drag.window != window || !matches!(drag.phase, Phase::Begin) {
+			return false;
+		}
+		Rc::make_mut(drag).shrunk = true;
+		true
+	}
+	pub fn restore_drag(&mut self, window: &str) -> bool {
+		let Some(drag) = self.workspace_drag.as_mut() else {
+			return false;
+		};
+		if drag.window != window {
+			return false;
+		}
+		let drag = Rc::make_mut(drag);
+		drag.preview = None;
+		drag.shrunk = false;
+		true
 	}
 }
 
@@ -380,6 +440,8 @@ impl App {
 				serial: self.floating.serial,
 				window: window.id.clone(),
 				phase: Phase::Begin,
+				preview: None,
+				shrunk: false,
 			}));
 		}
 		self.floating.drag = Some(drag);
@@ -399,7 +461,7 @@ impl App {
 					);
 					let source = self.strip.at(self.scene_index(&drag.surface));
 					if let Some(event) = &mut self.floating.workspace_drag {
-						Rc::make_mut(event).phase = Phase::End { position, source };
+						Rc::make_mut(event).end(position, source);
 					}
 				}
 				self.refresh_pointer();
@@ -591,6 +653,117 @@ impl App {
 		}
 		true
 	}
+}
+
+#[test]
+fn test_floating_drag_preview_shrink_restore() {
+	use crate::workspace::Id;
+	fn active_drag(floating: &Floating) -> &WorkspaceDrag {
+		match floating.workspace_drag.as_deref() {
+			Some(drag) => drag,
+			None => panic!("missing workspace drag record"),
+		}
+	}
+	fn active_drag_mut(floating: &mut Floating) -> &mut WorkspaceDrag {
+		match floating.workspace_drag.as_mut() {
+			Some(drag) => Rc::make_mut(drag),
+			None => panic!("missing workspace drag record"),
+		}
+	}
+	let workspace = Id::from_raw(2);
+	let mut floating = Floating::default();
+	assert!(!floating.preview_drag("win", workspace, 10., 20.));
+	assert!(!floating.shrink_drag("win"));
+	assert!(!floating.restore_drag("win"));
+	let mut floating = Floating {
+		workspace_drag: Some(Rc::new(WorkspaceDrag {
+			serial: 7,
+			window: "win".into(),
+			phase: Phase::Begin,
+			preview: None,
+			shrunk: false,
+		})),
+		..floating
+	};
+	assert!(!floating.preview_drag("other", workspace, 10., 20.));
+	assert!(!floating.preview_drag("win", workspace, f64::NAN, 20.));
+	assert!(!floating.shrink_drag("other"));
+	assert!(!floating.restore_drag("other"));
+	let drag = active_drag(&floating);
+	assert!(drag.preview.is_none());
+	assert!(!drag.shrunk);
+
+	assert!(floating.preview_drag("win", workspace, 10., 20.));
+	let drag = active_drag(&floating);
+	let Some(preview) = drag.preview.as_ref() else {
+		panic!("missing preview state");
+	};
+	assert_eq!(preview.workspace, workspace);
+	assert_eq!((preview.x, preview.y), (10., 20.));
+
+	assert!(floating.shrink_drag("win"));
+	let drag = active_drag(&floating);
+	assert!(drag.shrunk);
+	assert!(drag.preview.is_some());
+
+	assert!(floating.restore_drag("win"));
+	let drag = active_drag(&floating);
+	assert!(drag.preview.is_none());
+	assert!(!drag.shrunk);
+
+	assert!(floating.preview_drag("win", workspace, 1., 2.));
+	assert!(floating.shrink_drag("win"));
+	let drag = active_drag_mut(&mut floating);
+	drag.end((5., 6.), Id::from_raw(1));
+	assert!(matches!(
+		drag.phase,
+		Phase::End {
+			position: (5., 6.),
+			source
+		} if source == Id::from_raw(1)
+	));
+	assert!(drag.preview.is_none());
+	assert!(!drag.shrunk);
+	assert!(!floating.preview_drag("win", workspace, 1., 2.));
+	assert!(!floating.shrink_drag("win"));
+	assert!(floating.restore_drag("win"));
+}
+
+#[test]
+fn test_floating_drag_preview_serializes_extension() -> crate::Result<()> {
+	use crate::workspace::Id;
+	let mut floating = Floating {
+		workspace_drag: Some(Rc::new(WorkspaceDrag {
+			serial: 7,
+			window: "win".into(),
+			phase: Phase::Begin,
+			preview: None,
+			shrunk: false,
+		})),
+		..Default::default()
+	};
+	let Some(drag) = floating.workspace_drag.as_deref() else {
+		panic!("missing workspace drag record");
+	};
+	let plain = serde_json::to_value(drag)?;
+	assert_eq!(plain["serial"], 7);
+	assert_eq!(plain["window"], "win");
+	assert_eq!(plain["phase"], "begin");
+	assert!(plain.get("preview").is_none());
+	assert!(plain.get("shrunk").is_none());
+
+	assert!(floating.preview_drag("win", Id::from_raw(2), 10., 20.));
+	assert!(floating.shrink_drag("win"));
+	let Some(drag) = floating.workspace_drag.as_deref() else {
+		panic!("missing workspace drag record");
+	};
+	let extended = serde_json::to_value(drag)?;
+	assert_eq!(
+		extended["preview"],
+		serde_json::json!({"workspace": 2, "x": 10.0, "y": 20.0})
+	);
+	assert_eq!(extended["shrunk"], true);
+	Ok(())
 }
 
 #[test]

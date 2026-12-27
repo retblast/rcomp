@@ -35,9 +35,23 @@ pub enum Command {
 		window: String,
 		workspace: Id,
 	},
+	PreviewDragWindow {
+		window: String,
+		workspace: Id,
+		x: f64,
+		y: f64,
+	},
+	ShrinkDragWindow {
+		window: String,
+	},
+	RestoreDragWindow {
+		window: String,
+	},
+	RefreshDragLayout,
 	FocusMonitor(String),
 	FocusWindow(String),
 	CloseWindow(String),
+	CursorPosition,
 	SetColor {
 		connector: String,
 		#[serde(default)]
@@ -72,12 +86,20 @@ pub enum Logout {
 	Confirm,
 }
 
+#[derive(Deserialize, Serialize, Debug, PartialEq)]
+struct CursorPosition {
+	x: f64,
+	y: f64,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Reply {
 	version: u8,
 	generation: String,
 	action: u64,
 	result: Status,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	cursor: Option<CursorPosition>,
 }
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -168,10 +190,7 @@ impl Request {
 						for warning in cfg.validate_and_clamp() {
 							eprintln!("Color config {name}: {warning}");
 						}
-						scene.color.output = cfg.to_output_state_with_edid(&scene.color.edid);
-						scene.color.use_edid_defaults = cfg.use_edid_defaults;
-						scene.color.blend = scene.color.output.blend_state();
-						scene.color.auto_hdr = crate::color::AutoHdrState::new(cfg.auto_hdr);
+						scene.color.apply_config(cfg);
 						scene.color.needs_apply = true;
 						scene.invalidate();
 					}
@@ -225,14 +244,12 @@ impl Request {
 						return Status::Unavailable;
 					}
 				};
-				scene.color.output = cfg.to_output_state_with_edid(&scene.color.edid);
-				scene.color.use_edid_defaults = cfg.use_edid_defaults;
-				scene.color.blend = scene.color.output.blend_state();
-				scene.color.auto_hdr = crate::color::AutoHdrState::new(cfg.auto_hdr);
+				scene.color.apply_config(cfg);
 				scene.color.needs_apply = true;
 				scene.invalidate();
 				Status::Applied
 			}
+			Command::CursorPosition => Status::Applied,
 			_ if app.is_locked() => Status::Unavailable,
 			Command::Logout(Logout::Confirm) => {
 				app.logout_requested = true;
@@ -260,6 +277,41 @@ impl Request {
 					Status::UnknownWindow
 				}
 			}
+			Command::PreviewDragWindow {
+				window,
+				workspace,
+				x,
+				y,
+			} => {
+				if !app.strip.ids().any(|id| id == *workspace) {
+					Status::UnknownWorkspace
+				} else if app.windows.find(window).is_none() {
+					Status::UnknownWindow
+				} else if app.floating.preview_drag(window, *workspace, *x, *y) {
+					Status::Applied
+				} else {
+					Status::Unavailable
+				}
+			}
+			Command::ShrinkDragWindow { window } => {
+				if app.windows.find(window).is_none() {
+					Status::UnknownWindow
+				} else if app.floating.shrink_drag(window) {
+					Status::Applied
+				} else {
+					Status::Unavailable
+				}
+			}
+			Command::RestoreDragWindow { window } => {
+				if app.windows.find(window).is_none() {
+					Status::UnknownWindow
+				} else if app.floating.restore_drag(window) {
+					Status::Applied
+				} else {
+					Status::Unavailable
+				}
+			}
+			Command::RefreshDragLayout => Status::Applied,
 			Command::FocusMonitor(name) => {
 				let Some(index) = app.scenes.iter().position(|s| s.output.name() == *name) else {
 					return Status::Unavailable;
@@ -331,11 +383,21 @@ impl Input {
 			result => result?,
 		};
 		self.consume(&buf[..size], |request| {
+			let result = request.apply(generation, active, app);
+			let cursor = if result == Status::Applied
+				&& matches!(&request.command, Command::CursorPosition)
+			{
+				let (x, y) = app.pointer_position();
+				Some(CursorPosition { x, y })
+			} else {
+				None
+			};
 			let reply = Reply {
 				version: 1,
 				generation: generation.into(),
 				action: request.action,
-				result: request.apply(generation, active, app),
+				result,
+				cursor,
 			};
 			let mut line = serde_json::to_vec(&reply)?;
 			line.push(b'\n');
@@ -519,9 +581,13 @@ fn test_ipc_color_persistence_preserves_edid_comparison_overrides() -> Result<()
 		cfg.night_light_kelvin = 4000;
 		cfg.use_edid_defaults = true;
 	})?;
-	color.output = compared.to_output_state_with_edid(&color.edid);
-	color.use_edid_defaults = true;
+	color.apply_config(compared);
 	assert_eq!(color.output.peak_luminance_override, None);
+	let telemetry = color.telemetry();
+	assert!(telemetry.use_edid_defaults);
+	assert_eq!(telemetry.sdr_white_in_hdr_nits, 300.0);
+	assert_eq!(telemetry.peak_luminance_nits, Some(1300.0));
+	assert_eq!(telemetry.night_light_kelvin, 4000);
 
 	// An update during comparison must start with the saved overrides.
 	persist_color(&path, connector, &color, |cfg| {
@@ -573,6 +639,78 @@ fn test_ipc_move_window_and_focus_monitor_round_trip() -> Result<()> {
 }
 
 #[test]
+fn test_ipc_drag_preview_commands_round_trip() -> Result<()> {
+	for command in [
+		Command::PreviewDragWindow {
+			window: "win-1".into(),
+			workspace: Id::from_raw(2),
+			x: 12.5,
+			y: 34.0,
+		},
+		Command::ShrinkDragWindow {
+			window: "win-1".into(),
+		},
+		Command::RestoreDragWindow {
+			window: "win-1".into(),
+		},
+		Command::RefreshDragLayout,
+	] {
+		let request = Request {
+			version: 1,
+			generation: "g".into(),
+			action: 110,
+			command,
+		};
+		let json = serde_json::to_string(&request)?;
+		assert_eq!(
+			serde_json::from_str::<Request>(&json)?.command,
+			request.command
+		);
+	}
+	let preview = r#"{"version":1,"generation":"g","action":111,"preview_drag_window":{"window":"win-1","workspace":2,"x":12.5,"y":34.0}}"#;
+	assert_eq!(
+		serde_json::from_str::<Request>(preview)?.command,
+		Command::PreviewDragWindow {
+			window: "win-1".into(),
+			workspace: Id::from_raw(2),
+			x: 12.5,
+			y: 34.0,
+		}
+	);
+	let shrink =
+		r#"{"version":1,"generation":"g","action":112,"shrink_drag_window":{"window":"win-1"}}"#;
+	assert_eq!(
+		serde_json::from_str::<Request>(shrink)?.command,
+		Command::ShrinkDragWindow {
+			window: "win-1".into()
+		}
+	);
+	let restore =
+		r#"{"version":1,"generation":"g","action":113,"restore_drag_window":{"window":"win-1"}}"#;
+	assert_eq!(
+		serde_json::from_str::<Request>(restore)?.command,
+		Command::RestoreDragWindow {
+			window: "win-1".into()
+		}
+	);
+	let refresh = r#"{"version":1,"generation":"g","action":114,"refresh_drag_layout":null}"#;
+	assert_eq!(
+		serde_json::from_str::<Request>(refresh)?.command,
+		Command::RefreshDragLayout
+	);
+	for invalid in [
+		r#"{"preview_drag_window":{"window":"win-1","workspace":2,"x":1.0}}"#,
+		r#"{"preview_drag_window":{"window":"win-1","workspace":2,"x":1.0,"y":2.0,"extra":true}}"#,
+		r#"{"shrink_drag_window":{"window":"win-1","extra":true}}"#,
+		r#"{"restore_drag_window":{}}"#,
+	] {
+		let line = format!(r#"{{"version":1,"generation":"g","action":115,{invalid}}}"#);
+		assert!(serde_json::from_str::<Request>(&line).is_err());
+	}
+	Ok(())
+}
+
+#[test]
 fn test_ipc_set_brightness_round_trip() -> Result<()> {
 	let req = Request {
 		version: 1,
@@ -585,5 +723,27 @@ fn test_ipc_set_brightness_round_trip() -> Result<()> {
 	};
 	let json = serde_json::to_string(&req)?;
 	assert_eq!(serde_json::from_str::<Request>(&json)?.command, req.command);
+	Ok(())
+}
+
+#[test]
+fn test_ipc_cursor_position_query_and_reply() -> Result<()> {
+	let request_json = r#"{"version":1,"generation":"g","action":104,"cursor_position":null}"#;
+	let request = serde_json::from_str::<Request>(request_json)?;
+	assert_eq!(request.command, Command::CursorPosition);
+	let reply = Reply {
+		version: 1,
+		generation: "g".into(),
+		action: 104,
+		result: Status::Applied,
+		cursor: Some(CursorPosition { x: 12.5, y: 34.0 }),
+	};
+	let encoded = serde_json::to_value(&reply)?;
+	assert_eq!(encoded["cursor"], serde_json::json!({"x": 12.5, "y": 34.0}));
+	let parsed: Reply = serde_json::from_value(encoded)?;
+	assert_eq!(parsed.cursor, Some(CursorPosition { x: 12.5, y: 34.0 }));
+	let plain: Reply =
+		serde_json::from_str(r#"{"version":1,"generation":"g","action":1,"result":"applied"}"#)?;
+	assert_eq!(plain.cursor, None);
 	Ok(())
 }
