@@ -503,7 +503,10 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for App {
 		token_data: smithay::wayland::xdg_activation::XdgActivationTokenData,
 		surface: WlSurface,
 	) {
-		if token_data.timestamp.elapsed().as_secs() < 10 {
+		if allow_activation(
+			token_data.serial.is_some(),
+			token_data.timestamp.elapsed().as_secs(),
+		) {
 			self.activate_window(surface);
 		}
 	}
@@ -525,6 +528,26 @@ fn background_workspace(
 	requests_fullscreen: bool,
 ) -> Option<crate::workspace::Id> {
 	parent.or(fullscreen_owner.filter(|_| !requests_fullscreen))
+}
+
+/// Decide whether an xdg-activation token may steal focus.
+///
+/// A token only activates its surface when it carries a real user-initiated
+/// input serial and is still fresh (younger than 10 seconds). Tokens without a
+/// serial (background notification / self-activation) never steal focus or
+/// switch workspaces.
+fn allow_activation(has_serial: bool, age_secs: u64) -> bool {
+	has_serial && age_secs < 10
+}
+
+#[test]
+fn test_server_allow_activation_requires_serial_and_fresh_token() {
+	assert!(!allow_activation(false, 0));
+	assert!(!allow_activation(false, 5));
+	assert!(!allow_activation(true, 10));
+	assert!(!allow_activation(true, 11));
+	assert!(allow_activation(true, 0));
+	assert!(allow_activation(true, 9));
 }
 
 #[test]
