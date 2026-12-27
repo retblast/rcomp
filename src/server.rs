@@ -266,6 +266,7 @@ impl SeatHandler for App {
 		image: smithay::input::pointer::CursorImageStatus,
 	) {
 		self.cursor = image;
+		self.sync_cursor_capture();
 	}
 }
 
@@ -281,7 +282,7 @@ pub struct App {
 	pub idle: crate::idle::Idle,
 	pub output_management: crate::output_management::OutputManagementState,
 	pub output_power: crate::output_power::OutputPowerState,
-	_image_capture: crate::image_capture::ImageCaptureState,
+	pub image_capture: crate::image_capture::ImageCaptureState,
 	pub pending_color_info: Vec<crate::color::protocol::PendingImageInfo>,
 	pub cursor: smithay::input::pointer::CursorImageStatus,
 	pub light: crate::material::Light,
@@ -393,7 +394,7 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 				&dh, standalone,
 			),
 			output_power: crate::output_power::OutputPowerState::new(&dh, standalone),
-			_image_capture: crate::image_capture::ImageCaptureState::new(&dh, standalone),
+			image_capture: crate::image_capture::ImageCaptureState::new(&dh, standalone),
 			pending_color_info: Vec::new(),
 			relay: None,
 			dmabuf: smithay::wayland::dmabuf::DmabufState::new(),
@@ -966,6 +967,7 @@ impl App {
 			self.activate_constraint(&p, s);
 		}
 		self.light.publish(recipient, location.x, location.y);
+		self.sync_cursor_capture();
 	}
 	pub fn pointer_position(&self) -> (f64, f64) {
 		self.seat

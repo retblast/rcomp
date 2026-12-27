@@ -1,7 +1,7 @@
 //! Multi-output DRM backend. Use the active seat’s primary GPU or an explicit card.
 mod atomic;
 mod capture;
-mod cursor;
+pub(crate) mod cursor;
 mod power;
 mod presentation;
 mod prime;
@@ -432,11 +432,13 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 	crate::material::init(&app.dh);
 	crate::screencopy::Screencopy::init(&app.dh, true);
 	// Report the device actually opened by the seat, including explicit card paths.
+	let dmabuf_device = rustix::fs::fstat(&card)?.st_rdev;
 	let feedback = smithay::wayland::dmabuf::DmabufFeedbackBuilder::new(
-		rustix::fs::fstat(&card)?.st_rdev,
+		dmabuf_device,
 		crate::direct::LINEAR_FORMATS,
 	)
 	.build()?;
+	app.image_capture.set_dmabuf_device(dmabuf_device);
 	app.dmabuf
 		.create_global_with_default_feedback::<server::App>(&app.dh, &feedback);
 	let mut heads = enable(&card, card.outputs()?, &mut app)?;
@@ -477,15 +479,18 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				|stream| PollFd::new(stream, PollFlags::IN),
 			),
 		];
-		let awake = active && heads.iter().any(|h| !h.asleep);
+		let awake = active
+			&& heads
+				.iter()
+				.zip(&app.scenes)
+				.any(|(h, scene)| !h.asleep && scene.enabled);
 		let animation_wait = if awake { animation.timeout() } else { None };
 		let now = Instant::now();
 		let power_wait = if active
 			&& matches!(app.lock.phase, crate::lock::Phase::Locked)
-			&& heads
-				.iter()
-				.any(|h| !h.asleep && !h.power_failed && h.pending.is_none())
-		{
+			&& heads.iter().zip(&app.scenes).any(|(h, scene)| {
+				scene.enabled && !h.asleep && !h.power_failed && h.pending.is_none()
+			}) {
 			app.idle.power_wait(now, dpms)
 		} else {
 			None
@@ -571,10 +576,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			let replace = heads.iter().map(|h| &h.output).ne(next.iter());
 			if replace || resumed {
 				let mut drain = false;
-				for head in &mut heads {
+				for (index, head) in heads.iter_mut().enumerate() {
 					if !replace {
 						head.restore(&card)?;
-						head.asleep = false;
+						head.asleep = !app.scenes[index].enabled;
 						head.power_failed = false;
 						head.cursor.invalidate();
 						head.retire(&card)?;
@@ -679,16 +684,21 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		let now = Instant::now();
 		app.tick_idle(now, active);
 		if active {
-			let sleep = matches!(app.lock.phase, crate::lock::Phase::Locked)
+			let idle_sleep = matches!(app.lock.phase, crate::lock::Phase::Locked)
 				&& app.idle.power_wait(now, dpms) == Some(std::time::Duration::ZERO);
 			for (head, scene) in heads.iter_mut().zip(&mut app.scenes) {
+				let sleep = idle_sleep || !scene.enabled;
 				if head.asleep == sleep || head.pending.is_some() || head.power_failed {
 					continue;
 				}
 				if let Err(error) = head.set_sleep(&card, sleep) {
 					eprintln!("KMS DPMS request failed: {error}");
 					if sleep {
-						head.power_failed = true;
+						if scene.enabled {
+							head.power_failed = true;
+						} else {
+							head.asleep = true;
+						}
 					} else {
 						head.restore(&card)?;
 						head.asleep = false;
@@ -700,7 +710,12 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				}
 			}
 		}
-		if active && heads.iter().any(|head| !head.asleep) {
+		if active
+			&& heads
+				.iter()
+				.zip(&app.scenes)
+				.any(|(head, scene)| !head.asleep && scene.enabled)
+		{
 			let (x, _) = app.pointer_position();
 			let refresh = app
 				.at_x(x)
@@ -730,11 +745,14 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				app.at_x(position.0).scale,
 			);
 			for (head, scene) in heads.iter_mut().zip(&app.scenes) {
-				if !head.asleep
-					&& head
-						.cursor
-						.update(&card, &head.output, scene, &pointer, stats)
-				{
+				if scene.enabled
+					&& !head.asleep && head.cursor.update(
+					&card,
+					&head.output,
+					scene,
+					&pointer,
+					stats,
+				) {
 					head.capture.pointer_moved();
 				}
 			}
@@ -753,6 +771,9 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			let now = Instant::now();
 			for (i, head) in heads.iter_mut().enumerate() {
 				let scene = &mut app.scenes[i];
+				if !scene.enabled {
+					continue;
+				}
 				let qualifying_hdr = scene.fullscreen
 					&& scene
 						.mapped
@@ -815,7 +836,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			}
 			let locked = app.is_locked();
 			for (i, head) in heads.iter_mut().enumerate() {
-				if head.asleep {
+				if head.asleep || !app.scenes[i].enabled {
 					continue;
 				}
 				let scene = &mut app.scenes[i];

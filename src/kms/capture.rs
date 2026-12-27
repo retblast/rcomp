@@ -50,7 +50,7 @@ pub(super) fn dispatch(app: &mut App, card: &Card, heads: &mut [DisplayHead], ac
 		};
 		let Some(head) = heads
 			.get_mut(scene_idx)
-			.filter(|h| active && !locked && !h.asleep)
+			.filter(|h| active && !locked && !h.asleep && app.scenes[scene_idx].enabled)
 		else {
 			req.frame.failed();
 			return false;
