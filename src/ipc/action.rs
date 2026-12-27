@@ -35,6 +35,19 @@ pub enum Command {
 		window: String,
 		workspace: Id,
 	},
+	PreviewDragWindow {
+		window: String,
+		workspace: Id,
+		x: f64,
+		y: f64,
+	},
+	ShrinkDragWindow {
+		window: String,
+	},
+	RestoreDragWindow {
+		window: String,
+	},
+	RefreshDragLayout,
 	FocusMonitor(String),
 	FocusWindow(String),
 	CloseWindow(String),
@@ -264,6 +277,41 @@ impl Request {
 					Status::UnknownWindow
 				}
 			}
+			Command::PreviewDragWindow {
+				window,
+				workspace,
+				x,
+				y,
+			} => {
+				if !app.strip.ids().any(|id| id == *workspace) {
+					Status::UnknownWorkspace
+				} else if app.windows.find(window).is_none() {
+					Status::UnknownWindow
+				} else if app.floating.preview_drag(window, *workspace, *x, *y) {
+					Status::Applied
+				} else {
+					Status::Unavailable
+				}
+			}
+			Command::ShrinkDragWindow { window } => {
+				if app.windows.find(window).is_none() {
+					Status::UnknownWindow
+				} else if app.floating.shrink_drag(window) {
+					Status::Applied
+				} else {
+					Status::Unavailable
+				}
+			}
+			Command::RestoreDragWindow { window } => {
+				if app.windows.find(window).is_none() {
+					Status::UnknownWindow
+				} else if app.floating.restore_drag(window) {
+					Status::Applied
+				} else {
+					Status::Unavailable
+				}
+			}
+			Command::RefreshDragLayout => Status::Applied,
 			Command::FocusMonitor(name) => {
 				let Some(index) = app.scenes.iter().position(|s| s.output.name() == *name) else {
 					return Status::Unavailable;
@@ -587,6 +635,78 @@ fn test_ipc_move_window_and_focus_monitor_round_trip() -> Result<()> {
 		serde_json::from_str::<Request>(&focus_json)?.command,
 		focus_req.command
 	);
+	Ok(())
+}
+
+#[test]
+fn test_ipc_drag_preview_commands_round_trip() -> Result<()> {
+	for command in [
+		Command::PreviewDragWindow {
+			window: "win-1".into(),
+			workspace: Id::from_raw(2),
+			x: 12.5,
+			y: 34.0,
+		},
+		Command::ShrinkDragWindow {
+			window: "win-1".into(),
+		},
+		Command::RestoreDragWindow {
+			window: "win-1".into(),
+		},
+		Command::RefreshDragLayout,
+	] {
+		let request = Request {
+			version: 1,
+			generation: "g".into(),
+			action: 110,
+			command,
+		};
+		let json = serde_json::to_string(&request)?;
+		assert_eq!(
+			serde_json::from_str::<Request>(&json)?.command,
+			request.command
+		);
+	}
+	let preview = r#"{"version":1,"generation":"g","action":111,"preview_drag_window":{"window":"win-1","workspace":2,"x":12.5,"y":34.0}}"#;
+	assert_eq!(
+		serde_json::from_str::<Request>(preview)?.command,
+		Command::PreviewDragWindow {
+			window: "win-1".into(),
+			workspace: Id::from_raw(2),
+			x: 12.5,
+			y: 34.0,
+		}
+	);
+	let shrink =
+		r#"{"version":1,"generation":"g","action":112,"shrink_drag_window":{"window":"win-1"}}"#;
+	assert_eq!(
+		serde_json::from_str::<Request>(shrink)?.command,
+		Command::ShrinkDragWindow {
+			window: "win-1".into()
+		}
+	);
+	let restore =
+		r#"{"version":1,"generation":"g","action":113,"restore_drag_window":{"window":"win-1"}}"#;
+	assert_eq!(
+		serde_json::from_str::<Request>(restore)?.command,
+		Command::RestoreDragWindow {
+			window: "win-1".into()
+		}
+	);
+	let refresh = r#"{"version":1,"generation":"g","action":114,"refresh_drag_layout":null}"#;
+	assert_eq!(
+		serde_json::from_str::<Request>(refresh)?.command,
+		Command::RefreshDragLayout
+	);
+	for invalid in [
+		r#"{"preview_drag_window":{"window":"win-1","workspace":2,"x":1.0}}"#,
+		r#"{"preview_drag_window":{"window":"win-1","workspace":2,"x":1.0,"y":2.0,"extra":true}}"#,
+		r#"{"shrink_drag_window":{"window":"win-1","extra":true}}"#,
+		r#"{"restore_drag_window":{}}"#,
+	] {
+		let line = format!(r#"{{"version":1,"generation":"g","action":115,{invalid}}}"#);
+		assert!(serde_json::from_str::<Request>(&line).is_err());
+	}
 	Ok(())
 }
 
