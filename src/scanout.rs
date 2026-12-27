@@ -812,6 +812,14 @@ impl Scanout {
 					params,
 				);
 			}
+			let window_radius = if is_fullscreen {
+				0.0
+			} else {
+				meniscus_core::theme::Meniscus::default().radii.container
+					* scene.scale.factor() as f32
+			};
+			let tile_rounding =
+				(!is_fullscreen && window_radius > 0.0).then_some((bounds, window_radius));
 			let scaler = self
 				.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
@@ -820,13 +828,15 @@ impl Scanout {
 					.dmabufs
 					.get_or_import(&self.device, direct, |v| scaler.bind_view(&self.device, v))
 				{
-					scaler.paint(
+					scaler.paint_rounded(
 						&mut encoder,
 						&self.queue,
 						&self.image_view,
 						(self.image.width(), self.image.height()),
 						group,
 						blit,
+						None,
+						tile_rounding,
 					);
 					has_backdrop |= scene.floating;
 					if self.stats {
@@ -837,13 +847,14 @@ impl Scanout {
 				uploads += 1;
 				has_backdrop |= scene.floating;
 				bytes += frame.2.len();
-				scaler.draw(
+				scaler.draw_rounded(
 					&mut encoder,
 					&self.device,
 					&self.queue,
 					(&self.image_view, (self.image.width(), self.image.height())),
 					frame,
 					blit,
+					tile_rounding,
 				);
 			}
 			self.queue.submit([encoder.finish()]);
@@ -851,7 +862,7 @@ impl Scanout {
 				let (gx, gy) = crate::scale::window_geometry_origin(surface);
 				let base = (rect.x.saturating_sub(gx), rect.y.saturating_sub(gy));
 				for sub in overlays {
-					self.paint_subsurface(scene, sub, base, Some(bounds));
+					self.paint_subsurface(scene, sub, base, Some(bounds), tile_rounding);
 				}
 			}
 		}
@@ -1168,7 +1179,7 @@ impl Scanout {
 			self.queue.submit([encoder.finish()]);
 			// Composite child subsurfaces (e.g. Meniscus/GPUI overlay layer) above the panel base.
 			for sub in &panel.subsurfaces {
-				self.paint_subsurface(scene, sub, (panel.rect.x, panel.rect.y), None);
+				self.paint_subsurface(scene, sub, (panel.rect.x, panel.rect.y), None, None);
 			}
 			// Popups draw right after their panel. They are not clipped to it.
 			for popup in crate::layers::popups::placed(panel.surface(), &panel.popups, (0, 0))
@@ -1185,6 +1196,7 @@ impl Scanout {
 		sub: &crate::layers::Subsurface,
 		base: (i32, i32),
 		tile: Option<region::Region>,
+		rounding: Option<(region::Region, f32)>,
 	) {
 		let px = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
 		let scaler = self
@@ -1267,13 +1279,15 @@ impl Scanout {
 				.dmabufs
 				.get_or_import(&self.device, direct, |v| scaler.bind_view(&self.device, v))
 			{
-				scaler.paint(
+				scaler.paint_rounded(
 					&mut encoder,
 					&self.queue,
 					&self.image_view,
 					(self.image.width(), self.image.height()),
 					group,
 					blit,
+					None,
+					rounding,
 				);
 				if self.stats {
 					eprintln!("KMS subsurface dmabuf_import=1 {w}x{h} upload_bytes=0");
@@ -1289,13 +1303,15 @@ impl Scanout {
 				self.panels
 					.texture(source, scaler, &self.device, &self.queue, self.stats)
 			{
-				scaler.paint(
+				scaler.paint_rounded(
 					&mut encoder,
 					&self.queue,
 					&self.image_view,
 					(self.image.width(), self.image.height()),
 					&group,
 					blit,
+					None,
+					rounding,
 				);
 			}
 		}

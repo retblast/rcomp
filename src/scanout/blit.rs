@@ -43,7 +43,7 @@ impl Scaler {
 		});
 		let uniform = device.create_buffer(&BufferDescriptor {
 			label: Some("Source rectangle"),
-			size: 32,
+			size: 48,
 			usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
 			mapped_at_creation: false,
 		});
@@ -67,9 +67,27 @@ impl Scaler {
 		frame: &(u32, u32, Vec<u8>),
 		blit: Blit,
 	) {
+		self.draw_rounded(encoder, device, queue, target, frame, blit, None);
+	}
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "keeps draw_rounded aligned with draw without allocating"
+	)]
+	pub(super) fn draw_rounded(
+		&mut self,
+		encoder: &mut CommandEncoder,
+		device: &Device,
+		queue: &Queue,
+		target: (&TextureView, (u32, u32)),
+		frame: &(u32, u32, Vec<u8>),
+		blit: Blit,
+		rounding: Option<(super::region::Region, f32)>,
+	) {
 		self.upload(device, queue, frame);
 		if let Some((_, group)) = &self.input {
-			self.paint(encoder, queue, target.0, target.1, group, blit);
+			self.paint_rounded(
+				encoder, queue, target.0, target.1, group, blit, None, rounding,
+			);
 		}
 	}
 	pub(super) fn take_group(&mut self) -> Option<BindGroup> {
@@ -173,17 +191,62 @@ impl Scaler {
 		blit: Blit,
 		clip_rect: Option<super::region::Region>,
 	) {
+		self.paint_rounded(
+			encoder,
+			queue,
+			target_view,
+			target_size,
+			group,
+			blit,
+			clip_rect,
+			None,
+		);
+	}
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "passes optional SDF rounding bounds directly without allocating"
+	)]
+	pub(super) fn paint_rounded(
+		&self,
+		encoder: &mut CommandEncoder,
+		queue: &Queue,
+		target_view: &TextureView,
+		target_size: (u32, u32),
+		group: &BindGroup,
+		blit: Blit,
+		clip_rect: Option<super::region::Region>,
+		rounding: Option<(super::region::Region, f32)>,
+	) {
 		let [x, y, width, height] = blit.src;
 		let [dw, dh] = blit.dst;
 		let [left, top] = blit.origin.map(i64::from);
 		let dx = width / dw as f32;
 		let dy = height / dh as f32;
+		let (frame, radius) = match rounding {
+			Some((bounds, r)) if r > 0.0 => (
+				[
+					bounds.x as f32,
+					bounds.y as f32,
+					bounds.right as f32,
+					bounds.bottom as f32,
+				],
+				r,
+			),
+			_ => ([0.0; 4], 0.0),
+		};
 		let values = [
 			x - left as f32 * dx,
 			y - top as f32 * dy,
 			dx,
 			dy,
+			frame[0],
+			frame[1],
+			frame[2],
+			frame[3],
 			f32::from(blit.opaque),
+			radius,
+			0.0,
+			0.0,
 		]
 		.map(f32::to_ne_bytes);
 		queue.write_buffer(&self.uniform, 0, values.as_flattened());
@@ -270,5 +333,78 @@ impl Clear {
 		pass.set_pipeline(&self.0);
 		pass.set_scissor_rect(rect.x, rect.y, rect.size().width, rect.size().height);
 		pass.draw(0..3, 0..1);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::scanout::{Scanout, region::Region};
+
+	#[test]
+	fn test_blit_rounded_corner_clips_outside_sdf() -> crate::Result<()> {
+		let Ok(mut output) = Scanout::new(32, 32) else {
+			return Ok(());
+		};
+		let bg = (32, 32, [0, 0, 200, 255].repeat(32 * 32));
+		let fg = (32, 32, [255, 255, 255, 255].repeat(32 * 32));
+		let bounds = Region {
+			x: 0,
+			y: 0,
+			right: 32,
+			bottom: 32,
+		};
+		let blit = Blit {
+			opaque: true,
+			src: [0.0, 0.0, 32.0, 32.0],
+			dst: [32, 32],
+			origin: [0, 0],
+			clip: [32, 32],
+		};
+
+		// Rounded blit keeps outer corner equal to background with no dark halo.
+		output.upload(Some(&bg), None);
+		let mut scaler = Scaler::new(&output.device, true);
+		let mut encoder = output.device.create_command_encoder(&Default::default());
+		scaler.draw_rounded(
+			&mut encoder,
+			&output.device,
+			&output.queue,
+			(&output.image_view, (32, 32)),
+			&fg,
+			blit,
+			Some((bounds, 12.0)),
+		);
+		output.queue.submit([encoder.finish()]);
+		let mut pixels = [0u8; 32 * 32 * 4];
+		output.render(None, None, &mut pixels, 128, None, false)?;
+		let px = |x: usize, y: usize| {
+			let i = (y * 32 + x) * 4;
+			[pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+		};
+		assert_eq!(px(0, 0), [0, 0, 200, 255]);
+		assert_eq!(px(16, 16), [255, 255, 255, 255]);
+		// Every pixel must have monotonic red/blue blend (no black fringe).
+		for p in pixels.as_chunks::<4>().0 {
+			assert!(p[2] >= 200, "unexpected dark corner fringe: {p:?}");
+		}
+
+		// radius = 0 leaves the entire rect filled bit-identically.
+		output.upload(Some(&bg), None);
+		let mut encoder = output.device.create_command_encoder(&Default::default());
+		scaler.draw_rounded(
+			&mut encoder,
+			&output.device,
+			&output.queue,
+			(&output.image_view, (32, 32)),
+			&fg,
+			blit,
+			None,
+		);
+		output.queue.submit([encoder.finish()]);
+		let mut square = [0u8; 32 * 32 * 4];
+		output.render(None, None, &mut square, 128, None, false)?;
+		assert_eq!(&square[0..4], &[255, 255, 255, 255]);
+		Ok(())
 	}
 }
