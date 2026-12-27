@@ -1,0 +1,279 @@
+//! Compositor-side cursor-light SDF edge glint for non-fullscreen windows.
+//!
+//! All geometry and color values are sourced from `meniscus_core::theme::Meniscus`.
+use meniscus_core::theme::{Meniscus, Preferences};
+use wgpu::*;
+
+const DEFAULT_REACH_LOGICAL_PX: f32 = 280.0;
+
+pub(super) struct RimPass {
+	pipeline: RenderPipeline,
+	uniform: Buffer,
+	group: BindGroup,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Params {
+	pub rect: [f32; 4],
+	pub radius_px: f32,
+	pub width_px: f32,
+	pub opacity: f32,
+	pub light_xy: [f32; 2],
+	pub reach_px: f32,
+	pub color_rgb: [f32; 3],
+}
+
+impl Params {
+	/// Build rim parameters from `Meniscus` tokens. Returns `None` when the
+	/// rim is disabled by accessibility/power preferences, missing cursor light,
+	/// or when the cursor is farther than `reach_px` from `rect`.
+	pub(super) fn from_tokens(
+		tokens: &Meniscus,
+		rect: [i32; 4],
+		scale: f64,
+		cursor_light: Option<(f64, f64)>,
+		prefs: Preferences,
+	) -> Option<Self> {
+		if prefs.reduced_transparency || prefs.power_saver || prefs.high_contrast {
+			return None;
+		}
+		let (lx, ly) = cursor_light?;
+		let s = scale as f32;
+		let lx_px = (lx * scale) as f32;
+		let ly_px = (ly * scale) as f32;
+		let reach_px = DEFAULT_REACH_LOGICAL_PX * s;
+		let rect_f = rect.map(|v| v as f32);
+		let dx = if lx_px < rect_f[0] {
+			rect_f[0] - lx_px
+		} else if lx_px > rect_f[2] {
+			lx_px - rect_f[2]
+		} else {
+			0.0
+		};
+		let dy = if ly_px < rect_f[1] {
+			rect_f[1] - ly_px
+		} else if ly_px > rect_f[3] {
+			ly_px - rect_f[3]
+		} else {
+			0.0
+		};
+		if dx * dx + dy * dy > reach_px * reach_px {
+			return None;
+		}
+		let rim = tokens.glass.rim.light;
+		let opacity = f32::from(rim.alpha) / 255.0;
+		if opacity <= 0.001 {
+			return None;
+		}
+		Some(Self {
+			rect: rect_f,
+			radius_px: tokens.radii.container * s,
+			width_px: tokens.droplet.rim_light.width * s,
+			opacity,
+			light_xy: [lx_px, ly_px],
+			reach_px,
+			color_rgb: [
+				f32::from(rim.red) / 255.0,
+				f32::from(rim.green) / 255.0,
+				f32::from(rim.blue) / 255.0,
+			],
+		})
+	}
+
+	fn pack(self) -> [u8; 64] {
+		let values = [
+			self.rect[0],
+			self.rect[1],
+			self.rect[2],
+			self.rect[3],
+			self.radius_px,
+			self.width_px,
+			self.opacity,
+			0.0,
+			self.light_xy[0],
+			self.light_xy[1],
+			self.reach_px,
+			1.0,
+			self.color_rgb[0],
+			self.color_rgb[1],
+			self.color_rgb[2],
+			0.0,
+		];
+		let mut out = [0u8; 64];
+		for (chunk, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+			chunk.copy_from_slice(&v.to_le_bytes());
+		}
+		out
+	}
+
+	fn scissor(self, target_size: (u32, u32)) -> Option<[u32; 4]> {
+		let x0 = self.rect[0].floor().max(0.0) as u32;
+		let y0 = self.rect[1].floor().max(0.0) as u32;
+		let x1 = self.rect[2].ceil().min(target_size.0 as f32) as u32;
+		let y1 = self.rect[3].ceil().min(target_size.1 as f32) as u32;
+		(x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+	}
+}
+
+impl RimPass {
+	pub(super) fn new(device: &Device, format: TextureFormat) -> Self {
+		let shader = device.create_shader_module(include_wgsl!("rim.wgsl"));
+		let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+			label: Some("Meniscus window rim glint"),
+			layout: None,
+			vertex: VertexState {
+				module: &shader,
+				entry_point: Some("vertex"),
+				compilation_options: Default::default(),
+				buffers: &[],
+			},
+			fragment: Some(FragmentState {
+				module: &shader,
+				entry_point: Some("fragment"),
+				compilation_options: Default::default(),
+				targets: &[Some(ColorTargetState {
+					format,
+					blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+					write_mask: ColorWrites::ALL,
+				})],
+			}),
+			primitive: Default::default(),
+			multisample: Default::default(),
+			depth_stencil: None,
+			multiview_mask: None,
+			cache: None,
+		});
+		let uniform = device.create_buffer(&BufferDescriptor {
+			label: Some("Window rim uniform"),
+			size: 64,
+			usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+			mapped_at_creation: false,
+		});
+		let group = device.create_bind_group(&BindGroupDescriptor {
+			label: Some("Window rim group"),
+			layout: &pipeline.get_bind_group_layout(0),
+			entries: &[BindGroupEntry {
+				binding: 0,
+				resource: uniform.as_entire_binding(),
+			}],
+		});
+		Self {
+			pipeline,
+			uniform,
+			group,
+		}
+	}
+
+	pub(super) fn draw(
+		&self,
+		encoder: &mut CommandEncoder,
+		queue: &Queue,
+		target_view: &TextureView,
+		target_size: (u32, u32),
+		params: Params,
+	) {
+		let Some([x, y, w, h]) = params.scissor(target_size) else {
+			return;
+		};
+		queue.write_buffer(&self.uniform, 0, &params.pack());
+		let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+			color_attachments: &[Some(RenderPassColorAttachment {
+				view: target_view,
+				depth_slice: None,
+				resolve_target: None,
+				ops: Operations {
+					load: LoadOp::Load,
+					store: StoreOp::Store,
+				},
+			})],
+			..Default::default()
+		});
+		pass.set_pipeline(&self.pipeline);
+		pass.set_bind_group(0, &self.group, &[]);
+		pass.set_scissor_rect(x, y, w, h);
+		pass.draw(0..3, 0..1);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn test_rim_wgsl_parses_and_packs_params() {
+		let tokens = Meniscus::default();
+		let params = Params::from_tokens(
+			&tokens,
+			[100, 100, 500, 400],
+			2.0,
+			Some((100.0, 100.0)),
+			Preferences::default(),
+		);
+		let Some(params) = params else {
+			panic!("expected rim params when cursor is inside rect");
+		};
+		assert_eq!(params.radius_px, tokens.radii.container * 2.0);
+		assert_eq!(params.width_px, tokens.droplet.rim_light.width * 2.0);
+		assert!(params.scissor((1920, 1080)).is_some());
+		assert_eq!(params.pack().len(), 64);
+	}
+
+	#[test]
+	fn test_rim_skips_when_far_or_disabled() {
+		let tokens = Meniscus::default();
+		let normal = Preferences::default();
+		assert!(Params::from_tokens(&tokens, [100, 100, 500, 400], 1.0, None, normal).is_none());
+		assert!(
+			Params::from_tokens(
+				&tokens,
+				[100, 100, 500, 400],
+				1.0,
+				Some((1500.0, 1500.0)),
+				normal,
+			)
+			.is_none()
+		);
+		let reduced = Preferences {
+			reduced_transparency: true,
+			..normal
+		};
+		assert!(
+			Params::from_tokens(
+				&tokens,
+				[100, 100, 500, 400],
+				1.0,
+				Some((100.0, 100.0)),
+				reduced,
+			)
+			.is_none()
+		);
+		let power = Preferences {
+			power_saver: true,
+			..normal
+		};
+		assert!(
+			Params::from_tokens(
+				&tokens,
+				[100, 100, 500, 400],
+				1.0,
+				Some((100.0, 100.0)),
+				power,
+			)
+			.is_none()
+		);
+		let contrast = Preferences {
+			high_contrast: true,
+			..normal
+		};
+		assert!(
+			Params::from_tokens(
+				&tokens,
+				[100, 100, 500, 400],
+				1.0,
+				Some((100.0, 100.0)),
+				contrast,
+			)
+			.is_none()
+		);
+	}
+}

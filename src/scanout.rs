@@ -5,6 +5,7 @@ pub(crate) mod dmabuf;
 mod kawase;
 mod panels;
 mod region;
+mod rim;
 mod shadow;
 pub(crate) mod slide;
 use crate::Result;
@@ -35,6 +36,7 @@ pub struct Scanout {
 	panels: panels::Cache,
 	dmabufs: dmabuf::Cache,
 	pyramid: Option<kawase::Pyramid>,
+	rim_pass: rim::RimPass,
 	shadow_pass: shadow::ShadowPass,
 	color_pass: color_pass::ColorPass,
 	color_source: crate::color::SourceColorState,
@@ -116,6 +118,7 @@ impl Scanout {
 			height,
 			gpu::TextureFormat::Bgra8Unorm,
 		);
+		let rim_pass = rim::RimPass::new(&device, gpu::TextureFormat::Bgra8Unorm);
 		let shadow_pass = shadow::ShadowPass::new(&device, gpu::TextureFormat::Bgra8Unorm);
 		Ok(Self {
 			scaler: None,
@@ -123,6 +126,7 @@ impl Scanout {
 			panels: Default::default(),
 			dmabufs: Default::default(),
 			pyramid: None,
+			rim_pass,
 			shadow_pass,
 			color_pass,
 			color_source: crate::color::SourceColorState::srgb_default(),
@@ -864,6 +868,29 @@ impl Scanout {
 				for sub in overlays {
 					self.paint_subsurface(scene, sub, base, Some(bounds), tile_rounding);
 				}
+			}
+			if !is_fullscreen
+				&& let Some(params) = rim::Params::from_tokens(
+					&meniscus_core::theme::Meniscus::default(),
+					[
+						bounds.x as i32,
+						bounds.y as i32,
+						bounds.right as i32,
+						bounds.bottom as i32,
+					],
+					scene.scale.factor(),
+					self.cursor_light,
+					self.preferences,
+				) {
+				let mut encoder = self.device.create_command_encoder(&Default::default());
+				self.rim_pass.draw(
+					&mut encoder,
+					&self.queue,
+					&self.image_view,
+					(self.image.width(), self.image.height()),
+					params,
+				);
+				self.queue.submit([encoder.finish()]);
 			}
 		}
 		self.paint_window_popups(scene, children);
