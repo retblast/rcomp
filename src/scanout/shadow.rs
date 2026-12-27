@@ -73,7 +73,7 @@ impl Params {
 				f32::from(key.color.green) / 255.0,
 				f32::from(key.color.blue) / 255.0,
 			],
-			opacity: if focused { opacity } else { opacity * 0.6 },
+			opacity: if focused { opacity } else { opacity * 0.5 },
 			radius: tokens.radii.container * s,
 			light: [0.0; 4],
 		})
@@ -263,7 +263,7 @@ mod tests {
 			Preferences::default(),
 		)
 		.unwrap_or_else(|| panic!("default tokens should produce an unfocused shadow"));
-		assert!((unfocused.opacity - focused.opacity * 0.6).abs() < 1e-6);
+		assert!((unfocused.opacity - focused.opacity * 0.5).abs() < 1e-6);
 
 		for prefs in [
 			Preferences {
