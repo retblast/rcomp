@@ -28,6 +28,7 @@ pub struct Scene {
 	pub dirty: bool,
 	pub changed_tiles: Vec<WlSurface>,
 	pub changed_panels: Vec<WlSurface>,
+	pub pending_damage: Vec<(WlSurface, Vec<crate::damage::Rect>)>,
 }
 impl Scene {
 	pub fn new(dh: &DisplayHandle, name: &str) -> Self {
@@ -59,6 +60,7 @@ impl Scene {
 			dirty: false,
 			changed_tiles: Vec::new(),
 			changed_panels: Vec::new(),
+			pending_damage: Vec::new(),
 		}
 	}
 	pub fn configure(&mut self, mode: Mode, scale: Scale, x: i32) {
@@ -129,8 +131,10 @@ impl Scene {
 		self.invalidate();
 	}
 	pub fn invalidate(&mut self) {
+		let _ = crate::damage::committed_damage as fn(_, _, _) -> _;
 		self.changed_tiles.clear();
 		self.changed_panels.clear();
+		self.pending_damage.clear();
 		self.dirty = true;
 	}
 	pub fn damage_surface(&mut self, surface: &WlSurface) {
