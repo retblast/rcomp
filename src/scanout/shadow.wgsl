@@ -30,7 +30,19 @@ fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let dist = rounded_box_sdf(pos.xy - center, half_size, radius);
     let sigma = max(params.shape.z, 1.0);
     // Smooth Gaussian-like falloff outside the expanded rounded box.
-    let alpha = params.color.a * (1.0 - smoothstep(-sigma * 0.5, sigma * 2.0, dist));
+    let shifted_alpha = params.color.a * (1.0 - smoothstep(-sigma * 0.5, sigma * 2.0, dist));
+    // Contact layer against the un-shifted window silhouette. The
+    // shifted falloff drops away above the window, leaving a gap at
+    // the top rounded corners. This tight layer, using the exact
+    // window corner radius (extra.x, no spread), hugs every rounded
+    // corner so the shadow meets the silhouette with no triangular gap.
+    let unshifted_center = (params.rect.xy + params.rect.zw) * 0.5;
+    let unshifted_half = max((params.rect.zw - params.rect.xy) * 0.5, vec2f(1.0));
+    let corner_radius = min(max(params.extra.x, 0.0), min(unshifted_half.x, unshifted_half.y));
+    let unshifted_dist = rounded_box_sdf(pos.xy - unshifted_center, unshifted_half, corner_radius);
+    let contact_tight = max(2.0, sigma * 0.5);
+    let contact_alpha = params.color.a * (1.0 - smoothstep(0.0, contact_tight, unshifted_dist));
+    let alpha = max(shifted_alpha, contact_alpha);
     if alpha <= 0.001 {
         discard;
     }

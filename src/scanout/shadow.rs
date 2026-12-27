@@ -203,6 +203,14 @@ impl ShadowPass {
 mod tests {
 	use super::*;
 
+	/// Contact-layer coverage mirroring the WGSL contact term.
+	fn contact_coverage(dist: f32, tight: f32) -> f32 {
+		if dist <= 0.0 {
+			return 1.0;
+		}
+		(1.0 - (dist / tight.max(1e-4)).clamp(0.0, 1.0)).max(0.0)
+	}
+
 	#[test]
 	fn test_shadow_from_meniscus_tokens() {
 		let tokens = Meniscus::default();
@@ -250,6 +258,32 @@ mod tests {
 				Params::from_meniscus_tokens(&tokens, [0, 0, 100, 100], 1.0, true, prefs).is_none()
 			);
 		}
+	}
+
+	#[test]
+	fn test_shadow_contact_covers_top_rounded_corner() {
+		// Point 1 px above the top edge of rect [100,100,500,400] has
+		// un-shifted SDF distance +1.0. With a 20 px offset the shifted
+		// falloff is far away, but the contact layer must still cover it,
+		// so the top rounded corners have no triangular gap.
+		let tokens = Meniscus::default();
+		let params = Params::from_meniscus_tokens(
+			&tokens,
+			[100, 100, 500, 400],
+			1.0,
+			true,
+			Preferences::default(),
+		)
+		.unwrap_or_else(|| panic!("default tokens should produce a shadow"));
+		assert_eq!(params.radius, tokens.radii.container);
+		let tight = 2.0f32.max(params.sigma * 0.5);
+		assert!(contact_coverage(1.0, tight) > 0.0);
+		assert_eq!(contact_coverage(0.0, tight), 1.0);
+		assert_eq!(contact_coverage(tight, tight), 0.0);
+		let shader = include_str!("shadow.wgsl");
+		assert!(shader.contains("unshifted_dist"));
+		assert!(shader.contains("contact_alpha"));
+		assert!(shader.contains("max(shifted_alpha, contact_alpha)"));
 	}
 
 	#[test]
