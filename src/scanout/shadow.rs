@@ -19,6 +19,7 @@ pub(super) struct Params {
 	pub opacity: f32,
 	pub radius: f32,
 	pub light: [f32; 4],
+	pub opaque: bool,
 }
 
 impl Params {
@@ -43,6 +44,7 @@ impl Params {
 			},
 			radius,
 			light: [0.0; 4],
+			opaque: false,
 		}
 	}
 
@@ -76,7 +78,15 @@ impl Params {
 			opacity: if focused { opacity } else { opacity * 0.5 },
 			radius: tokens.radii.container * s,
 			light: [0.0; 4],
+			opaque: false,
 		})
+	}
+
+	/// Mark whether the window surface is opaque so hidden interior pixels
+	/// can be discarded safely.
+	pub(super) fn with_opaque(mut self, opaque: bool) -> Self {
+		self.opaque = opaque;
+		self
 	}
 
 	/// Attach the output-pixel cursor light so shadow alpha yields cleanly
@@ -112,7 +122,7 @@ impl Params {
 			self.color_rgb[2],
 			self.opacity,
 			self.radius,
-			0.0,
+			f32::from(self.opaque),
 			0.0,
 			0.0,
 			self.light[0],

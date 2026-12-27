@@ -50,6 +50,7 @@ pub struct Scanout {
 	backdrop_cache: kawase::BackdropCache,
 	lower: Option<LowerLayer>,
 	tile_images: Vec<Option<region::Region>>,
+	last_rim_boxes: Vec<Option<region::Region>>,
 	clear: Option<blit::Clear>,
 	pub(crate) stats: bool,
 	overlay: Option<blit::Scaler>,
@@ -143,6 +144,7 @@ impl Scanout {
 			backdrop_cache: Default::default(),
 			lower: None,
 			tile_images: Vec::new(),
+			last_rim_boxes: Vec::new(),
 			clear: None,
 			stats: std::env::var_os("RCOMP_FRAME_STATS").is_some_and(|v| v != "0" && !v.is_empty()),
 			overlay: None,
@@ -692,6 +694,10 @@ impl Scanout {
 			self.history.add(region::Region::full(self.image.size()));
 			self.tile_images.clear();
 			self.tile_images.resize(tiles.len(), None);
+			self.last_rim_boxes.clear();
+			self.last_rim_boxes.resize(tiles.len(), None);
+		} else if self.last_rim_boxes.len() != tiles.len() {
+			self.last_rim_boxes.resize(tiles.len(), None);
 		}
 		if tiles.is_empty() && (scene.has_window_popups() || scene.has_panels()) {
 			// A lone window has no tile. Draw it as the base for popups or overlay panels.
@@ -814,13 +820,53 @@ impl Scanout {
 				bounds.footprint(blit.dst)
 			};
 			self.tile_images[index] = Some(image);
+			let is_fullscreen = scene.fullscreen && scene.tiles.len() == 1;
+			let rim_params = (!is_fullscreen)
+				.then(|| {
+					rim::Params::from_tokens(
+						&meniscus_core::theme::Meniscus::default(),
+						[
+							bounds.x as i32,
+							bounds.y as i32,
+							bounds.right as i32,
+							bounds.bottom as i32,
+						],
+						scene.scale.factor(),
+						self.cursor_light,
+						self.preferences,
+					)
+				})
+				.flatten();
+			let target_size = (self.image.width(), self.image.height());
+			let curr_rim_box = rim_params.and_then(|p| p.scissor_region(target_size));
+			let prev_rim_box = self.last_rim_boxes[index];
+			self.last_rim_boxes[index] = curr_rim_box;
+			let rim_clip = if rim_only
+				&& cached_direct.is_some()
+				&& overlays.is_none()
+				&& (!has_backdrop || blit.opaque)
+			{
+				let dirty = match (prev_rim_box, curr_rim_box) {
+					(Some(a), Some(b)) => Some(a.union(b)),
+					(Some(a), None) => Some(a),
+					(None, Some(b)) => Some(b),
+					(None, None) => None,
+				};
+				let Some(dirty) = dirty else {
+					continue;
+				};
+				Some(dirty)
+			} else {
+				None
+			};
 			let mut encoder = self.device.create_command_encoder(&Default::default());
 			if partial {
-				let dirty = previous.map_or(image, |old| old.union(image));
+				let dirty =
+					rim_clip.unwrap_or_else(|| previous.map_or(image, |old| old.union(image)));
 				self.restore_tile(&mut encoder, dirty);
 				dirty_rects.push(dirty);
 			}
-			if has_backdrop {
+			if has_backdrop && !(rim_only && blit.opaque) {
 				// `restore_tile` above overwrote the tile area with the clean
 				// lower layer, so the previous blur is no longer on `image`.
 				// Always re-run the backdrop pass instead of skipping via cache.
@@ -833,7 +879,6 @@ impl Scanout {
 					(false, None),
 				);
 			}
-			let is_fullscreen = scene.fullscreen && scene.tiles.len() == 1;
 			// Invariant: drop shadows are drawn only for floating windows.
 			// Floating repaints are full and back-to-front, so a shadow
 			// never accumulates over an unrestored neighbor and never
@@ -873,7 +918,9 @@ impl Scanout {
 					},
 				);
 				if let Some(params) = params {
-					let params = params.with_cursor_light(self.cursor_light, scene.scale.factor());
+					let params = params
+						.with_cursor_light(self.cursor_light, scene.scale.factor())
+						.with_opaque(blit.opaque);
 					self.shadow_pass.draw(
 						&mut encoder,
 						&self.queue,
@@ -906,7 +953,7 @@ impl Scanout {
 						(self.image.width(), self.image.height()),
 						group,
 						blit,
-						None,
+						rim_clip,
 						tile_rounding,
 					);
 					has_backdrop |= scene.floating;
@@ -928,22 +975,6 @@ impl Scanout {
 					tile_rounding,
 				);
 			}
-			let rim_params = (!is_fullscreen)
-				.then(|| {
-					rim::Params::from_tokens(
-						&meniscus_core::theme::Meniscus::default(),
-						[
-							bounds.x as i32,
-							bounds.y as i32,
-							bounds.right as i32,
-							bounds.bottom as i32,
-						],
-						scene.scale.factor(),
-						self.cursor_light,
-						self.preferences,
-					)
-				})
-				.flatten();
 			if overlays.is_none()
 				&& let Some(params) = rim_params
 			{

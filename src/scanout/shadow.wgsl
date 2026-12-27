@@ -5,7 +5,7 @@ struct ShadowUniform {
     shape: vec4f,
     // color r, g, b (0..1), opacity (0..1).
     color: vec4f,
-    // corner_radius_px, reserved x3.
+    // corner_radius_px, opaque (1.0 skips hidden interior pixels), reserved x2.
     extra: vec4f,
     // cursor_light_x, cursor_light_y, reach_px, active (1.0 or 0.0).
     light: vec4f,
@@ -42,6 +42,10 @@ fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let unshifted_half = max((params.rect.zw - params.rect.xy) * 0.5, vec2f(1.0));
     let corner_radius = min(max(params.extra.x, 0.0), min(unshifted_half.x, unshifted_half.y));
     let unshifted_dist = rounded_box_sdf(pos.xy - unshifted_center, unshifted_half, corner_radius);
+    // Opaque windows completely cover their interior; skip pixels safely inside.
+    if params.extra.y > 0.5 && unshifted_dist < -2.0 {
+        discard;
+    }
     let contact_tight = max(2.0, sigma * 0.5);
     let contact_alpha = params.color.a * (1.0 - smoothstep(0.0, contact_tight, unshifted_dist));
     var alpha = max(shifted_alpha, contact_alpha);

@@ -123,11 +123,35 @@ impl Params {
 
 	fn scissor(self, target_size: (u32, u32)) -> Option<[u32; 4]> {
 		let pad = 2.0;
-		let x0 = (self.rect[0] - pad).floor().max(0.0) as u32;
-		let y0 = (self.rect[1] - pad).floor().max(0.0) as u32;
-		let x1 = (self.rect[2] + pad).ceil().min(target_size.0 as f32) as u32;
-		let y1 = (self.rect[3] + pad).ceil().min(target_size.1 as f32) as u32;
+		// Intersect the window rect with the cursor light reach box so the
+		// fragment shader skips pixels that `rim.wgsl` would immediately discard.
+		let x0 = (self.rect[0] - pad)
+			.max(self.light_xy[0] - self.reach_px)
+			.floor()
+			.max(0.0) as u32;
+		let y0 = (self.rect[1] - pad)
+			.max(self.light_xy[1] - self.reach_px)
+			.floor()
+			.max(0.0) as u32;
+		let x1 = (self.rect[2] + pad)
+			.min(self.light_xy[0] + self.reach_px)
+			.ceil()
+			.min(target_size.0 as f32) as u32;
+		let y1 = (self.rect[3] + pad)
+			.min(self.light_xy[1] + self.reach_px)
+			.ceil()
+			.min(target_size.1 as f32) as u32;
 		(x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+	}
+
+	pub(super) fn scissor_region(self, target_size: (u32, u32)) -> Option<super::region::Region> {
+		let [x, y, w, h] = self.scissor(target_size)?;
+		Some(super::region::Region {
+			x,
+			y,
+			right: x + w,
+			bottom: y + h,
+		})
 	}
 }
 
@@ -345,5 +369,19 @@ mod tests {
 			]
 		);
 		assert_eq!(params.width_px, tokens.droplet.rim_light.width * 2.0);
+	}
+
+	#[test]
+	fn test_rim_scissor_intersects_light_box() {
+		let tokens = Meniscus::default();
+		let params = Params::from_tokens(
+			&tokens,
+			[0, 0, 1920, 1080],
+			1.0,
+			Some((500.0, 500.0)),
+			Preferences::default(),
+		)
+		.unwrap_or_else(|| panic!("expected rim params"));
+		assert_eq!(params.scissor((1920, 1080)), Some([360, 360, 280, 280]));
 	}
 }

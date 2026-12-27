@@ -25,14 +25,18 @@ fn rounded_box_sdf(p: vec2f, half_size: vec2f, radius: f32) -> f32 {
 }
 
 fn rounded_box_normal(p: vec2f, half_size: vec2f, radius: f32) -> vec2f {
-    let e = 0.5;
-    let dx = rounded_box_sdf(p + vec2f(e, 0.0), half_size, radius)
-           - rounded_box_sdf(p - vec2f(e, 0.0), half_size, radius);
-    let dy = rounded_box_sdf(p + vec2f(0.0, e), half_size, radius)
-           - rounded_box_sdf(p - vec2f(0.0, e), half_size, radius);
-    let g = vec2f(dx, dy);
-    let len = length(g);
-    return select(vec2f(0.0), g / len, len > 1e-4);
+    // Analytical gradient of rounded_box_sdf (1 evaluation instead of 4 finite differences).
+    let s = select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
+    let q = abs(p) - half_size + vec2f(radius);
+    if q.x > 0.0 || q.y > 0.0 {
+        let mq = max(q, vec2f(0.0));
+        let len = length(mq);
+        return select(vec2f(0.0), (mq / len) * s, len > 1e-4);
+    }
+    if q.x > q.y {
+        return vec2f(s.x, 0.0);
+    }
+    return vec2f(0.0, s.y);
 }
 
 @fragment
