@@ -987,32 +987,59 @@ impl Scanout {
 				None
 			};
 			if let Some(damage_rects) = sub_rects {
-				let mut pushed = false;
-				for d in damage_rects {
-					let left = px(r.x.saturating_add(d.0)).max(bounds.x as i32) as u32;
-					let top = px(r.y.saturating_add(d.1)).max(bounds.y as i32) as u32;
-					let right = (px(r.x.saturating_add(d.0).saturating_add(d.2)).max(0) as u32)
-						.min(bounds.right);
-					let bottom = (px(r.y.saturating_add(d.1).saturating_add(d.3)).max(0) as u32)
-						.min(bounds.bottom);
-					if right > left && bottom > top {
-						rects.push(region::Region {
-							x: left,
-							y: top,
-							right,
-							bottom,
-						});
-						pushed = true;
-					}
-				}
-				if !pushed {
-					rects.push(bounds);
-				}
+				rects.extend(Self::damage_scoped_rects(
+					px(r.x),
+					px(r.y),
+					bounds,
+					damage_rects,
+				));
 			} else {
 				rects.push(bounds);
 			}
 		}
 		Some(rects)
+	}
+
+	/// Narrow a panel's output-pixel `bounds` by committed buffer-pixel damage
+	/// rects. `ox, oy` is the panel origin already converted to output pixels;
+	/// damage rects are buffer pixels and are added directly - they must not be
+	/// multiplied by the scale again. Returns one rect per damage clip,
+	/// falling back to `bounds` when no damage rect survives clipping.
+	fn damage_scoped_rects(
+		ox: i32,
+		oy: i32,
+		bounds: region::Region,
+		damage: &[crate::damage::Rect],
+	) -> Vec<region::Region> {
+		let mut rects = Vec::with_capacity(damage.len());
+		let mut pushed = false;
+		for d in damage {
+			let left = ox.saturating_add(d.0).max(bounds.x as i32) as u32;
+			let top = oy.saturating_add(d.1).max(bounds.y as i32) as u32;
+			let right = ox
+				.saturating_add(d.0)
+				.saturating_add(d.2)
+				.max(0)
+				.min(bounds.right as i32) as u32;
+			let bottom = oy
+				.saturating_add(d.1)
+				.saturating_add(d.3)
+				.max(0)
+				.min(bounds.bottom as i32) as u32;
+			if right > left && bottom > top {
+				rects.push(region::Region {
+					x: left,
+					y: top,
+					right,
+					bottom,
+				});
+				pushed = true;
+			}
+		}
+		if !pushed {
+			rects.push(bounds);
+		}
+		rects
 	}
 	fn repaint_panels_only(
 		&mut self,
@@ -1486,4 +1513,37 @@ fn test_scanout_repaint_panels_only_restores_lower_pixels() -> Result<()> {
 	assert_eq!(&pixels[..20], &[0, 0, 0, 255].repeat(5));
 	assert_eq!(&pixels[20..], &wallpaper.2[20..]);
 	Ok(())
+}
+
+#[test]
+fn test_damage_scoped_rects_fractional_scale() {
+	// Panel at logical (3, 2) with size 60x40 at 5/3x scale:
+	// origin -> output pixels (5, 3), extent -> (105, 70).
+	let bounds = region::Region {
+		x: 5,
+		y: 3,
+		right: 105,
+		bottom: 70,
+	};
+	// Buffer-pixel damage rect added directly to the output-pixel origin.
+	let damage = [crate::damage::Rect(2, 3, 10, 8)];
+	let rects = Scanout::damage_scoped_rects(5, 3, bounds, &damage);
+	assert_eq!(
+		rects,
+		[region::Region {
+			x: 7,
+			y: 6,
+			right: 17,
+			bottom: 14
+		}]
+	);
+
+	// Damage beyond the panel edges is clamped to bounds.
+	let damage = [crate::damage::Rect(100, 100, 10, 10)];
+	let rects = Scanout::damage_scoped_rects(5, 3, bounds, &damage);
+	assert_eq!(rects, [bounds]);
+
+	// Empty damage falls back to the full panel bounds.
+	let rects = Scanout::damage_scoped_rects(5, 3, bounds, &[]);
+	assert_eq!(rects, [bounds]);
 }

@@ -61,7 +61,10 @@ impl Params {
 			return None;
 		}
 		let rim = tokens.glass.rim.light;
-		let opacity = f32::from(rim.alpha) / 255.0;
+		// The compositor-side rim is a specular accent, not a fill: cap the
+		// peak opacity so it stays subtle next to kawase.wgsl's ~0.14 default
+		// glare and does not wash out dark windows.
+		let opacity = (f32::from(rim.alpha) / 255.0).min(0.25);
 		if opacity <= 0.001 {
 			return None;
 		}
@@ -275,5 +278,36 @@ mod tests {
 			)
 			.is_none()
 		);
+	}
+
+	#[test]
+	fn test_rim_peak_opacity_is_subtle() {
+		let tokens = Meniscus::default();
+		let params = Params::from_tokens(
+			&tokens,
+			[100, 100, 500, 400],
+			2.0,
+			Some((100.0, 100.0)),
+			Preferences::default(),
+		);
+		let Some(params) = params else {
+			panic!("expected rim params when cursor is inside rect");
+		};
+		assert!(
+			params.opacity <= 0.25,
+			"rim peak opacity must stay subtle: {}",
+			params.opacity
+		);
+		// Color and width still come from Meniscus tokens.
+		let rim = tokens.glass.rim.light;
+		assert_eq!(
+			params.color_rgb,
+			[
+				f32::from(rim.red) / 255.0,
+				f32::from(rim.green) / 255.0,
+				f32::from(rim.blue) / 255.0,
+			]
+		);
+		assert_eq!(params.width_px, tokens.droplet.rim_light.width * 2.0);
 	}
 }

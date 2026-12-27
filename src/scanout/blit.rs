@@ -7,6 +7,9 @@ pub struct Scaler {
 	sampler: Sampler,
 	uniform: Buffer,
 	input: Option<(Texture, BindGroup)>,
+	// Last source-rectangle uniform uploaded; identical blits across clipped
+	// draws skip the redundant queue.write_buffer.
+	last_uniform: Option<[[u8; 4]; 12]>,
 }
 impl Scaler {
 	pub fn new(device: &Device, overlay: bool) -> Self {
@@ -53,6 +56,7 @@ impl Scaler {
 			sampler,
 			uniform,
 			input: None,
+			last_uniform: None,
 		}
 	}
 	/// Uploads `frame` and records a draw. Callers must submit before calling
@@ -84,6 +88,8 @@ impl Scaler {
 		rounding: Option<(super::region::Region, f32)>,
 	) {
 		self.upload(device, queue, frame);
+		let values = Self::uniform_values(blit, rounding);
+		self.prepare_uniform(queue, values);
 		if let Some((_, group)) = &self.input {
 			self.paint_rounded(
 				encoder, queue, target.0, target.1, group, blit, None, rounding,
@@ -167,7 +173,7 @@ impl Scaler {
 		);
 	}
 	pub(super) fn paint(
-		&self,
+		&mut self,
 		encoder: &mut CommandEncoder,
 		queue: &Queue,
 		target_view: &TextureView,
@@ -182,7 +188,7 @@ impl Scaler {
 		reason = "keeps paint_clipped allocation-free alongside paint"
 	)]
 	pub(super) fn paint_clipped(
-		&self,
+		&mut self,
 		encoder: &mut CommandEncoder,
 		queue: &Queue,
 		target_view: &TextureView,
@@ -191,6 +197,8 @@ impl Scaler {
 		blit: Blit,
 		clip_rect: Option<super::region::Region>,
 	) {
+		let values = Self::uniform_values(blit, None);
+		self.prepare_uniform(queue, values);
 		self.paint_rounded(
 			encoder,
 			queue,
@@ -202,21 +210,9 @@ impl Scaler {
 			None,
 		);
 	}
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "passes optional SDF rounding bounds directly without allocating"
-	)]
-	pub(super) fn paint_rounded(
-		&self,
-		encoder: &mut CommandEncoder,
-		queue: &Queue,
-		target_view: &TextureView,
-		target_size: (u32, u32),
-		group: &BindGroup,
-		blit: Blit,
-		clip_rect: Option<super::region::Region>,
-		rounding: Option<(super::region::Region, f32)>,
-	) {
+	/// Source-rectangle uniform values for `blit`, resolved against optional
+	/// SDF rounding bounds. Pure in `blit`/`rounding`; no device state needed.
+	fn uniform_values(blit: Blit, rounding: Option<(super::region::Region, f32)>) -> [f32; 12] {
 		let [x, y, width, height] = blit.src;
 		let [dw, dh] = blit.dst;
 		let [left, top] = blit.origin.map(i64::from);
@@ -234,7 +230,7 @@ impl Scaler {
 			),
 			_ => ([0.0; 4], 0.0),
 		};
-		let values = [
+		[
 			x - left as f32 * dx,
 			y - top as f32 * dy,
 			dx,
@@ -248,8 +244,34 @@ impl Scaler {
 			0.0,
 			0.0,
 		]
-		.map(f32::to_ne_bytes);
-		queue.write_buffer(&self.uniform, 0, values.as_flattened());
+	}
+	/// Upload the source-rectangle uniform only when it differs from the last
+	/// one sent, avoiding redundant `queue.write_buffer` calls across clipped
+	/// draws of the same blit.
+	fn prepare_uniform(&mut self, queue: &Queue, values: [f32; 12]) {
+		let bytes = values.map(f32::to_ne_bytes);
+		if self.last_uniform.as_ref() != Some(&bytes) {
+			queue.write_buffer(&self.uniform, 0, bytes.as_flattened());
+			self.last_uniform = Some(bytes);
+		}
+	}
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "keeps paint_rounded aligned with paint without allocating"
+	)]
+	pub(super) fn paint_rounded(
+		&self,
+		encoder: &mut CommandEncoder,
+		_queue: &Queue,
+		target_view: &TextureView,
+		target_size: (u32, u32),
+		group: &BindGroup,
+		blit: Blit,
+		clip_rect: Option<super::region::Region>,
+		_rounding: Option<(super::region::Region, f32)>,
+	) {
+		let [left, top] = blit.origin.map(i64::from);
+		let [dw, dh] = blit.dst;
 		let mut x0 = left.max(0);
 		let mut y0 = top.max(0);
 		let mut x1 = (left + i64::from(dw.min(blit.clip[0]))).min(i64::from(target_size.0));

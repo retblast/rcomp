@@ -2,7 +2,7 @@
 use crate::{scale::Blit, server::App};
 #[cfg(test)]
 use meniscus_core::theme::BlurCapability;
-use meniscus_core::theme::{Preferences, SurfaceTag};
+use meniscus_core::theme::{Meniscus, Preferences, SurfaceTag};
 use smithay::{
 	reexports::wayland_server::{
 		Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
@@ -30,7 +30,6 @@ mod wire {
 use wire::meniscus_material_manager_v1::{MeniscusMaterialManagerV1 as Manager, Request};
 
 const MAX_REGIONS: usize = 64;
-const LEGACY_RADIUS: f64 = 12.0;
 
 #[derive(Default)]
 pub struct Light {
@@ -66,22 +65,31 @@ impl Light {
 			}
 		}
 		let current = (surface.id(), x, y);
-		if self.last.as_ref() == Some(&current) {
-			return;
-		}
-		for manager in self.managers.values() {
-			if manager.id().same_client_as(&current.0) {
-				if manager.version() >= 5 {
-					if let Some((lx, ly)) = local {
-						manager.surface_local_cursor_light(&surface, lx, ly);
+		let mut notified = false;
+		if self.last.as_ref() != Some(&current) {
+			for manager in self.managers.values() {
+				if manager.id().same_client_as(&current.0) {
+					if manager.version() >= 5 {
+						if let Some((lx, ly)) = local {
+							manager.surface_local_cursor_light(&surface, lx, ly);
+							notified = true;
+						}
+					} else {
+						manager.cursor_light(x, y);
+						notified = true;
 					}
-				} else {
-					manager.cursor_light(x, y);
 				}
 			}
+			// Only record the position and surface when a manager was actually
+			// notified: a v5 manager with `local == None` must not poison
+			// `last_surface`, and `cursor_light_leave` is only valid for a
+			// surface that received `surface_local_cursor_light` (or legacy
+			// `cursor_light`).
+			if notified {
+				self.last = Some(current);
+				self.last_surface = Some(surface);
+			}
 		}
-		self.last = Some(current);
-		self.last_surface = Some(surface);
 	}
 }
 
@@ -287,7 +295,16 @@ fn effective_tag(tag: SurfaceTag, preferences: Preferences) -> SurfaceTag {
 impl Dispatch<Manager, ()> for App {
 	fn destroyed(app: &mut Self, client: ClientId, manager: &Manager, _: &()) {
 		app.light.managers.remove(&manager.id());
-		app.material_profiles.remove(&client);
+		// Only drop the client's profiles when no manager for that client
+		// remains bound; another manager may still own them.
+		if !app
+			.light
+			.managers
+			.values()
+			.any(|m| m.id().same_client_as(&manager.id()))
+		{
+			app.material_profiles.remove(&client);
+		}
 	}
 
 	fn request(
@@ -566,7 +583,7 @@ pub fn regions(
 		return vec![Placement {
 			tag,
 			rect,
-			radius: clamp_radius(LEGACY_RADIUS, rect, scale),
+			radius: clamp_radius(Meniscus::default().radii.container as f64, rect, scale),
 			optics: material.optics,
 			optics_override: None,
 			absorption: 0.0,
@@ -590,7 +607,7 @@ pub fn regions(
 		.map(|rect| Placement {
 			tag,
 			rect,
-			radius: clamp_radius(LEGACY_RADIUS, rect, scale),
+			radius: clamp_radius(Meniscus::default().radii.container as f64, rect, scale),
 			optics: false,
 			optics_override: None,
 			absorption: 0.0,
