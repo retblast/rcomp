@@ -1,5 +1,6 @@
 //! Profile-driven compositor SDF shadow pass for floating and tiled windows.
 use crate::material::ShadowProfile;
+use meniscus_core::theme::{Meniscus, Preferences};
 use wgpu::*;
 
 pub(super) struct ShadowPass {
@@ -41,6 +42,38 @@ impl Params {
 			},
 			radius,
 		}
+	}
+
+	/// Build default shadow params from Meniscus tokens for windows without
+	/// a v5 shadow profile. Uses the frost key layer and the container
+	/// corner radius. Returns `None` under reduced transparency, power
+	/// saver, or high contrast.
+	pub(super) fn from_meniscus_tokens(
+		tokens: &Meniscus,
+		rect: [i32; 4],
+		scale: f64,
+		focused: bool,
+		prefs: Preferences,
+	) -> Option<Self> {
+		if prefs.reduced_transparency || prefs.power_saver || prefs.high_contrast {
+			return None;
+		}
+		let s = scale as f32;
+		let key = tokens.frost.shadow.key;
+		let opacity = f32::from(key.color.alpha) / 255.0;
+		Some(Self {
+			rect: rect.map(|v| v as f32),
+			offset: [0.0, key.y * s],
+			sigma: key.sigma * s,
+			spread: 0.0,
+			color_rgb: [
+				f32::from(key.color.red) / 255.0,
+				f32::from(key.color.green) / 255.0,
+				f32::from(key.color.blue) / 255.0,
+			],
+			opacity: if focused { opacity } else { opacity * 0.6 },
+			radius: tokens.radii.container * s,
+		})
 	}
 
 	fn pack(self) -> [u8; 64] {
@@ -169,6 +202,55 @@ impl ShadowPass {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn test_shadow_from_meniscus_tokens() {
+		let tokens = Meniscus::default();
+		let key = tokens.frost.shadow.key;
+		let focused = Params::from_meniscus_tokens(
+			&tokens,
+			[100, 100, 500, 400],
+			2.0,
+			true,
+			Preferences::default(),
+		)
+		.unwrap_or_else(|| panic!("default tokens should produce a shadow"));
+		assert_eq!(focused.offset, [0.0, key.y * 2.0]);
+		assert_eq!(focused.sigma, key.sigma * 2.0);
+		assert_eq!(focused.spread, 0.0);
+		assert_eq!(focused.radius, tokens.radii.container * 2.0);
+		assert_eq!(focused.opacity, f32::from(key.color.alpha) / 255.0);
+		assert!(focused.scissor((1920, 1080)).is_some());
+
+		let unfocused = Params::from_meniscus_tokens(
+			&tokens,
+			[100, 100, 500, 400],
+			1.0,
+			false,
+			Preferences::default(),
+		)
+		.unwrap_or_else(|| panic!("default tokens should produce an unfocused shadow"));
+		assert!((unfocused.opacity - focused.opacity * 0.6).abs() < 1e-6);
+
+		for prefs in [
+			Preferences {
+				reduced_transparency: true,
+				..Default::default()
+			},
+			Preferences {
+				power_saver: true,
+				..Default::default()
+			},
+			Preferences {
+				high_contrast: true,
+				..Default::default()
+			},
+		] {
+			assert!(
+				Params::from_meniscus_tokens(&tokens, [0, 0, 100, 100], 1.0, true, prefs).is_none()
+			);
+		}
+	}
 
 	#[test]
 	fn test_shadow_wgsl_parses_and_packs_params() {

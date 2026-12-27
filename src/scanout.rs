@@ -788,29 +788,43 @@ impl Scanout {
 				);
 			}
 			let is_fullscreen = scene.fullscreen && scene.tiles.len() == 1;
-			if !is_fullscreen
-				&& let Some((profile, radius)) = crate::material::window_shadow(surface)
-			{
+			if !is_fullscreen {
+				let rect = [
+					bounds.x as i32,
+					bounds.y as i32,
+					bounds.right as i32,
+					bounds.bottom as i32,
+				];
 				let focused = scene.front_surface().as_ref() == Some(surface);
-				let params = shadow::Params::from_profile(
-					&profile,
-					[
-						bounds.x as i32,
-						bounds.y as i32,
-						bounds.right as i32,
-						bounds.bottom as i32,
-					],
-					scene.scale.factor(),
-					focused,
-					radius * scene.scale.factor() as f32,
+				let params = crate::material::window_shadow(surface).map_or_else(
+					|| {
+						shadow::Params::from_meniscus_tokens(
+							&meniscus_core::theme::Meniscus::default(),
+							rect,
+							scene.scale.factor(),
+							focused,
+							self.preferences,
+						)
+					},
+					|(profile, radius)| {
+						Some(shadow::Params::from_profile(
+							&profile,
+							rect,
+							scene.scale.factor(),
+							focused,
+							radius * scene.scale.factor() as f32,
+						))
+					},
 				);
-				self.shadow_pass.draw(
-					&mut encoder,
-					&self.queue,
-					&self.image_view,
-					(self.image.width(), self.image.height()),
-					params,
-				);
+				if let Some(params) = params {
+					self.shadow_pass.draw(
+						&mut encoder,
+						&self.queue,
+						&self.image_view,
+						(self.image.width(), self.image.height()),
+						params,
+					);
+				}
 			}
 			let window_radius = if is_fullscreen {
 				0.0
