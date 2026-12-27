@@ -788,7 +788,14 @@ impl Scanout {
 				);
 			}
 			let is_fullscreen = scene.fullscreen && scene.tiles.len() == 1;
-			if !is_fullscreen {
+			// Invariant: drop shadows are drawn only for floating windows.
+			// Floating repaints are full and back-to-front, so a shadow
+			// never accumulates over an unrestored neighbor and never
+			// paints over an already-drawn window. Tiled partial repaints
+			// restore only the dirty tile's own bounds, not the shadow
+			// padding outside them, so a tiled shadow drawn in the tile
+			// loop would stack on neighbors every frame and flicker.
+			if scene.floating && !is_fullscreen {
 				let rect = [
 					bounds.x as i32,
 					bounds.y as i32,
