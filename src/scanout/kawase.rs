@@ -638,7 +638,7 @@ fn test_kawase_rounded_coverage_preserves_sharp_corners() -> crate::Result<()> {
 				assert_eq!(pixel(31, 31), 255);
 				assert!((150..230).contains(&pixel(3, 3)));
 			} else {
-				assert!(pixel(0, 0) > 0);
+				assert_eq!(pixel(0, 0), 0);
 			}
 		}
 	}
