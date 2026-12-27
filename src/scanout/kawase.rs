@@ -180,6 +180,13 @@ fn surface_optics(tag: SurfaceTag, prefs: Preferences) -> (f32, f32) {
 	}
 }
 
+#[derive(Clone, Copy)]
+struct FxOverride {
+	optics: Option<(f32, f32)>,
+	absorption: f32,
+	rim_opacity: f32,
+}
+
 fn optics_params(
 	tag: SurfaceTag,
 	[l, t, r, b]: [i32; 4],
@@ -187,8 +194,16 @@ fn optics_params(
 	prefs: Preferences,
 	cursor_light: Option<(f64, f64)>,
 	radius: f32,
+	override_fx: Option<FxOverride>,
 ) -> [f32; 12] {
-	let (refraction_px, chromatic_fringe) = surface_optics(tag, prefs);
+	let (default_refraction, default_fringe) = surface_optics(tag, prefs);
+	let (refraction_px, chromatic_fringe, absorption, rim_opacity) = match override_fx {
+		Some(fx) if tag.effective(prefs).wants_blur() => {
+			let (refr, fringe) = fx.optics.unwrap_or((default_refraction, default_fringe));
+			(refr, fringe, fx.absorption, fx.rim_opacity)
+		}
+		_ => (default_refraction, default_fringe, 0.0, 0.0),
+	};
 	let scale_f = scale as f32;
 	let width = r.saturating_sub(l) as f32;
 	let height = b.saturating_sub(t) as f32;
@@ -205,11 +220,11 @@ fn optics_params(
 		refraction_px * scale_f,
 		chromatic_fringe,
 		radius,
-		0.0,
+		absorption,
 		lx,
 		ly,
 		active,
-		0.0,
+		rim_opacity,
 	]
 }
 
@@ -357,7 +372,7 @@ impl Scanout {
 			if l >= r || t >= b {
 				continue;
 			}
-			let glass = placement.tag == SurfaceTag::Glass;
+			let glass = placement.tag == SurfaceTag::Glass || placement.blur_half_only;
 			let params = optics_params(
 				if placement.optics {
 					placement.tag
@@ -369,6 +384,11 @@ impl Scanout {
 				self.preferences,
 				self.cursor_light,
 				placement.radius,
+				Some(FxOverride {
+					optics: placement.optics_override,
+					absorption: placement.absorption,
+					rim_opacity: placement.rim_opacity,
+				}),
 			);
 			let pads = filter_padding(glass, &params);
 			let margin = pads[0];
@@ -529,6 +549,7 @@ fn test_kawase_filter_padding_includes_outer_channel() {
 			},
 			None,
 			12.0,
+			None,
 		)
 	};
 	assert_eq!(
@@ -562,6 +583,7 @@ fn test_kawase_optics_params_respects_role_and_preferences() {
 		normal,
 		Some((50.0, 25.0)),
 		20.0,
+		None,
 	);
 	assert_eq!(&glass[0..4], &[10.0, 20.0, 110.0, 60.0]);
 	assert_eq!(glass[4], 36.0);
@@ -569,13 +591,29 @@ fn test_kawase_optics_params_respects_role_and_preferences() {
 	assert_eq!(glass[6], 20.0);
 	assert_eq!(&glass[8..11], &[100.0, 50.0, 1.0]);
 
-	let frost = optics_params(SurfaceTag::Frost, [0, 0, 200, 100], 1.0, normal, None, 12.0);
+	let frost = optics_params(
+		SurfaceTag::Frost,
+		[0, 0, 200, 100],
+		1.0,
+		normal,
+		None,
+		12.0,
+		None,
+	);
 	assert_eq!(frost[4], 6.0);
 	assert_eq!(frost[5], 0.12);
 	assert_eq!(frost[6], 12.0);
 	assert_eq!(frost[10], 0.0);
 
-	let clipped = optics_params(SurfaceTag::Glass, [-20, -8, 8, 24], 1.0, normal, None, 12.0);
+	let clipped = optics_params(
+		SurfaceTag::Glass,
+		[-20, -8, 8, 24],
+		1.0,
+		normal,
+		None,
+		12.0,
+		None,
+	);
 	assert_eq!(&clipped[..4], &[-20.0, -8.0, 8.0, 24.0]);
 	assert_eq!(clipped[6], 12.0);
 
@@ -590,6 +628,7 @@ fn test_kawase_optics_params_respects_role_and_preferences() {
 		reduced,
 		Some((10.0, 10.0)),
 		12.0,
+		None,
 	);
 	assert_eq!(disabled[4], 0.0);
 	assert_eq!(disabled[5], 0.0);
@@ -605,6 +644,7 @@ fn test_kawase_optics_params_respects_role_and_preferences() {
 		power,
 		Some((10.0, 10.0)),
 		12.0,
+		None,
 	);
 	assert_eq!(saved[4], 0.0);
 	assert_eq!(saved[5], 0.0);
@@ -626,6 +666,10 @@ fn test_kawase_rounded_coverage_preserves_sharp_corners() -> crate::Result<()> {
 				rect: [0, 0, 32, 32],
 				radius: 12.0,
 				optics,
+				optics_override: None,
+				absorption: 0.0,
+				rim_opacity: 0.0,
+				blur_half_only: false,
 			};
 			output.draw_backdrop(&mut encoder, &[placement], None, 1.0, false, (false, None));
 			output.queue.submit([encoder.finish()]);
@@ -657,6 +701,10 @@ fn test_kawase_mixed_roles_filter_the_composed_backdrop() -> crate::Result<()> {
 		rect: [0, 0, 64, 64],
 		radius: 12.0,
 		optics,
+		optics_override: None,
+		absorption: 0.0,
+		rim_opacity: 0.0,
+		blur_half_only: false,
 	};
 	let mut sample = |tags: &[SurfaceTag]| -> crate::Result<u8> {
 		output.upload(Some(&edge), None);

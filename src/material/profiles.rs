@@ -247,13 +247,6 @@ impl ProfileTable {
 		}
 	}
 
-	#[cfg_attr(
-		not(test),
-		expect(
-			dead_code,
-			reason = "profile lookups are used by tests now and by the v5 shader/shadow pass"
-		)
-	)]
 	pub fn fx(&self, id: &str) -> Option<&FxProfile> {
 		self.fx.get(id)
 	}
@@ -269,13 +262,6 @@ impl ProfileTable {
 		self.motion.get(id)
 	}
 
-	#[cfg_attr(
-		not(test),
-		expect(
-			dead_code,
-			reason = "profile lookups are used by tests now and by the v5 shadow pass"
-		)
-	)]
 	pub fn shadow(&self, id: &str) -> Option<&ShadowProfile> {
 		self.shadow.get(id)
 	}

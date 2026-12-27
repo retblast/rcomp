@@ -4,9 +4,9 @@
 struct OpticsUniform {
     // left, top, right, bottom in output pixel coordinates.
     rect: vec4f,
-    // refraction_px, chromatic_fringe, corner_radius_px, reserved.
+    // refraction_px, chromatic_fringe, corner_radius_px, absorption (0..1).
     optics: vec4f,
-    // cursor_light_x, cursor_light_y, active (1.0 or 0.0), reserved.
+    // cursor_light_x, cursor_light_y, active (1.0 or 0.0), rim_opacity (0 = default 0.14).
     light: vec4f,
 }
 @group(0) @binding(2) var<uniform> params: OpticsUniform;
@@ -113,8 +113,13 @@ fn finish(v: Vertex) -> @location(0) vec4f {
         let light_delta = params.light.xy - v.position.xy;
         let light_len = length(light_delta);
         let to_light = select(vec2f(0.0), light_delta / light_len, light_len > 1e-4);
-        let rim = pow(max(dot(normal, to_light), 0.0), 6.0) * weight * 0.14;
+        let rim_strength = select(0.14, params.light.w, params.light.w > 0.0);
+        let rim = pow(max(dot(normal, to_light), 0.0), 6.0) * weight * rim_strength;
         color = vec4f(min(color.rgb + vec3f(rim), vec3f(1.0)), color.a);
+    }
+    if params.optics.w > 0.0 {
+        let absorb = 1.0 - clamp(params.optics.w, 0.0, 0.9) * 0.18;
+        color = vec4f(color.rgb * absorb, color.a);
     }
     return color * clamp(0.5 - dist, 0.0, 1.0);
 }

@@ -118,6 +118,14 @@ pub struct Placement {
 	/// Clamped corner radius in logical surface pixels.
 	pub radius: f32,
 	pub optics: bool,
+	/// Optional v5 FX profile override: `(refraction_px, chromatic_fringe)`.
+	pub optics_override: Option<(f32, f32)>,
+	/// Optional v5 Beer-Lambert interior absorption (0..1).
+	pub absorption: f32,
+	/// Optional v5 rim specular opacity (0 = use shader default 0.14).
+	pub rim_opacity: f32,
+	/// True when the v5 profile selects half-res blur only.
+	pub blur_half_only: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -141,18 +149,12 @@ struct RegionHint {
 	radius: f64,
 }
 #[derive(Clone)]
-#[expect(
-	dead_code,
-	reason = "profile ids and region_id are retained for the v5 shader/shadow rendering pass"
-)]
 struct ManagedRegionHint {
-	region_id: u32,
 	tag: SurfaceTag,
 	rect: [f64; 4],
 	radius: f64,
-	profile_id: String,
-	motion_id: String,
-	shadow_id: String,
+	fx: Option<FxProfile>,
+	shadow: Option<ShadowProfile>,
 }
 #[derive(Clone, Copy)]
 #[expect(
@@ -211,20 +213,14 @@ impl Hint {
 		};
 		self.regions.push(RegionHint { tag, rect, radius });
 	}
-	/// Append one v5 managed region with 4-corner quad geometry and profile refs.
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "mirrors meniscus_material_manager_v1::add_managed_region fields"
-	)]
+	/// Append one v5 managed region with 4-corner quad geometry and resolved profiles.
 	fn add_managed_region(
 		&mut self,
-		region_id: u32,
 		tag: &str,
 		corners: [[f64; 2]; 4],
 		radius: f64,
-		profile_id: String,
-		motion_id: String,
-		shadow_id: String,
+		fx: Option<FxProfile>,
+		shadow: Option<ShadowProfile>,
 	) {
 		self.material = None;
 		let Some(tag) = parse_tag(tag).filter(|tag| tag.wants_blur()) else {
@@ -242,13 +238,11 @@ impl Hint {
 			0.
 		};
 		self.managed.push(ManagedRegionHint {
-			region_id,
 			tag,
 			rect,
 			radius,
-			profile_id,
-			motion_id,
-			shadow_id,
+			fx,
+			shadow,
 		});
 	}
 	/// Record the latest double-buffered interaction intent for `region_id`.
@@ -457,7 +451,7 @@ impl Dispatch<Manager, ()> for App {
 			}
 			Request::AddManagedRegion {
 				surface,
-				region_id,
+				region_id: _,
 				tag,
 				x1,
 				y1,
@@ -469,18 +463,26 @@ impl Dispatch<Manager, ()> for App {
 				y4,
 				radius,
 				profile_id,
-				motion_id,
+				motion_id: _,
 				shadow_id,
 			} => {
+				let (fx, shadow) = app
+					.material_profiles
+					.get(&client.id())
+					.map(|table| {
+						(
+							table.fx(&profile_id).cloned(),
+							table.shadow(&shadow_id).cloned(),
+						)
+					})
+					.unwrap_or((None, None));
 				with_states(&surface, |s| {
 					s.cached_state.get::<Hint>().pending().add_managed_region(
-						region_id,
 						&tag,
 						[[x1, y1], [x2, y2], [x3, y3], [x4, y4]],
 						radius,
-						profile_id,
-						motion_id,
-						shadow_id,
+						fx,
+						shadow,
 					);
 				});
 			}
@@ -504,6 +506,18 @@ impl Dispatch<Manager, ()> for App {
 			Request::Destroy => {}
 		}
 	}
+}
+
+/// Resolve the committed v5 shadow profile for `surface`, if any.
+pub fn window_shadow(surface: &WlSurface) -> Option<(ShadowProfile, f32)> {
+	with_states(surface, |s| {
+		let mut state = s.cached_state.get::<Hint>();
+		state
+			.current()
+			.managed
+			.iter()
+			.find_map(|m| m.shadow.clone().map(|sh| (sh, m.radius as f32)))
+	})
 }
 
 /// Returns true when the surface currently has committed material hint regions.
@@ -554,6 +568,10 @@ pub fn regions(
 			rect,
 			radius: clamp_radius(LEGACY_RADIUS, rect, scale),
 			optics: material.optics,
+			optics_override: None,
+			absorption: 0.0,
+			rim_opacity: 0.0,
+			blur_half_only: false,
 		}];
 	}
 	let Some((tag, parts)) = background::region(surface, |rect| clip(rect, blit, scale, origin))
@@ -574,6 +592,10 @@ pub fn regions(
 			rect,
 			radius: clamp_radius(LEGACY_RADIUS, rect, scale),
 			optics: false,
+			optics_override: None,
+			absorption: 0.0,
+			rim_opacity: 0.0,
+			blur_half_only: false,
 		})
 		.collect()
 }
@@ -598,6 +620,13 @@ fn resolve_managed(
 				rect,
 				radius: clamp_radius(region.radius, rect, scale),
 				optics: true,
+				optics_override: region
+					.fx
+					.as_ref()
+					.map(|fx| (fx.refraction_px, fx.chromatic_fringe)),
+				absorption: region.fx.as_ref().map_or(0.0, |fx| fx.absorption),
+				rim_opacity: region.fx.as_ref().map_or(0.0, |fx| fx.rim_opacity),
+				blur_half_only: region.fx.as_ref().is_some_and(|fx| fx.blur_levels == 1),
 			})
 		})
 		.collect()
@@ -623,6 +652,10 @@ fn resolve_regions(
 				rect,
 				radius: clamp_radius(region.radius, rect, scale),
 				optics: true,
+				optics_override: None,
+				absorption: 0.0,
+				rim_opacity: 0.0,
+				blur_half_only: false,
 			})
 		})
 		.collect()

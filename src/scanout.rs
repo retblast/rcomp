@@ -5,6 +5,7 @@ pub(crate) mod dmabuf;
 mod kawase;
 mod panels;
 mod region;
+mod shadow;
 pub(crate) mod slide;
 use crate::Result;
 use std::time::{Duration, Instant};
@@ -34,6 +35,7 @@ pub struct Scanout {
 	panels: panels::Cache,
 	dmabufs: dmabuf::Cache,
 	pyramid: Option<kawase::Pyramid>,
+	shadow_pass: shadow::ShadowPass,
 	color_pass: color_pass::ColorPass,
 	color_source: crate::color::SourceColorState,
 	color_output: crate::color::OutputColorState,
@@ -114,12 +116,14 @@ impl Scanout {
 			height,
 			gpu::TextureFormat::Bgra8Unorm,
 		);
+		let shadow_pass = shadow::ShadowPass::new(&device, gpu::TextureFormat::Bgra8Unorm);
 		Ok(Self {
 			scaler: None,
 			previews: Default::default(),
 			panels: Default::default(),
 			dmabufs: Default::default(),
 			pyramid: None,
+			shadow_pass,
 			color_pass,
 			color_source: crate::color::SourceColorState::srgb_default(),
 			color_output: crate::color::OutputColorState::sdr_default(),
@@ -777,6 +781,35 @@ impl Scanout {
 					scene.scale.factor(),
 					!scene.floating,
 					(false, None),
+				);
+			}
+			let is_fullscreen = scene.tiles.len() == 1
+				&& bounds.x == 0
+				&& bounds.y == 0
+				&& bounds.right == self.image.width()
+				&& bounds.bottom == self.image.height();
+			if !is_fullscreen
+				&& let Some((profile, radius)) = crate::material::window_shadow(surface)
+			{
+				let focused = scene.front_surface().as_ref() == Some(surface);
+				let params = shadow::Params::from_profile(
+					&profile,
+					[
+						bounds.x as i32,
+						bounds.y as i32,
+						bounds.right as i32,
+						bounds.bottom as i32,
+					],
+					scene.scale.factor(),
+					focused,
+					radius * scene.scale.factor() as f32,
+				);
+				self.shadow_pass.draw(
+					&mut encoder,
+					&self.queue,
+					&self.image_view,
+					(self.image.width(), self.image.height()),
+					params,
 				);
 			}
 			let scaler = self
