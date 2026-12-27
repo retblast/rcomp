@@ -1759,6 +1759,7 @@ version = "0.2.0-dev.94"
 dependencies = [
  "async-channel",
  "async-io",
+ "bitflags 2.13.2",
  "drm",
  "futures-lite",
  "input",

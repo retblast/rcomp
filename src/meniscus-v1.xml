@@ -1,28 +1,48 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<protocol name="meniscus_v1">
-  <interface name="meniscus_material_manager_v1" version="3">
-    <description summary="optional backdrop material and region hints for a surface">
-      Version 1 sets one surface-local material rectangle on a layer surface,
-      xdg_popup or xdg_toplevel. Version 2 adds cursor_light and plain bevel
-      optics. Version 3 adds an ordered, double-buffered region list with a
-      corner radius and an opaque semantic tag per region.
+<!--
+  meniscus_material_manager_v1, version 5.
 
-      Hints are double-buffered with the target wl_surface. Replacing a hint
-      request updates pending state. The last pending state takes effect with
-      the next wl_surface.commit and persists until replaced. The client draws
-      its premultiplied tint and content. The compositor may omit blur or
-      optics for accessibility, power or resource limits. Destroying the
-      manager does not clear existing hints. The compositor may ignore unknown
-      tags and cap the region list; clients should keep it bounded (64 entries).
+  Single source of truth for the Meniscus materials protocol. GPUI and
+  rcomp generate bindings from this file. See materials-v5.md in this
+  directory for the design, and docs/design-guide.md for the optical
+  stacking contract.
+
+  Version history:
+    1: set_material, one rectangle per surface, plain blur.
+    2: cursor_light event, bevel optics on set_material.
+    3: clear_regions, add_region (ordered region list).
+    5: FX profiles (including light aim and travel durations), motion
+       profiles, shadow profiles, managed regions with quads, radii,
+       and intent events, surface-local cursor light. (No version 4.)
+-->
+<protocol name="meniscus_v1">
+  <interface name="meniscus_material_manager_v1" version="5">
+    <description summary="optional backdrop material and region hints for a surface">
+      Version 1 sets one surface-local material rectangle on a layer
+      surface, xdg_popup or xdg_toplevel. Version 2 adds cursor_light
+      and plain bevel optics. Version 3 adds an ordered, double-buffered
+      region list with a corner radius and an opaque semantic tag per
+      region. Version 5 adds managed regions (stable region_id, quad
+      geometry, corner radius, FX/motion/shadow profiles referenced by
+      id) and surface-local cursor light. Hints are double-buffered with the
+      target wl_surface and take effect with the next wl_surface.commit.
+      The client draws its premultiplied tint and content; the
+      compositor owns backdrop blur, refraction, absorption, rim light,
+      overlay warping, and shadows. The compositor may omit blur or
+      optics for accessibility, power or resource limits. Destroying
+      the manager does not clear existing hints. The compositor may
+      ignore unknown tags and cap the region list; clients should keep
+      it bounded (64 entries).
     </description>
     <request name="destroy" type="destructor"/>
+
     <request name="set_material">
       <description summary="replace the pending hint with one legacy rectangle">
-        Use glass, frost or dark-frost to request backdrop blur. Use none or
-        paper to clear it. Unknown roles and nonpositive extents clear the hint.
-        Coordinates are logical pixels clipped to the surface and output.
-        This request works for all versions and clears any pending region list.
-        Version 2 also requests bevel optics.
+        Use glass, frost or dark-frost to request backdrop blur. Use none
+        or paper to clear it. Unknown roles and nonpositive extents
+        clear the hint. Coordinates are logical pixels clipped to the
+        surface and output. Works for all versions and clears any
+        pending region list. Version 2 also requests bevel optics.
       </description>
       <arg name="surface" type="object" interface="wl_surface"/>
       <arg name="role" type="string"/>
@@ -31,33 +51,40 @@
       <arg name="width" type="int"/>
       <arg name="height" type="int"/>
     </request>
+
     <event name="cursor_light" since="2">
-      <description summary="compositor-owned cursor light position">
+      <description summary="compositor-owned cursor light position (v2, global)">
         The pointer-focused client receives the global light position in
-        compositor logical coordinates. Events stop on focus loss and during
-        session lock. Binding does not replay earlier pointer positions.
+        compositor logical coordinates. Events stop on focus loss and
+        during session lock. Binding does not replay earlier pointer
+        positions. Version 5 clients should use
+        surface_local_cursor_light instead.
       </description>
       <arg name="x" type="fixed"/>
       <arg name="y" type="fixed"/>
     </event>
+
     <request name="clear_regions" since="3">
       <description summary="replace the pending hint with an empty region list">
-        Clears both the legacy single-rectangle hint and the pending region
-        list for surface. Taking effect requires the next wl_surface.commit.
+        Clears both the legacy single-rectangle hint and the pending
+        region list for surface. Taking effect requires the next
+        wl_surface.commit.
       </description>
       <arg name="surface" type="object" interface="wl_surface"/>
     </request>
+
     <request name="add_region" since="3">
       <description summary="append one rounded tagged region to the pending list">
         Appends a region to the pending region list and clears any legacy
-        single-rectangle hint. All fields are surface-local logical pixels;
-        radius is the corner radius and is clamped by the compositor to half the
-        shorter side. The tag is an opaque semantic key. The list order is the
-        order the client supplied; regions paint bottom-to-top. The pending
-        list takes effect on the next wl_surface.commit and persists until
-        replaced. A client that wants to replace a list calls clear_regions,
-        then add_region for each entry, then commits the surface. Requesting
-        more than 64 regions may be truncated by the compositor.
+        single-rectangle hint. All fields are surface-local logical
+        pixels; radius is the corner radius and is clamped by the
+        compositor to half the shorter side. The tag is an opaque
+        semantic key. The list order is the order the client supplied.
+        The pending list takes effect on the next wl_surface.commit and
+        persists until replaced. A client that wants to replace a list
+        calls clear_regions, then add_region for each entry, then
+        commits the surface. Requesting more than 64 regions may be
+        truncated by the compositor.
       </description>
       <arg name="surface" type="object" interface="wl_surface"/>
       <arg name="tag" type="string"/>
@@ -67,5 +94,217 @@
       <arg name="height" type="fixed"/>
       <arg name="radius" type="fixed"/>
     </request>
+
+    <!-- Version 5: enums. -->
+
+    <enum name="material_kind" since="5">
+      <description summary="material look kind for an FX profile"/>
+      <entry name="none" value="0"/>
+      <entry name="glass" value="1"/>
+      <entry name="frost" value="2"/>
+      <entry name="dark_frost" value="3"/>
+      <entry name="droplet" value="4"/>
+      <entry name="panel" value="5"/>
+    </enum>
+
+    <enum name="blur_levels" since="5">
+      <description summary="Kawase pyramid views sampled by an FX profile"/>
+      <entry name="none" value="0"/>
+      <entry name="half" value="1"/>
+      <entry name="half_and_quarter" value="2"/>
+    </enum>
+
+    <enum name="profile_prefs" bitfield="true" since="5">
+      <description summary="resolved accessibility and power preference flags"/>
+      <entry name="reduced_motion" value="0x1"/>
+      <entry name="high_contrast" value="0x2"/>
+      <entry name="reduced_transparency" value="0x4"/>
+      <entry name="power_saver" value="0x8"/>
+      <entry name="force_opaque" value="0x10"/>
+    </enum>
+
+    <enum name="motion_curve" since="5">
+      <description summary="easing or spring curve used by a motion profile"/>
+      <entry name="cubic_bezier" value="0"/>
+      <entry name="overshoot" value="1"/>
+      <entry name="spring" value="2"/>
+    </enum>
+
+    <enum name="reduced_motion_mode" since="5">
+      <description summary="whether a motion profile uses normal or reduced motion"/>
+      <entry name="normal" value="0"/>
+      <entry name="reduced" value="1"/>
+    </enum>
+
+    <enum name="intent_state" since="5">
+      <description summary="interaction intent reported for a managed region"/>
+      <entry name="idle" value="0"/>
+      <entry name="hover" value="1"/>
+      <entry name="hover_leave" value="2"/>
+      <entry name="press" value="3"/>
+      <entry name="release" value="4"/>
+      <entry name="activate" value="5"/>
+    </enum>
+
+    <!-- Version 5: profiles. Connection-global, immutable by hash. -->
+
+    <request name="set_profile" since="5">
+      <description summary="register an immutable FX profile by id and content hash">
+        An FX profile describes one material look: bevel optics,
+        absorption, pressed-state shading, lighting response and aim,
+        light-travel durations, blur levels, resolved preference flags,
+        and whether the compositor owns animation for regions using it.
+        Regions reference it by id. Re-sending an unchanged profile
+        (same id and hash) is a no-op. Changing a look re-registers
+        under a new id+hash; regions pick it up only when re-sent with
+        the new id. Table cap: 64 profiles per client connection.
+        Out-of-range values are clamped by the compositor to the safety
+        limits in materials-v5.md section 9.
+        rest_x/rest_y are normalized coordinates (0..1 within the
+        region) for the resting light aim. On press the light anchor
+        freezes at the press point until release. Touch and keyboard
+        input do not move the light.
+        compositor_owned is 1 when the compositor applies tilt, press
+        physics, and rim light for managed overlay regions using this
+        profile, and 0 when the client draws them locally.
+      </description>
+      <arg name="id" type="string"/>
+      <arg name="hash" type="uint"/>
+      <arg name="kind" type="uint" enum="material_kind"/>
+      <arg name="refraction_px" type="fixed"/>
+      <arg name="chromatic_fringe" type="fixed"/>
+      <arg name="absorption" type="fixed"/>
+      <arg name="press_shade" type="fixed"/>
+      <arg name="rest_x" type="fixed"/>
+      <arg name="rest_y" type="fixed"/>
+      <arg name="rim_reach" type="fixed"/>
+      <arg name="halo_radius" type="fixed"/>
+      <arg name="halo_opacity" type="fixed"/>
+      <arg name="rim_opacity" type="fixed"/>
+      <arg name="nested_rim_opacity" type="fixed"/>
+      <arg name="move_duration_ms" type="uint"/>
+      <arg name="rest_duration_ms" type="uint"/>
+      <arg name="blur_levels" type="uint" enum="blur_levels"/>
+      <arg name="prefs" type="uint" enum="profile_prefs"/>
+      <arg name="compositor_owned" type="uint"/>
+    </request>
+
+    <request name="set_motion_profile" since="5">
+      <description summary="register an immutable motion profile by id and content hash">
+        Describes how a region moves between states. For cubic_bezier,
+        x1/y1/x2/y2 are the control points and omega/damping are
+        ignored. For spring, omega is rad/s and damping is per second.
+        For overshoot, x1 is the overshoot factor k and the remaining
+        curve fields are ignored. duration_ms is the base duration from
+        the duration scale. When reduced_motion is reduced, durations
+        collapse to the reduced crossfade and springs become critically
+        damped.
+      </description>
+      <arg name="id" type="string"/>
+      <arg name="hash" type="uint"/>
+      <arg name="duration_ms" type="uint"/>
+      <arg name="curve" type="uint" enum="motion_curve"/>
+      <arg name="x1" type="fixed"/>
+      <arg name="y1" type="fixed"/>
+      <arg name="x2" type="fixed"/>
+      <arg name="y2" type="fixed"/>
+      <arg name="omega" type="fixed"/>
+      <arg name="damping" type="fixed"/>
+      <arg name="reduced_motion" type="uint" enum="reduced_motion_mode"/>
+    </request>
+
+    <request name="set_shadow_profile" since="5">
+      <description summary="register an immutable compositor shadow profile by id and content hash">
+        SDF shadow rendered beneath a floating or tiled window. color
+        is a hex string of the form #rrggbb; shadow color is theme
+        data, not a compositor constant. focused_opacity and
+        unfocused_opacity are eased between on focus change over the
+        small motion duration. Fullscreen windows skip shadows.
+        Registering a shadow profile makes client shadow margins
+        unnecessary.
+      </description>
+      <arg name="id" type="string"/>
+      <arg name="hash" type="uint"/>
+      <arg name="offset_x" type="fixed"/>
+      <arg name="offset_y" type="fixed"/>
+      <arg name="sigma" type="fixed"/>
+      <arg name="spread" type="fixed"/>
+      <arg name="color" type="string"/>
+      <arg name="focused_opacity" type="fixed"/>
+      <arg name="unfocused_opacity" type="fixed"/>
+    </request>
+
+    <!-- Version 5: managed regions. -->
+
+    <request name="add_managed_region" since="5">
+      <description summary="append one managed region with quad geometry and profile references">
+        Like add_region, but the region carries a stable region_id
+        that persists across commits for the life of the widget, a
+        4-corner quad (top-left, top-right, bottom-right, bottom-left,
+        surface-local logical pixels) instead of a rect, a corner
+        radius clamped by the compositor to half the shorter side, and
+        references to FX, motion, and shadow profiles. The compositor
+        owns per-region spring state, light anchor, and backdrop cache
+        keyed by region_id. It warps only overlay-layer regions; base
+        content is never resampled. The client renders the widget flat
+        on the overlay subsurface. Empty profile ids fall back to tag
+        defaults. The pending list takes effect on the next
+        wl_surface.commit and persists until replaced.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="region_id" type="uint"/>
+      <arg name="tag" type="string"/>
+      <arg name="x1" type="fixed"/>
+      <arg name="y1" type="fixed"/>
+      <arg name="x2" type="fixed"/>
+      <arg name="y2" type="fixed"/>
+      <arg name="x3" type="fixed"/>
+      <arg name="y3" type="fixed"/>
+      <arg name="x4" type="fixed"/>
+      <arg name="y4" type="fixed"/>
+      <arg name="radius" type="fixed"/>
+      <arg name="profile_id" type="string"/>
+      <arg name="motion_id" type="string"/>
+      <arg name="shadow_id" type="string"/>
+    </request>
+
+    <request name="set_intent" since="5">
+      <description summary="report an interaction intent for a managed region">
+        timestamp_ms is a client monotonic clock in milliseconds; the
+        compositor integrates the motion profile from this timestamp on
+        its own clock. Takes effect at the next wl_surface.commit and
+        persists until the next intent for the same region_id or
+        surface destroy. Press carries the light anchor in
+        anchor_x/anchor_y (surface-local logical pixels); other states
+        ignore the anchor.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="region_id" type="uint"/>
+      <arg name="state" type="uint" enum="intent_state"/>
+      <arg name="timestamp_ms" type="uint"/>
+      <arg name="anchor_x" type="fixed"/>
+      <arg name="anchor_y" type="fixed"/>
+    </request>
+
+    <event name="surface_local_cursor_light" since="5">
+      <description summary="cursor light position in surface-local logical pixels">
+        Sent to the client owning surface when the pointer is over it.
+        Coordinates are surface-local logical pixels, replacing the
+        global cursor_light event of version 2. Binding does not
+        replay earlier pointer positions.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </event>
+
+    <event name="cursor_light_leave" since="5">
+      <description summary="cursor light has left the surface">
+        Sent when the pointer leaves the surface, on focus loss, or on
+        session lock. The client should return the light to its rest
+        aim. Also clears the compositor-side light anchor.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </event>
   </interface>
 </protocol>

@@ -156,6 +156,19 @@ impl Floating {
 		size: (i32, i32),
 		buffer: Option<(i32, i32)>,
 	) {
+		self.remember_at_cursor(surface, index, size, buffer, None);
+	}
+
+	/// Remember a new floating window, centered on `cursor` (work-area
+	/// local) when given, otherwise on the cascaded offset.
+	pub fn remember_at_cursor(
+		&mut self,
+		surface: &WlSurface,
+		index: usize,
+		size: (i32, i32),
+		buffer: Option<(i32, i32)>,
+		cursor: Option<(i32, i32)>,
+	) {
 		if self.windows.iter().any(|(s, _)| s == surface) {
 			return;
 		}
@@ -173,18 +186,31 @@ impl Floating {
 				.or_else(|| buffer.map(|(w, h)| (w / scale, h / scale)))
 		})
 		.unwrap_or((size.0 * 2 / 3, size.1 * 2 / 3));
-		let offset = 16 + 32 * (index % 6) as i32;
-		self.windows.push((
-			surface.clone(),
-			Rect {
-				x: offset,
-				y: offset,
-				w: w.min(size.0 * 2 / 3),
-				h: h.min(size.1 * 2 / 3),
-			}
-			.constrained(surface)
-			.fit(size),
-		));
+		let w = w.min(size.0 * 2 / 3);
+		let h = h.min(size.1 * 2 / 3);
+		let rect = match cursor {
+			Some((cx, cy)) => Self::initial_rect(size, w, h, (cx, cy)),
+			None => Rect {
+				x: 16 + 32 * (index % 6) as i32,
+				y: 16 + 32 * (index % 6) as i32,
+				w,
+				h,
+			},
+		};
+		self.windows
+			.push((surface.clone(), rect.constrained(surface).fit(size)));
+	}
+
+	/// Center a window of `w` x `h` on `cursor` in work-area-local
+	/// coordinates, clamped inside the work area of `size`.
+	pub fn initial_rect(size: (i32, i32), w: i32, h: i32, cursor: (i32, i32)) -> Rect {
+		Rect {
+			x: cursor.0 - w / 2,
+			y: cursor.1 - h / 2,
+			w,
+			h,
+		}
+		.fit(size)
 	}
 	pub fn ordered(&self, surfaces: &[WlSurface], size: (i32, i32)) -> Vec<(WlSurface, Rect)> {
 		self.windows
@@ -804,6 +830,49 @@ fn test_floating_move_resize_clamps_to_output() {
 			y: 0,
 			w: 80,
 			h: 60
+		}
+	);
+}
+
+#[test]
+fn test_floating_initial_rect_centers_and_clamps() {
+	let size = (768, 480);
+	assert_eq!(
+		Floating::initial_rect(size, 200, 200, (384, 240)),
+		Rect {
+			x: 284,
+			y: 140,
+			w: 200,
+			h: 200
+		}
+	);
+	// Cursor at the work-area edge clamps cleanly inside.
+	assert_eq!(
+		Floating::initial_rect(size, 200, 200, (0, 0)),
+		Rect {
+			x: 0,
+			y: 0,
+			w: 200,
+			h: 200
+		}
+	);
+	assert_eq!(
+		Floating::initial_rect(size, 200, 200, (768, 480)),
+		Rect {
+			x: 568,
+			y: 280,
+			w: 200,
+			h: 200
+		}
+	);
+	// Oversized windows shrink to the work area.
+	assert_eq!(
+		Floating::initial_rect(size, 900, 600, (10, 10)),
+		Rect {
+			x: 0,
+			y: 0,
+			w: 768,
+			h: 480
 		}
 	);
 }

@@ -2,7 +2,7 @@
 use crate::{scale::Blit, server::App};
 #[cfg(test)]
 use meniscus_core::theme::BlurCapability;
-use meniscus_core::theme::{Preferences, SurfaceTag};
+use meniscus_core::theme::{Meniscus, Preferences, SurfaceTag};
 use smithay::{
 	reexports::wayland_server::{
 		Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
@@ -16,6 +16,8 @@ use smithay::{
 };
 
 mod background;
+mod profiles;
+pub use profiles::{FxProfile, MotionProfile, ProfileTable, ShadowProfile};
 mod wire {
 	use smithay::reexports::wayland_server::{self, protocol::*};
 	pub mod __interfaces {
@@ -28,37 +30,72 @@ mod wire {
 use wire::meniscus_material_manager_v1::{MeniscusMaterialManagerV1 as Manager, Request};
 
 const MAX_REGIONS: usize = 64;
-const LEGACY_RADIUS: f64 = 12.0;
 
 #[derive(Default)]
 pub struct Light {
 	managers: std::collections::HashMap<ObjectId, Manager>,
 	last: Option<(ObjectId, f64, f64)>,
+	last_surface: Option<WlSurface>,
 }
 impl Light {
-	/// Publish the cursor light in compositor-global logical coordinates to
-	/// the focused client. The coordinates are not window-local.
-	pub fn publish(&mut self, focus: Option<WlSurface>, x: f64, y: f64) {
+	/// Publish the cursor light position.
+	///
+	/// Version 5 managers receive `surface_local_cursor_light` when `local`
+	/// is available and `cursor_light_leave` on focus loss or session lock.
+	/// Legacy v2–v3 managers continue receiving global `cursor_light`.
+	pub fn publish(&mut self, focus: Option<WlSurface>, x: f64, y: f64, local: Option<(f64, f64)>) {
 		let Some(surface) = focus else {
+			if let Some(prev) = self.last_surface.take() {
+				for manager in self.managers.values() {
+					if manager.version() >= 5 && manager.id().same_client_as(&prev.id()) {
+						manager.cursor_light_leave(&prev);
+					}
+				}
+			}
 			self.last = None;
 			return;
 		};
-		let current = (surface.id(), x, y);
-		if self.last.as_ref() == Some(&current) {
-			return;
-		}
-		for manager in self.managers.values() {
-			if manager.id().same_client_as(&current.0) {
-				manager.cursor_light(x, y);
+		if let Some(prev) = self.last_surface.as_ref()
+			&& prev != &surface
+		{
+			for manager in self.managers.values() {
+				if manager.version() >= 5 && manager.id().same_client_as(&prev.id()) {
+					manager.cursor_light_leave(prev);
+				}
 			}
 		}
-		self.last = Some(current);
+		let current = (surface.id(), x, y);
+		let mut notified = false;
+		if self.last.as_ref() != Some(&current) {
+			for manager in self.managers.values() {
+				if manager.id().same_client_as(&current.0) {
+					if manager.version() >= 5 {
+						if let Some((lx, ly)) = local {
+							manager.surface_local_cursor_light(&surface, lx, ly);
+							notified = true;
+						}
+					} else {
+						manager.cursor_light(x, y);
+						notified = true;
+					}
+				}
+			}
+			// Only record the position and surface when a manager was actually
+			// notified: a v5 manager with `local == None` must not poison
+			// `last_surface`, and `cursor_light_leave` is only valid for a
+			// surface that received `surface_local_cursor_light` (or legacy
+			// `cursor_light`).
+			if notified {
+				self.last = Some(current);
+				self.last_surface = Some(surface);
+			}
+		}
 	}
 }
 
 pub fn init(dh: &DisplayHandle) {
 	background::init(dh);
-	dh.create_global::<App, Manager, _>(3, ());
+	dh.create_global::<App, Manager, _>(5, ());
 }
 impl GlobalDispatch<Manager, ()> for App {
 	fn bind(
@@ -89,6 +126,14 @@ pub struct Placement {
 	/// Clamped corner radius in logical surface pixels.
 	pub radius: f32,
 	pub optics: bool,
+	/// Optional v5 FX profile override: `(refraction_px, chromatic_fringe)`.
+	pub optics_override: Option<(f32, f32)>,
+	/// Optional v5 Beer-Lambert interior absorption (0..1).
+	pub absorption: f32,
+	/// Optional v5 rim specular opacity (0 = use shader default 0.14).
+	pub rim_opacity: f32,
+	/// True when the v5 profile selects half-res blur only.
+	pub blur_half_only: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -102,12 +147,33 @@ pub struct Material {
 struct Hint {
 	material: Option<Material>,
 	regions: Vec<RegionHint>,
+	managed: Vec<ManagedRegionHint>,
+	intents: Vec<RegionIntent>,
 }
 #[derive(Clone, Copy)]
 struct RegionHint {
 	tag: SurfaceTag,
 	rect: [f64; 4],
 	radius: f64,
+}
+#[derive(Clone)]
+struct ManagedRegionHint {
+	tag: SurfaceTag,
+	rect: [f64; 4],
+	radius: f64,
+	fx: Option<FxProfile>,
+	shadow: Option<ShadowProfile>,
+}
+#[derive(Clone, Copy)]
+#[expect(
+	dead_code,
+	reason = "intent fields are retained for the v5 spring/light-anchor pass"
+)]
+struct RegionIntent {
+	region_id: u32,
+	state: u32,
+	timestamp_ms: u32,
+	anchor: [f64; 2],
 }
 
 impl Cacheable for Hint {
@@ -155,6 +221,52 @@ impl Hint {
 		};
 		self.regions.push(RegionHint { tag, rect, radius });
 	}
+	/// Append one v5 managed region with 4-corner quad geometry and resolved profiles.
+	fn add_managed_region(
+		&mut self,
+		tag: &str,
+		corners: [[f64; 2]; 4],
+		radius: f64,
+		fx: Option<FxProfile>,
+		shadow: Option<ShadowProfile>,
+	) {
+		self.material = None;
+		let Some(tag) = parse_tag(tag).filter(|tag| tag.wants_blur()) else {
+			return;
+		};
+		let Some(rect) = profiles::quad_bounds(corners) else {
+			return;
+		};
+		if self.managed.len() + self.regions.len() >= MAX_REGIONS {
+			return;
+		}
+		let radius = if radius.is_finite() {
+			radius.max(0.)
+		} else {
+			0.
+		};
+		self.managed.push(ManagedRegionHint {
+			tag,
+			rect,
+			radius,
+			fx,
+			shadow,
+		});
+	}
+	/// Record the latest double-buffered interaction intent for `region_id`.
+	fn set_intent(&mut self, region_id: u32, state: u32, timestamp_ms: u32, anchor: [f64; 2]) {
+		let entry = RegionIntent {
+			region_id,
+			state,
+			timestamp_ms,
+			anchor,
+		};
+		if let Some(existing) = self.intents.iter_mut().find(|i| i.region_id == region_id) {
+			*existing = entry;
+		} else if self.intents.len() < MAX_REGIONS {
+			self.intents.push(entry);
+		}
+	}
 }
 
 fn parse_tag(role: &str) -> Option<SurfaceTag> {
@@ -181,13 +293,23 @@ fn effective_tag(tag: SurfaceTag, preferences: Preferences) -> SurfaceTag {
 }
 
 impl Dispatch<Manager, ()> for App {
-	fn destroyed(app: &mut Self, _: ClientId, manager: &Manager, _: &()) {
+	fn destroyed(app: &mut Self, client: ClientId, manager: &Manager, _: &()) {
 		app.light.managers.remove(&manager.id());
+		// Only drop the client's profiles when no manager for that client
+		// remains bound; another manager may still own them.
+		if !app
+			.light
+			.managers
+			.values()
+			.any(|m| m.id().same_client_as(&manager.id()))
+		{
+			app.material_profiles.remove(&client);
+		}
 	}
 
 	fn request(
-		_: &mut Self,
-		_: &Client,
+		app: &mut Self,
+		client: &Client,
 		manager: &Manager,
 		request: Request,
 		_: &(),
@@ -236,9 +358,183 @@ impl Dispatch<Manager, ()> for App {
 					);
 				});
 			}
+			Request::SetProfile {
+				id,
+				hash,
+				kind,
+				refraction_px,
+				chromatic_fringe,
+				absorption,
+				press_shade,
+				rest_x,
+				rest_y,
+				rim_reach,
+				halo_radius,
+				halo_opacity,
+				rim_opacity,
+				nested_rim_opacity,
+				move_duration_ms,
+				rest_duration_ms,
+				blur_levels,
+				prefs,
+				compositor_owned,
+			} => {
+				app.material_profiles
+					.entry(client.id())
+					.or_default()
+					.insert_fx(
+						id,
+						FxProfile::new(
+							hash,
+							kind.into(),
+							refraction_px,
+							chromatic_fringe,
+							absorption,
+							press_shade,
+							rest_x,
+							rest_y,
+							rim_reach,
+							halo_radius,
+							halo_opacity,
+							rim_opacity,
+							nested_rim_opacity,
+							move_duration_ms,
+							rest_duration_ms,
+							blur_levels.into(),
+							prefs.into(),
+							compositor_owned,
+						),
+					);
+			}
+			Request::SetMotionProfile {
+				id,
+				hash,
+				duration_ms,
+				curve,
+				x1,
+				y1,
+				x2,
+				y2,
+				omega,
+				damping,
+				reduced_motion,
+			} => {
+				app.material_profiles
+					.entry(client.id())
+					.or_default()
+					.insert_motion(
+						id,
+						MotionProfile::new(
+							hash,
+							duration_ms,
+							curve.into(),
+							x1,
+							y1,
+							x2,
+							y2,
+							omega,
+							damping,
+							reduced_motion.into(),
+						),
+					);
+			}
+			Request::SetShadowProfile {
+				id,
+				hash,
+				offset_x,
+				offset_y,
+				sigma,
+				spread,
+				color,
+				focused_opacity,
+				unfocused_opacity,
+			} => {
+				app.material_profiles
+					.entry(client.id())
+					.or_default()
+					.insert_shadow(
+						id,
+						ShadowProfile::new(
+							hash,
+							offset_x,
+							offset_y,
+							sigma,
+							spread,
+							&color,
+							focused_opacity,
+							unfocused_opacity,
+						),
+					);
+			}
+			Request::AddManagedRegion {
+				surface,
+				region_id: _,
+				tag,
+				x1,
+				y1,
+				x2,
+				y2,
+				x3,
+				y3,
+				x4,
+				y4,
+				radius,
+				profile_id,
+				motion_id: _,
+				shadow_id,
+			} => {
+				let (fx, shadow) = app
+					.material_profiles
+					.get(&client.id())
+					.map(|table| {
+						(
+							table.fx(&profile_id).cloned(),
+							table.shadow(&shadow_id).cloned(),
+						)
+					})
+					.unwrap_or((None, None));
+				with_states(&surface, |s| {
+					s.cached_state.get::<Hint>().pending().add_managed_region(
+						&tag,
+						[[x1, y1], [x2, y2], [x3, y3], [x4, y4]],
+						radius,
+						fx,
+						shadow,
+					);
+				});
+			}
+			Request::SetIntent {
+				surface,
+				region_id,
+				state,
+				timestamp_ms,
+				anchor_x,
+				anchor_y,
+			} => {
+				with_states(&surface, |s| {
+					s.cached_state.get::<Hint>().pending().set_intent(
+						region_id,
+						state.into(),
+						timestamp_ms,
+						[anchor_x, anchor_y],
+					);
+				});
+			}
 			Request::Destroy => {}
 		}
 	}
+}
+
+/// Resolve the committed v5 shadow profile for `surface`, if any.
+pub fn window_shadow(surface: &WlSurface) -> Option<(ShadowProfile, f32)> {
+	with_states(surface, |s| {
+		let mut state = s.cached_state.get::<Hint>();
+		state
+			.current()
+			.managed
+			.iter()
+			.find_map(|m| m.shadow.clone().map(|sh| (sh, m.radius as f32)))
+	})
 }
 
 /// Returns true when the surface currently has committed material hint regions.
@@ -246,7 +542,7 @@ pub fn has_hint(surface: &WlSurface) -> bool {
 	with_states(surface, |s| {
 		let mut state = s.cached_state.get::<Hint>();
 		let current = state.current();
-		current.material.is_some() || !current.regions.is_empty()
+		current.material.is_some() || !current.regions.is_empty() || !current.managed.is_empty()
 	})
 }
 
@@ -270,6 +566,9 @@ pub fn regions(
 		(0, 0)
 	};
 	let hint = with_states(surface, |s| s.cached_state.get::<Hint>().current().clone());
+	if !hint.managed.is_empty() {
+		return resolve_managed(&hint.managed, blit, scale, preferences, origin);
+	}
 	if !hint.regions.is_empty() {
 		return resolve_regions(&hint.regions, blit, scale, preferences, origin);
 	}
@@ -284,8 +583,12 @@ pub fn regions(
 		return vec![Placement {
 			tag,
 			rect,
-			radius: clamp_radius(LEGACY_RADIUS, rect, scale),
+			radius: clamp_radius(Meniscus::default().radii.container as f64, rect, scale),
 			optics: material.optics,
+			optics_override: None,
+			absorption: 0.0,
+			rim_opacity: 0.0,
+			blur_half_only: false,
 		}];
 	}
 	let Some((tag, parts)) = background::region(surface, |rect| clip(rect, blit, scale, origin))
@@ -304,8 +607,44 @@ pub fn regions(
 		.map(|rect| Placement {
 			tag,
 			rect,
-			radius: clamp_radius(LEGACY_RADIUS, rect, scale),
+			radius: clamp_radius(Meniscus::default().radii.container as f64, rect, scale),
 			optics: false,
+			optics_override: None,
+			absorption: 0.0,
+			rim_opacity: 0.0,
+			blur_half_only: false,
+		})
+		.collect()
+}
+
+fn resolve_managed(
+	regions: &[ManagedRegionHint],
+	blit: Blit,
+	scale: f64,
+	preferences: Preferences,
+	(gx, gy): (i32, i32),
+) -> Vec<Placement> {
+	regions
+		.iter()
+		.filter_map(|region| {
+			let tag = effective_tag(region.tag, preferences);
+			if !tag.wants_blur() {
+				return None;
+			}
+			let rect = clip_f64(region.rect, blit, scale, (gx, gy))?;
+			Some(Placement {
+				tag,
+				rect,
+				radius: clamp_radius(region.radius, rect, scale),
+				optics: true,
+				optics_override: region
+					.fx
+					.as_ref()
+					.map(|fx| (fx.refraction_px, fx.chromatic_fringe)),
+				absorption: region.fx.as_ref().map_or(0.0, |fx| fx.absorption),
+				rim_opacity: region.fx.as_ref().map_or(0.0, |fx| fx.rim_opacity),
+				blur_half_only: region.fx.as_ref().is_some_and(|fx| fx.blur_levels == 1),
+			})
 		})
 		.collect()
 }
@@ -330,6 +669,10 @@ fn resolve_regions(
 				rect,
 				radius: clamp_radius(region.radius, rect, scale),
 				optics: true,
+				optics_override: None,
+				absorption: 0.0,
+				rim_opacity: 0.0,
+				blur_half_only: false,
 			})
 		})
 		.collect()

@@ -843,7 +843,8 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					continue;
 				}
 				let scene = &mut app.scenes[i];
-				if (scene.dirty || head.cursor.dirty) && head.pending.is_none() {
+				if (scene.dirty || scene.rim_dirty || head.cursor.dirty) && head.pending.is_none() {
+					let rim_only = !scene.dirty && scene.rim_dirty;
 					if !locked && slide != 0. {
 						head.renderer.slide(&app, i, slide);
 					}
@@ -871,27 +872,31 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						lock_view,
 						!locked && slide != 0.,
 					)?;
-					let mut callbacks = scene.callbacks();
-					if let Some(Some(entry)) = lock_view {
-						callbacks.collect(&entry.surface);
+					// Only release frame callbacks when the scene actually
+					// changed; compositor-only rim/cursor redraws must not
+					// wake up rshell or client apps at 60 Hz.
+					if scene.dirty {
+						let mut callbacks = scene.callbacks();
+						if let Some(Some(entry)) = lock_view {
+							callbacks.collect(&entry.surface);
+						}
+						callbacks.complete(start.elapsed().as_millis() as u32);
 					}
-					// Release frame callbacks right after submitting the flip so
-					// clients can prepare the next frame while KMS waits for vblank.
-					// Presentation feedback remains gated on the real PageFlip event.
-					callbacks.complete(start.elapsed().as_millis() as u32);
 					head.pending = Some(PendingFlip {
 						feedback: presentation::Feedback::submitted(
 							scene,
 							lock_view,
 							&app.window_children,
 						),
-						scene_changed: scene.dirty,
+						scene_changed: scene.dirty || rim_only,
 						cursor_changed: head.cursor.dirty,
 						callbacks: Default::default(),
 						lock_epoch: app.lock.pending_epoch(),
 						started: Instant::now(),
 					});
 					scene.dirty = false;
+					scene.rim_dirty = false;
+					scene.rim_tiles.clear();
 					scene.changed_tiles.clear();
 					scene.changed_panels.clear();
 					scene.pending_damage.clear();

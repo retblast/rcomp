@@ -11,28 +11,32 @@ use smithay::reexports::wayland_server::{
 use std::hash::{Hash, Hasher};
 use wgpu::*;
 
+const OPTICS_SLOT_BYTES: usize = 256;
+const OPTICS_SLOTS: usize = 64;
+
 pub(super) struct Pyramid {
 	start: RenderPipeline,
 	down: RenderPipeline,
 	up: RenderPipeline,
 	finish: RenderPipeline,
+	finish_layout: BindGroupLayout,
 	sampler: Sampler,
 	optics: Buffer,
-	last_optics: Option<[u8; 48]>,
 	scratch: Option<Scratch>,
 }
 struct Scratch {
 	extent: [u32; 2],
 	views: [TextureView; 3],
-	sources: [BindGroup; 4],
+	sources: [BindGroup; 3],
+	finish: BindGroup,
 }
 impl Pyramid {
 	fn new(device: &Device, output: &Texture) -> Self {
 		let shader = device.create_shader_module(include_wgsl!("kawase.wgsl"));
-		let pipeline = |entry, format: TextureFormat| {
+		let pipeline = |entry, format: TextureFormat, layout: Option<&PipelineLayout>| {
 			device.create_render_pipeline(&RenderPipelineDescriptor {
 				label: Some("Meniscus backdrop"),
-				layout: None,
+				layout,
 				vertex: VertexState {
 					module: &shader,
 					entry_point: Some("vertex"),
@@ -57,19 +61,55 @@ impl Pyramid {
 				cache: None,
 			})
 		};
+		let finish_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+			label: Some("Backdrop finish layout"),
+			entries: &[
+				BindGroupLayoutEntry {
+					binding: 0,
+					visibility: ShaderStages::FRAGMENT,
+					ty: BindingType::Texture {
+						sample_type: TextureSampleType::Float { filterable: true },
+						view_dimension: TextureViewDimension::D2,
+						multisampled: false,
+					},
+					count: None,
+				},
+				BindGroupLayoutEntry {
+					binding: 1,
+					visibility: ShaderStages::FRAGMENT,
+					ty: BindingType::Sampler(SamplerBindingType::Filtering),
+					count: None,
+				},
+				BindGroupLayoutEntry {
+					binding: 2,
+					visibility: ShaderStages::FRAGMENT,
+					ty: BindingType::Buffer {
+						ty: BufferBindingType::Uniform,
+						has_dynamic_offset: true,
+						min_binding_size: std::num::NonZeroU64::new(48),
+					},
+					count: None,
+				},
+			],
+		});
+		let finish_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+			label: Some("Backdrop finish pipeline layout"),
+			bind_group_layouts: &[Some(&finish_layout)],
+			immediate_size: 0,
+		});
 		let intermediate = TextureFormat::Rgba16Float;
-		let start = pipeline("start", intermediate);
-		let down = pipeline("down", intermediate);
-		let up = pipeline("up", intermediate);
-		let finish = pipeline("finish", output.format());
+		let start = pipeline("start", intermediate, None);
+		let down = pipeline("down", intermediate, None);
+		let up = pipeline("up", intermediate, None);
+		let finish = pipeline("finish", output.format(), Some(&finish_pipeline_layout));
 		let sampler = device.create_sampler(&SamplerDescriptor {
 			mag_filter: FilterMode::Linear,
 			min_filter: FilterMode::Linear,
 			..Default::default()
 		});
 		let optics = device.create_buffer(&BufferDescriptor {
-			label: Some("Meniscus optics"),
-			size: (std::mem::size_of::<f32>() * 12) as u64,
+			label: Some("Meniscus optics ring"),
+			size: (OPTICS_SLOT_BYTES * OPTICS_SLOTS) as u64,
 			usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
 			mapped_at_creation: false,
 		});
@@ -78,9 +118,9 @@ impl Pyramid {
 			down,
 			up,
 			finish,
+			finish_layout,
 			sampler,
 			optics,
-			last_optics: None,
 			scratch: None,
 		}
 	}
@@ -123,33 +163,37 @@ impl Pyramid {
 		};
 		let views = [output.create_view(&Default::default()), level(2), level(4)];
 		let bind = |pipeline, index: usize| self.bind(device, pipeline, &views[index]);
-		let sources = [
-			bind(&self.start, 0),
-			bind(&self.down, 1),
-			bind(&self.up, 2),
-			device.create_bind_group(&BindGroupDescriptor {
-				label: Some("Backdrop finish"),
-				layout: &self.finish.get_bind_group_layout(0),
-				entries: &[
-					BindGroupEntry {
-						binding: 0,
-						resource: BindingResource::TextureView(&views[1]),
-					},
-					BindGroupEntry {
-						binding: 1,
-						resource: BindingResource::Sampler(sampler),
-					},
-					BindGroupEntry {
-						binding: 2,
-						resource: self.optics.as_entire_binding(),
-					},
-				],
-			}),
-		];
+		let sources = [bind(&self.start, 0), bind(&self.down, 1), bind(&self.up, 2)];
+		// One finish bind group backed by a 64-slot dynamic-offset optics
+		// buffer so all regions in a cluster draw in a single render pass
+		// with their own isolated uniforms.
+		let finish = device.create_bind_group(&BindGroupDescriptor {
+			label: Some("Backdrop finish"),
+			layout: &self.finish_layout,
+			entries: &[
+				BindGroupEntry {
+					binding: 0,
+					resource: BindingResource::TextureView(&views[1]),
+				},
+				BindGroupEntry {
+					binding: 1,
+					resource: BindingResource::Sampler(sampler),
+				},
+				BindGroupEntry {
+					binding: 2,
+					resource: BindingResource::Buffer(BufferBinding {
+						buffer: &self.optics,
+						offset: 0,
+						size: std::num::NonZeroU64::new(48),
+					}),
+				},
+			],
+		});
 		Scratch {
 			extent,
 			views,
 			sources,
+			finish,
 		}
 	}
 }
@@ -180,6 +224,13 @@ fn surface_optics(tag: SurfaceTag, prefs: Preferences) -> (f32, f32) {
 	}
 }
 
+#[derive(Clone, Copy)]
+struct FxOverride {
+	optics: Option<(f32, f32)>,
+	absorption: f32,
+	rim_opacity: f32,
+}
+
 fn optics_params(
 	tag: SurfaceTag,
 	[l, t, r, b]: [i32; 4],
@@ -187,8 +238,16 @@ fn optics_params(
 	prefs: Preferences,
 	cursor_light: Option<(f64, f64)>,
 	radius: f32,
+	override_fx: Option<FxOverride>,
 ) -> [f32; 12] {
-	let (refraction_px, chromatic_fringe) = surface_optics(tag, prefs);
+	let (default_refraction, default_fringe) = surface_optics(tag, prefs);
+	let (refraction_px, chromatic_fringe, absorption, rim_opacity) = match override_fx {
+		Some(fx) if tag.effective(prefs).wants_blur() => {
+			let (refr, fringe) = fx.optics.unwrap_or((default_refraction, default_fringe));
+			(refr, fringe, fx.absorption, fx.rim_opacity)
+		}
+		_ => (default_refraction, default_fringe, 0.0, 0.0),
+	};
 	let scale_f = scale as f32;
 	let width = r.saturating_sub(l) as f32;
 	let height = b.saturating_sub(t) as f32;
@@ -205,11 +264,11 @@ fn optics_params(
 		refraction_px * scale_f,
 		chromatic_fringe,
 		radius,
-		0.0,
+		absorption,
 		lx,
 		ly,
 		active,
-		0.0,
+		rim_opacity,
 	]
 }
 
@@ -332,11 +391,17 @@ impl Scanout {
 		);
 	}
 
-	/// Paint every pending region bottom-to-top. Each region renders its own
-	/// Kawase pyramid over the current output (glass: half-res only, frost:
-	/// half plus quarter-res) and blends into it, so mixed Glass/Frost roles
-	/// keep distinct blur results per region. Each placement is its own
-	/// scissored footprint; disjoint regions never share a bounding union.
+	/// Paint every pending region bottom-to-top.
+	///
+	/// Regions sharing a blur depth (half-res only for glass, half plus
+	/// quarter-res for frost) and overlapping filter footprints share one
+	/// Kawase pyramid: `start`/`down`/`up` run once over the cluster's
+	/// union footprint, then each region gets its own scissored `finish`
+	/// with its own optics. Distinct depths keep distinct results, and
+	/// footprints that do not overlap form separate clusters, so empty
+	/// gaps between sparse regions are never blurred. Blur groups are
+	/// painted in order of first appearance, preserving stacking for
+	/// the common layered-bar layout.
 	fn draw_backdrop(
 		&mut self,
 		encoder: &mut CommandEncoder,
@@ -351,13 +416,27 @@ impl Scanout {
 		let pyramid = self
 			.pyramid
 			.get_or_insert_with(|| Pyramid::new(&self.device, &self.image));
-		for placement in placements {
+		#[derive(Clone, Copy)]
+		struct Prepared {
+			index: usize,
+			rect: [i32; 4],
+			l: u32,
+			t: u32,
+			r: u32,
+			b: u32,
+			glass: bool,
+			params: [f32; 12],
+			pads: [u32; 4],
+			hash: u64,
+		}
+		let mut prepared: Vec<Prepared> = Vec::new();
+		for (index, placement) in placements.iter().enumerate() {
 			let [l, t, r, b] = placement.rect.map(|edge| edge.max(0) as u32);
 			let (r, b) = (r.min(size.width), b.min(size.height));
 			if l >= r || t >= b {
 				continue;
 			}
-			let glass = placement.tag == SurfaceTag::Glass;
+			let glass = placement.tag == SurfaceTag::Glass || placement.blur_half_only;
 			let params = optics_params(
 				if placement.optics {
 					placement.tag
@@ -369,27 +448,27 @@ impl Scanout {
 				self.preferences,
 				self.cursor_light,
 				placement.radius,
+				Some(FxOverride {
+					optics: placement.optics_override,
+					absorption: placement.absorption,
+					rim_opacity: placement.rim_opacity,
+				}),
 			);
 			let pads = filter_padding(glass, &params);
-			let margin = pads[0];
 			let hash = params_hash(params);
-			// Damage inside the filter margin invalidates the cached blur for
-			// this region: the new background must be filtered again.
 			if let Some(surface) = &surface
 				&& damage.is_some_and(|d| {
 					let footprint = super::region::Region {
-						x: l.saturating_sub(margin),
-						y: t.saturating_sub(margin),
-						right: r.saturating_add(margin),
-						bottom: b.saturating_add(margin),
+						x: l.saturating_sub(pads[0]),
+						y: t.saturating_sub(pads[0]),
+						right: r.saturating_add(pads[0]),
+						bottom: b.saturating_add(pads[0]),
 					};
 					d.iter().any(|rect| footprint.intersects(*rect))
 				}) {
 				self.backdrop_cache
 					.drop_entry(surface.clone(), placement.rect);
 			}
-			// While the tile image is retained, an unchanged backdrop is
-			// already blurred in the output: skip the Kawase passes entirely.
 			if retained
 				&& surface.as_ref().is_some_and(|surface| {
 					self.backdrop_cache
@@ -397,81 +476,182 @@ impl Scanout {
 				}) {
 				continue;
 			}
-			// Clip the scissor to the output without moving the rounded corners.
-			let old = pyramid.scratch.as_ref().map_or([0; 2], |s| s.extent);
-			let (ox, w) = span(l, r, size.width, old[0], pads[0]);
-			let (oy, h) = span(t, b, size.height, old[1], pads[0]);
-			if old != [w, h] {
-				pyramid.scratch = Some(pyramid.allocate(&self.device, &self.image, [w, h]));
-				if self.stats {
-					eprintln!("KMS blur_scratch_bytes={}", bytes([w, h]));
+			prepared.push(Prepared {
+				index,
+				rect: placement.rect,
+				l,
+				t,
+				r,
+				b,
+				glass,
+				params,
+				pads,
+				hash,
+			});
+		}
+		if prepared.is_empty() {
+			return;
+		}
+		let mut blur_passes: usize = 0;
+		let mut optics_cursor: usize = 0;
+		let region_count = prepared.len();
+		let mut groups: Vec<(bool, Vec<Prepared>)> = Vec::new();
+		for item in prepared {
+			match groups.iter_mut().find(|(glass, _)| *glass == item.glass) {
+				Some((_, members)) => members.push(item),
+				None => groups.push((item.glass, vec![item])),
+			}
+		}
+		for (glass, members) in groups {
+			let mut clusters: Vec<Vec<Prepared>> = Vec::new();
+			for member in members {
+				let mut placed = false;
+				for cluster in clusters.iter_mut() {
+					let overlaps = cluster.iter().any(|other| {
+						member.l.saturating_sub(member.pads[0])
+							< other.r.saturating_add(other.pads[0])
+							&& other.l.saturating_sub(other.pads[0])
+								< member.r.saturating_add(member.pads[0])
+							&& member.t.saturating_sub(member.pads[0])
+								< other.b.saturating_add(other.pads[0])
+							&& other.t.saturating_sub(other.pads[0])
+								< member.b.saturating_add(member.pads[0])
+					});
+					if overlaps {
+						cluster.push(member);
+						placed = true;
+						break;
+					}
+				}
+				if !placed {
+					clusters.push(vec![member]);
 				}
 			}
-			let Some(scratch) = &pyramid.scratch else {
-				return;
-			};
-			// Filter taps outside the tile must also see the clean wallpaper.
-			let start = if tiled && let Some(lower) = &mut self.lower {
-				&*lower.source.get_or_insert_with(|| {
-					let view = lower.texture.create_view(&Default::default());
-					pyramid.bind(&self.device, &pyramid.start, &view)
-				})
-			} else {
-				&scratch.sources[0]
-			};
-			let bytes = optics_bytes(params);
-			if pyramid.last_optics != Some(bytes) {
-				self.queue.write_buffer(&pyramid.optics, 0, &bytes);
-				pyramid.last_optics = Some(bytes);
-			}
-			// The instance index carries the aligned origin in quarter pixels.
-			let origin = (ox / 4) | ((oy / 4) << 16);
-			for (i, (target, pad)) in [1, 2, 1, 0].into_iter().zip(pads).enumerate() {
-				if glass && (i == 1 || i == 2) {
-					continue;
+			for cluster in clusters {
+				let l = cluster.iter().map(|m| m.l).min().unwrap_or(0);
+				let t = cluster.iter().map(|m| m.t).min().unwrap_or(0);
+				let r = cluster.iter().map(|m| m.r).max().unwrap_or(0);
+				let b = cluster.iter().map(|m| m.b).max().unwrap_or(0);
+				let pad = cluster.iter().map(|m| m.pads[0]).max().unwrap_or(0);
+				let old = pyramid.scratch.as_ref().map_or([0; 2], |s| s.extent);
+				let (ox, w) = span(l, r, size.width, old[0], pad);
+				let (oy, h) = span(t, b, size.height, old[1], pad);
+				if old != [w, h] {
+					pyramid.scratch = Some(pyramid.allocate(&self.device, &self.image, [w, h]));
+					if self.stats {
+						eprintln!("KMS blur_scratch_bytes={}", bytes([w, h]));
+					}
 				}
-				let div = 1 << target;
-				let x = l.saturating_sub(pad) / div;
-				let y = t.saturating_sub(pad) / div;
-				let right = (r + pad).min(size.width).div_ceil(div);
-				let bottom = (b + pad).min(size.height).div_ceil(div);
-				let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-					color_attachments: &[Some(RenderPassColorAttachment {
-						view: &scratch.views[target],
-						depth_slice: None,
-						resolve_target: None,
-						ops: Operations {
-							load: LoadOp::Load,
-							store: StoreOp::Store,
-						},
-					})],
-					..Default::default()
-				});
-				pass.set_pipeline(match i {
-					0 => &pyramid.start,
-					1 => &pyramid.down,
-					2 => &pyramid.up,
-					_ => &pyramid.finish,
-				});
-				pass.set_bind_group(0, if i == 0 { start } else { &scratch.sources[i] }, &[]);
-				let (dx, dy) = if target == 0 {
-					(0, 0)
-				} else {
-					(ox / div, oy / div)
+				let Some(scratch) = &pyramid.scratch else {
+					return;
 				};
-				pass.set_scissor_rect(x - dx, y - dy, right - x, bottom - y);
-				pass.draw(0..3, origin..origin + 1);
+				let start = if tiled && let Some(lower) = &mut self.lower {
+					&*lower.source.get_or_insert_with(|| {
+						let view = lower.texture.create_view(&Default::default());
+						pyramid.bind(&self.device, &pyramid.start, &view)
+					})
+				} else {
+					&scratch.sources[0]
+				};
+				let origin = (ox / 4) | ((oy / 4) << 16);
+				for (i, target) in [1, 2, 1].into_iter().enumerate() {
+					if glass && i != 0 {
+						continue;
+					}
+					let div = 1 << target;
+					let (mut x, mut y, mut right, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
+					for member in &cluster {
+						let p = member.pads[i];
+						x = x.min(member.l.saturating_sub(p) / div);
+						y = y.min(member.t.saturating_sub(p) / div);
+						right = right.max((member.r + p).min(size.width).div_ceil(div));
+						bottom = bottom.max((member.b + p).min(size.height).div_ceil(div));
+					}
+					let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+						color_attachments: &[Some(RenderPassColorAttachment {
+							view: &scratch.views[target],
+							depth_slice: None,
+							resolve_target: None,
+							ops: Operations {
+								load: LoadOp::Load,
+								store: StoreOp::Store,
+							},
+						})],
+						..Default::default()
+					});
+					pass.set_pipeline(match i {
+						0 => &pyramid.start,
+						1 => &pyramid.down,
+						_ => &pyramid.up,
+					});
+					pass.set_bind_group(0, if i == 0 { start } else { &scratch.sources[i] }, &[]);
+					let (dx, dy) = (ox / div, oy / div);
+					pass.set_scissor_rect(x - dx, y - dy, right - x, bottom - y);
+					pass.draw(0..3, origin..origin + 1);
+					blur_passes += 1;
+				}
+				let mut ordered = cluster;
+				ordered.sort_by_key(|m| m.index);
+				for chunk in ordered.chunks(OPTICS_SLOTS) {
+					if optics_cursor + chunk.len() > OPTICS_SLOTS {
+						optics_cursor = 0;
+					}
+					let base_slot = optics_cursor;
+					optics_cursor += chunk.len();
+					let mut packed = vec![0u8; chunk.len() * OPTICS_SLOT_BYTES];
+					for (slot, member) in chunk.iter().enumerate() {
+						let bytes = optics_bytes(member.params);
+						let start = slot * OPTICS_SLOT_BYTES;
+						packed[start..start + bytes.len()].copy_from_slice(&bytes);
+					}
+					self.queue.write_buffer(
+						&pyramid.optics,
+						(base_slot * OPTICS_SLOT_BYTES) as u64,
+						&packed,
+					);
+					let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+						color_attachments: &[Some(RenderPassColorAttachment {
+							view: &scratch.views[0],
+							depth_slice: None,
+							resolve_target: None,
+							ops: Operations {
+								load: LoadOp::Load,
+								store: StoreOp::Store,
+							},
+						})],
+						..Default::default()
+					});
+					pass.set_pipeline(&pyramid.finish);
+					for (slot, member) in chunk.iter().enumerate() {
+						pass.set_bind_group(
+							0,
+							&scratch.finish,
+							&[((base_slot + slot) * OPTICS_SLOT_BYTES) as u32],
+						);
+						pass.set_scissor_rect(
+							member.l,
+							member.t,
+							member.r - member.l,
+							member.b - member.t,
+						);
+						pass.draw(0..3, origin..origin + 1);
+					}
+					blur_passes += 1;
+					if let Some(surface) = &surface {
+						for member in chunk {
+							self.backdrop_cache.store(
+								surface.clone(),
+								member.rect,
+								scale,
+								member.hash,
+							);
+						}
+					}
+				}
 			}
-			if let Some(surface) = &surface {
-				self.backdrop_cache
-					.store(surface.clone(), placement.rect, scale, hash);
-			}
-			if self.stats {
-				eprintln!(
-					"KMS material={} bounds={l},{t},{r},{b}",
-					placement.tag.as_str()
-				);
-			}
+		}
+		if self.stats {
+			eprintln!("KMS blur_passes={blur_passes} regions={region_count}");
 		}
 	}
 	pub fn release_blur(&mut self) {
@@ -529,6 +709,7 @@ fn test_kawase_filter_padding_includes_outer_channel() {
 			},
 			None,
 			12.0,
+			None,
 		)
 	};
 	assert_eq!(
@@ -562,6 +743,7 @@ fn test_kawase_optics_params_respects_role_and_preferences() {
 		normal,
 		Some((50.0, 25.0)),
 		20.0,
+		None,
 	);
 	assert_eq!(&glass[0..4], &[10.0, 20.0, 110.0, 60.0]);
 	assert_eq!(glass[4], 36.0);
@@ -569,13 +751,29 @@ fn test_kawase_optics_params_respects_role_and_preferences() {
 	assert_eq!(glass[6], 20.0);
 	assert_eq!(&glass[8..11], &[100.0, 50.0, 1.0]);
 
-	let frost = optics_params(SurfaceTag::Frost, [0, 0, 200, 100], 1.0, normal, None, 12.0);
+	let frost = optics_params(
+		SurfaceTag::Frost,
+		[0, 0, 200, 100],
+		1.0,
+		normal,
+		None,
+		12.0,
+		None,
+	);
 	assert_eq!(frost[4], 6.0);
 	assert_eq!(frost[5], 0.12);
 	assert_eq!(frost[6], 12.0);
 	assert_eq!(frost[10], 0.0);
 
-	let clipped = optics_params(SurfaceTag::Glass, [-20, -8, 8, 24], 1.0, normal, None, 12.0);
+	let clipped = optics_params(
+		SurfaceTag::Glass,
+		[-20, -8, 8, 24],
+		1.0,
+		normal,
+		None,
+		12.0,
+		None,
+	);
 	assert_eq!(&clipped[..4], &[-20.0, -8.0, 8.0, 24.0]);
 	assert_eq!(clipped[6], 12.0);
 
@@ -590,6 +788,7 @@ fn test_kawase_optics_params_respects_role_and_preferences() {
 		reduced,
 		Some((10.0, 10.0)),
 		12.0,
+		None,
 	);
 	assert_eq!(disabled[4], 0.0);
 	assert_eq!(disabled[5], 0.0);
@@ -605,6 +804,7 @@ fn test_kawase_optics_params_respects_role_and_preferences() {
 		power,
 		Some((10.0, 10.0)),
 		12.0,
+		None,
 	);
 	assert_eq!(saved[4], 0.0);
 	assert_eq!(saved[5], 0.0);
@@ -626,6 +826,10 @@ fn test_kawase_rounded_coverage_preserves_sharp_corners() -> crate::Result<()> {
 				rect: [0, 0, 32, 32],
 				radius: 12.0,
 				optics,
+				optics_override: None,
+				absorption: 0.0,
+				rim_opacity: 0.0,
+				blur_half_only: false,
 			};
 			output.draw_backdrop(&mut encoder, &[placement], None, 1.0, false, (false, None));
 			output.queue.submit([encoder.finish()]);
@@ -657,6 +861,10 @@ fn test_kawase_mixed_roles_filter_the_composed_backdrop() -> crate::Result<()> {
 		rect: [0, 0, 64, 64],
 		radius: 12.0,
 		optics,
+		optics_override: None,
+		absorption: 0.0,
+		rim_opacity: 0.0,
+		blur_half_only: false,
 	};
 	let mut sample = |tags: &[SurfaceTag]| -> crate::Result<u8> {
 		output.upload(Some(&edge), None);
@@ -675,6 +883,47 @@ fn test_kawase_mixed_roles_filter_the_composed_backdrop() -> crate::Result<()> {
 	assert!(
 		glass < frost && frost < stacked,
 		"{glass} {frost} {stacked}"
+	);
+	Ok(())
+}
+
+#[test]
+fn test_kawase_disjoint_regions_blur_independently() -> crate::Result<()> {
+	let Ok(mut output) = Scanout::new(128, 128) else {
+		return Ok(());
+	};
+	let stripes = (128, 128, [0, 0, 0, 255, 255, 255, 255, 255].repeat(8192));
+	output.upload(Some(&stripes), None);
+	let mut encoder = output.device.create_command_encoder(&Default::default());
+	let placement = |rect: [i32; 4]| crate::material::Placement {
+		tag: SurfaceTag::Frost,
+		rect,
+		radius: 12.0,
+		optics: true,
+		optics_override: None,
+		absorption: 0.0,
+		rim_opacity: 0.0,
+		blur_half_only: false,
+	};
+	// Footprints are separated by 96 px, well past the filter pad, so
+	// these must not merge into one pyramid over the gap.
+	output.draw_backdrop(
+		&mut encoder,
+		&[placement([0, 0, 16, 128]), placement([112, 0, 128, 128])],
+		None,
+		1.0,
+		false,
+		(false, None),
+	);
+	output.queue.submit([encoder.finish()]);
+	let mut pixels = [0; 128 * 128 * 4];
+	output.render(None, None, &mut pixels, 512, None, false)?;
+	let pixel = |x: usize, y: usize| pixels[(y * 128 + x) * 4];
+	assert!((120..=136).contains(&pixel(8, 64)), "left {}", pixel(8, 64));
+	assert!(
+		(120..=136).contains(&pixel(120, 64)),
+		"right {}",
+		pixel(120, 64)
 	);
 	Ok(())
 }

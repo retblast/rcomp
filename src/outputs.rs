@@ -26,6 +26,8 @@ pub struct Scene {
 	pub direct: Option<std::rc::Rc<crate::direct::Frame>>,
 	pub frame: Option<(u32, u32, Vec<u8>)>,
 	pub dirty: bool,
+	pub rim_dirty: bool,
+	pub rim_tiles: Vec<WlSurface>,
 	pub changed_tiles: Vec<WlSurface>,
 	pub changed_panels: Vec<WlSurface>,
 	pub pending_damage: Vec<(WlSurface, Vec<crate::damage::Rect>)>,
@@ -58,6 +60,8 @@ impl Scene {
 			direct: None,
 			frame: None,
 			dirty: false,
+			rim_dirty: false,
+			rim_tiles: Vec::new(),
 			changed_tiles: Vec::new(),
 			changed_panels: Vec::new(),
 			pending_damage: Vec::new(),
@@ -135,6 +139,8 @@ impl Scene {
 		self.changed_panels.clear();
 		self.pending_damage.clear();
 		self.dirty = true;
+		self.rim_dirty = false;
+		self.rim_tiles.clear();
 	}
 	pub fn damage_surface(&mut self, surface: &WlSurface) {
 		// Empty changed lists on a dirty scene request a full repaint. Never
@@ -149,6 +155,8 @@ impl Scene {
 			self.changed_tiles.push(surface.clone());
 		}
 		self.dirty = true;
+		self.rim_dirty = false;
+		self.rim_tiles.clear();
 	}
 	pub fn damage_panel(&mut self, surface: &WlSurface) {
 		if self.floating || !self.panels.iter().any(|p| p.surface() == surface) {
@@ -161,6 +169,8 @@ impl Scene {
 			self.changed_panels.push(surface.clone());
 		}
 		self.dirty = true;
+		self.rim_dirty = false;
+		self.rim_tiles.clear();
 	}
 	pub fn record_panel_damage(&mut self, surface: &WlSurface, rects: Vec<crate::damage::Rect>) {
 		if rects.is_empty() {

@@ -5,6 +5,8 @@ pub(crate) mod dmabuf;
 mod kawase;
 mod panels;
 mod region;
+mod rim;
+mod shadow;
 pub(crate) mod slide;
 use crate::Result;
 use std::time::{Duration, Instant};
@@ -34,6 +36,8 @@ pub struct Scanout {
 	panels: panels::Cache,
 	dmabufs: dmabuf::Cache,
 	pyramid: Option<kawase::Pyramid>,
+	rim_pass: rim::RimPass,
+	shadow_pass: shadow::ShadowPass,
 	color_pass: color_pass::ColorPass,
 	color_source: crate::color::SourceColorState,
 	color_output: crate::color::OutputColorState,
@@ -46,6 +50,7 @@ pub struct Scanout {
 	backdrop_cache: kawase::BackdropCache,
 	lower: Option<LowerLayer>,
 	tile_images: Vec<Option<region::Region>>,
+	last_rim_boxes: Vec<Option<region::Region>>,
 	clear: Option<blit::Clear>,
 	pub(crate) stats: bool,
 	overlay: Option<blit::Scaler>,
@@ -114,12 +119,16 @@ impl Scanout {
 			height,
 			gpu::TextureFormat::Bgra8Unorm,
 		);
+		let rim_pass = rim::RimPass::new(&device, gpu::TextureFormat::Bgra8Unorm);
+		let shadow_pass = shadow::ShadowPass::new(&device, gpu::TextureFormat::Bgra8Unorm);
 		Ok(Self {
 			scaler: None,
 			previews: Default::default(),
 			panels: Default::default(),
 			dmabufs: Default::default(),
 			pyramid: None,
+			rim_pass,
+			shadow_pass,
 			color_pass,
 			color_source: crate::color::SourceColorState::srgb_default(),
 			color_output: crate::color::OutputColorState::sdr_default(),
@@ -135,6 +144,7 @@ impl Scanout {
 			backdrop_cache: Default::default(),
 			lower: None,
 			tile_images: Vec::new(),
+			last_rim_boxes: Vec::new(),
 			clear: None,
 			stats: std::env::var_os("RCOMP_FRAME_STATS").is_some_and(|v| v != "0" && !v.is_empty()),
 			overlay: None,
@@ -598,6 +608,35 @@ impl Scanout {
 		parked: &mut [crate::outputs::Parked],
 		children: &crate::layers::WindowChildren,
 	) {
+		self.compose_tiles_inner(scene, parked, children, false);
+	}
+
+	/// Repaint only the border-glint tiles recorded in `scene.rim_tiles`.
+	///
+	/// Skips wallpaper clears, lower panels, drop shadows, and any upper
+	/// panel (and its Kawase blur passes) that does not intersect a repainted
+	/// tile. Returns `false` when the scene cannot be updated partially
+	/// (for example in floating mode, with open popups, or before the first
+	/// full composition), so the caller can fall back to `compose_tiles`.
+	pub fn repaint_rim_only(
+		&mut self,
+		scene: &crate::outputs::Scene,
+		parked: &mut [crate::outputs::Parked],
+		children: &crate::layers::WindowChildren,
+	) -> bool {
+		if scene.floating || scene.has_window_popups() || scene.rim_tiles.is_empty() {
+			return false;
+		}
+		self.compose_tiles_inner(scene, parked, children, true)
+	}
+
+	fn compose_tiles_inner(
+		&mut self,
+		scene: &crate::outputs::Scene,
+		parked: &mut [crate::outputs::Parked],
+		children: &crate::layers::WindowChildren,
+		rim_only: bool,
+	) -> bool {
 		self.dmabufs.prune();
 		// Use the same cropped parent and GPU import path for a lone overlay.
 		let lone = scene
@@ -613,8 +652,16 @@ impl Scanout {
 			.iter()
 			.any(|p| !p.above() && scene.visible_panel(p));
 		let reusable = self.tile_images.len() == tiles.len() && self.lower.is_some() == lower_layer;
-		let changed_panel_rects = self.scoped_panel_rects(scene);
-		let panel_only = !scene.floating
+		if rim_only && !reusable {
+			return false;
+		}
+		let changed_panel_rects = if rim_only {
+			None
+		} else {
+			self.scoped_panel_rects(scene)
+		};
+		let panel_only = !rim_only
+			&& !scene.floating
 			&& !scene.has_window_popups()
 			&& scene.changed_tiles.is_empty()
 			&& changed_panel_rects.is_some()
@@ -624,20 +671,33 @@ impl Scanout {
 			if self.stats {
 				eprintln!("KMS panels_only={} app_upload_bytes=0", panel_rects.len());
 			}
-			return;
+			return true;
 		}
-		let partial = reusable
-			&& !scene.floating
-			&& !scene.has_window_popups()
-			&& !scene.changed_tiles.is_empty()
-			&& scene.changed_tiles.len() < tiles.len()
-			&& (scene.changed_panels.is_empty() || changed_panel_rects.is_some());
+		let target_tiles = if rim_only {
+			&scene.rim_tiles
+		} else {
+			&scene.changed_tiles
+		};
+		let partial = if rim_only {
+			true
+		} else {
+			reusable
+				&& !scene.floating
+				&& !scene.has_window_popups()
+				&& !scene.changed_tiles.is_empty()
+				&& scene.changed_tiles.len() < tiles.len()
+				&& (scene.changed_panels.is_empty() || changed_panel_rects.is_some())
+		};
 		// Layout changes invalidate the scene. Tile order is stable between
 		// full repaints, even when keyboard focus moves to another client.
 		if !partial {
 			self.history.add(region::Region::full(self.image.size()));
 			self.tile_images.clear();
 			self.tile_images.resize(tiles.len(), None);
+			self.last_rim_boxes.clear();
+			self.last_rim_boxes.resize(tiles.len(), None);
+		} else if self.last_rim_boxes.len() != tiles.len() {
+			self.last_rim_boxes.resize(tiles.len(), None);
 		}
 		if tiles.is_empty() && (scene.has_window_popups() || scene.has_panels()) {
 			// A lone window has no tile. Draw it as the base for popups or overlay panels.
@@ -656,7 +716,7 @@ impl Scanout {
 		let mut bytes = 0usize;
 		let mut dirty_rects: Vec<region::Region> = Vec::new();
 		for (index, (surface, rect)) in tiles.iter().enumerate() {
-			if partial && !scene.changed_tiles.contains(surface) {
+			if partial && !target_tiles.contains(surface) {
 				continue;
 			}
 			let area = scene.scale.tile_bounds(*rect);
@@ -760,13 +820,53 @@ impl Scanout {
 				bounds.footprint(blit.dst)
 			};
 			self.tile_images[index] = Some(image);
+			let is_fullscreen = scene.fullscreen && scene.tiles.len() == 1;
+			let rim_params = (!is_fullscreen)
+				.then(|| {
+					rim::Params::from_tokens(
+						&meniscus_core::theme::Meniscus::default(),
+						[
+							bounds.x as i32,
+							bounds.y as i32,
+							bounds.right as i32,
+							bounds.bottom as i32,
+						],
+						scene.scale.factor(),
+						self.cursor_light,
+						self.preferences,
+					)
+				})
+				.flatten();
+			let target_size = (self.image.width(), self.image.height());
+			let curr_rim_box = rim_params.and_then(|p| p.scissor_region(target_size));
+			let prev_rim_box = self.last_rim_boxes[index];
+			self.last_rim_boxes[index] = curr_rim_box;
+			let rim_clip = if rim_only
+				&& cached_direct.is_some()
+				&& overlays.is_none()
+				&& (!has_backdrop || blit.opaque)
+			{
+				let dirty = match (prev_rim_box, curr_rim_box) {
+					(Some(a), Some(b)) => Some(a.union(b)),
+					(Some(a), None) => Some(a),
+					(None, Some(b)) => Some(b),
+					(None, None) => None,
+				};
+				let Some(dirty) = dirty else {
+					continue;
+				};
+				Some(dirty)
+			} else {
+				None
+			};
 			let mut encoder = self.device.create_command_encoder(&Default::default());
 			if partial {
-				let dirty = previous.map_or(image, |old| old.union(image));
+				let dirty =
+					rim_clip.unwrap_or_else(|| previous.map_or(image, |old| old.union(image)));
 				self.restore_tile(&mut encoder, dirty);
 				dirty_rects.push(dirty);
 			}
-			if has_backdrop {
+			if has_backdrop && !(rim_only && blit.opaque) {
 				// `restore_tile` above overwrote the tile area with the clean
 				// lower layer, so the previous blur is no longer on `image`.
 				// Always re-run the backdrop pass instead of skipping via cache.
@@ -779,6 +879,65 @@ impl Scanout {
 					(false, None),
 				);
 			}
+			// Invariant: drop shadows are drawn only for floating windows.
+			// Floating repaints are full and back-to-front, so a shadow
+			// never accumulates over an unrestored neighbor and never
+			// paints over an already-drawn window. Tiled partial repaints
+			// restore only the dirty tile's own bounds, not the shadow
+			// padding outside them, so a tiled shadow drawn in the tile
+			// loop would stack on neighbors every frame and flicker.
+			if scene.floating && !is_fullscreen {
+				// Size the shadow to the committed buffer footprint so it never
+				// jumps ahead of a window that is still catching up during resize.
+				let shadow_bounds = bounds.footprint(blit.dst);
+				let rect = [
+					shadow_bounds.x as i32,
+					shadow_bounds.y as i32,
+					shadow_bounds.right as i32,
+					shadow_bounds.bottom as i32,
+				];
+				let focused = scene.front_surface().as_ref() == Some(surface);
+				let params = crate::material::window_shadow(surface).map_or_else(
+					|| {
+						shadow::Params::from_meniscus_tokens(
+							&meniscus_core::theme::Meniscus::default(),
+							rect,
+							scene.scale.factor(),
+							focused,
+							self.preferences,
+						)
+					},
+					|(profile, radius)| {
+						Some(shadow::Params::from_profile(
+							&profile,
+							rect,
+							scene.scale.factor(),
+							focused,
+							radius * scene.scale.factor() as f32,
+						))
+					},
+				);
+				if let Some(params) = params {
+					let params = params
+						.with_cursor_light(self.cursor_light, scene.scale.factor())
+						.with_opaque(blit.opaque);
+					self.shadow_pass.draw(
+						&mut encoder,
+						&self.queue,
+						&self.image_view,
+						(self.image.width(), self.image.height()),
+						params,
+					);
+				}
+			}
+			let window_radius = if is_fullscreen {
+				0.0
+			} else {
+				meniscus_core::theme::Meniscus::default().radii.container
+					* scene.scale.factor() as f32
+			};
+			let tile_rounding =
+				(!is_fullscreen && window_radius > 0.0).then_some((bounds, window_radius));
 			let scaler = self
 				.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
@@ -787,13 +946,15 @@ impl Scanout {
 					.dmabufs
 					.get_or_import(&self.device, direct, |v| scaler.bind_view(&self.device, v))
 				{
-					scaler.paint(
+					scaler.paint_rounded(
 						&mut encoder,
 						&self.queue,
 						&self.image_view,
 						(self.image.width(), self.image.height()),
 						group,
 						blit,
+						rim_clip,
+						tile_rounding,
 					);
 					has_backdrop |= scene.floating;
 					if self.stats {
@@ -804,13 +965,25 @@ impl Scanout {
 				uploads += 1;
 				has_backdrop |= scene.floating;
 				bytes += frame.2.len();
-				scaler.draw(
+				scaler.draw_rounded(
 					&mut encoder,
 					&self.device,
 					&self.queue,
 					(&self.image_view, (self.image.width(), self.image.height())),
 					frame,
 					blit,
+					tile_rounding,
+				);
+			}
+			if overlays.is_none()
+				&& let Some(params) = rim_params
+			{
+				self.rim_pass.draw(
+					&mut encoder,
+					&self.queue,
+					&self.image_view,
+					(self.image.width(), self.image.height()),
+					params,
 				);
 			}
 			self.queue.submit([encoder.finish()]);
@@ -818,7 +991,18 @@ impl Scanout {
 				let (gx, gy) = crate::scale::window_geometry_origin(surface);
 				let base = (rect.x.saturating_sub(gx), rect.y.saturating_sub(gy));
 				for sub in overlays {
-					self.paint_subsurface(scene, sub, base, Some(bounds));
+					self.paint_subsurface(scene, sub, base, Some(bounds), tile_rounding);
+				}
+				if let Some(params) = rim_params {
+					let mut encoder = self.device.create_command_encoder(&Default::default());
+					self.rim_pass.draw(
+						&mut encoder,
+						&self.queue,
+						&self.image_view,
+						(self.image.width(), self.image.height()),
+						params,
+					);
+					self.queue.submit([encoder.finish()]);
 				}
 			}
 		}
@@ -838,8 +1022,16 @@ impl Scanout {
 			self.paint_panels(scene, true, partial.then_some(dirty_rects.as_slice()));
 		}
 		if self.stats {
-			eprintln!("KMS tiles uploaded={uploads} app_upload_bytes={bytes}");
+			if rim_only {
+				eprintln!(
+					"KMS rim_only={} app_upload_bytes={bytes}",
+					dirty_rects.len()
+				);
+			} else {
+				eprintln!("KMS tiles uploaded={uploads} app_upload_bytes={bytes}");
+			}
 		}
+		true
 	}
 	fn scoped_panel_rects(&self, scene: &crate::outputs::Scene) -> Option<Vec<region::Region>> {
 		if scene.changed_panels.is_empty() {
@@ -916,32 +1108,59 @@ impl Scanout {
 				None
 			};
 			if let Some(damage_rects) = sub_rects {
-				let mut pushed = false;
-				for d in damage_rects {
-					let left = px(r.x.saturating_add(d.0)).max(bounds.x as i32) as u32;
-					let top = px(r.y.saturating_add(d.1)).max(bounds.y as i32) as u32;
-					let right = (px(r.x.saturating_add(d.0).saturating_add(d.2)).max(0) as u32)
-						.min(bounds.right);
-					let bottom = (px(r.y.saturating_add(d.1).saturating_add(d.3)).max(0) as u32)
-						.min(bounds.bottom);
-					if right > left && bottom > top {
-						rects.push(region::Region {
-							x: left,
-							y: top,
-							right,
-							bottom,
-						});
-						pushed = true;
-					}
-				}
-				if !pushed {
-					rects.push(bounds);
-				}
+				rects.extend(Self::damage_scoped_rects(
+					px(r.x),
+					px(r.y),
+					bounds,
+					damage_rects,
+				));
 			} else {
 				rects.push(bounds);
 			}
 		}
 		Some(rects)
+	}
+
+	/// Narrow a panel's output-pixel `bounds` by committed buffer-pixel damage
+	/// rects. `ox, oy` is the panel origin already converted to output pixels;
+	/// damage rects are buffer pixels and are added directly - they must not be
+	/// multiplied by the scale again. Returns one rect per damage clip,
+	/// falling back to `bounds` when no damage rect survives clipping.
+	fn damage_scoped_rects(
+		ox: i32,
+		oy: i32,
+		bounds: region::Region,
+		damage: &[crate::damage::Rect],
+	) -> Vec<region::Region> {
+		let mut rects = Vec::with_capacity(damage.len());
+		let mut pushed = false;
+		for d in damage {
+			let left = ox.saturating_add(d.0).max(bounds.x as i32) as u32;
+			let top = oy.saturating_add(d.1).max(bounds.y as i32) as u32;
+			let right = ox
+				.saturating_add(d.0)
+				.saturating_add(d.2)
+				.max(0)
+				.min(bounds.right as i32) as u32;
+			let bottom = oy
+				.saturating_add(d.1)
+				.saturating_add(d.3)
+				.max(0)
+				.min(bounds.bottom as i32) as u32;
+			if right > left && bottom > top {
+				rects.push(region::Region {
+					x: left,
+					y: top,
+					right,
+					bottom,
+				});
+				pushed = true;
+			}
+		}
+		if !pushed {
+			rects.push(bounds);
+		}
+		rects
 	}
 	fn repaint_panels_only(
 		&mut self,
@@ -1135,7 +1354,7 @@ impl Scanout {
 			self.queue.submit([encoder.finish()]);
 			// Composite child subsurfaces (e.g. Meniscus/GPUI overlay layer) above the panel base.
 			for sub in &panel.subsurfaces {
-				self.paint_subsurface(scene, sub, (panel.rect.x, panel.rect.y), None);
+				self.paint_subsurface(scene, sub, (panel.rect.x, panel.rect.y), None, None);
 			}
 			// Popups draw right after their panel. They are not clipped to it.
 			for popup in crate::layers::popups::placed(panel.surface(), &panel.popups, (0, 0))
@@ -1152,6 +1371,7 @@ impl Scanout {
 		sub: &crate::layers::Subsurface,
 		base: (i32, i32),
 		tile: Option<region::Region>,
+		rounding: Option<(region::Region, f32)>,
 	) {
 		let px = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
 		let scaler = self
@@ -1234,13 +1454,15 @@ impl Scanout {
 				.dmabufs
 				.get_or_import(&self.device, direct, |v| scaler.bind_view(&self.device, v))
 			{
-				scaler.paint(
+				scaler.paint_rounded(
 					&mut encoder,
 					&self.queue,
 					&self.image_view,
 					(self.image.width(), self.image.height()),
 					group,
 					blit,
+					None,
+					rounding,
 				);
 				if self.stats {
 					eprintln!("KMS subsurface dmabuf_import=1 {w}x{h} upload_bytes=0");
@@ -1256,13 +1478,15 @@ impl Scanout {
 				self.panels
 					.texture(source, scaler, &self.device, &self.queue, self.stats)
 			{
-				scaler.paint(
+				scaler.paint_rounded(
 					&mut encoder,
 					&self.queue,
 					&self.image_view,
 					(self.image.width(), self.image.height()),
 					&group,
 					blit,
+					None,
+					rounding,
 				);
 			}
 		}
@@ -1409,5 +1633,54 @@ fn test_scanout_repaint_panels_only_restores_lower_pixels() -> Result<()> {
 	output.render(None, None, &mut pixels, 16, None, false)?;
 	assert_eq!(&pixels[..20], &[0, 0, 0, 255].repeat(5));
 	assert_eq!(&pixels[20..], &wallpaper.2[20..]);
+	Ok(())
+}
+
+#[test]
+fn test_damage_scoped_rects_fractional_scale() {
+	// Panel at logical (3, 2) with size 60x40 at 5/3x scale:
+	// origin -> output pixels (5, 3), extent -> (105, 70).
+	let bounds = region::Region {
+		x: 5,
+		y: 3,
+		right: 105,
+		bottom: 70,
+	};
+	// Buffer-pixel damage rect added directly to the output-pixel origin.
+	let damage = [crate::damage::Rect(2, 3, 10, 8)];
+	let rects = Scanout::damage_scoped_rects(5, 3, bounds, &damage);
+	assert_eq!(
+		rects,
+		[region::Region {
+			x: 7,
+			y: 6,
+			right: 17,
+			bottom: 14
+		}]
+	);
+
+	// Damage beyond the panel edges is clamped to bounds.
+	let damage = [crate::damage::Rect(100, 100, 10, 10)];
+	let rects = Scanout::damage_scoped_rects(5, 3, bounds, &damage);
+	assert_eq!(rects, [bounds]);
+
+	// Empty damage falls back to the full panel bounds.
+	let rects = Scanout::damage_scoped_rects(5, 3, bounds, &[]);
+	assert_eq!(rects, [bounds]);
+}
+
+#[test]
+fn test_scanout_repaint_rim_only_rejects_unreusable_scene() -> Result<()> {
+	use smithay::reexports::wayland_server::Display;
+
+	let Ok(mut output) = Scanout::new(4, 2) else {
+		return Ok(());
+	};
+	let display = Display::<crate::server::App>::new()?;
+	let mut scene = crate::outputs::Scene::new(&display.handle(), "test");
+	let children = crate::layers::WindowChildren::default();
+	assert!(!output.repaint_rim_only(&scene, &mut [], &children));
+	scene.floating = true;
+	assert!(!output.repaint_rim_only(&scene, &mut [], &children));
 	Ok(())
 }

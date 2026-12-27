@@ -288,6 +288,11 @@ pub struct App {
 	pub pending_color_info: Vec<crate::color::protocol::PendingImageInfo>,
 	pub cursor: smithay::input::pointer::CursorImageStatus,
 	pub light: crate::material::Light,
+	rim_active: Vec<WlSurface>,
+	pub material_profiles: std::collections::HashMap<
+		smithay::reexports::wayland_server::backend::ClientId,
+		crate::material::ProfileTable,
+	>,
 	shortcuts: crate::shortcuts::Shortcuts,
 	pub captured: Option<WlSurface>,
 	pub(crate) constraint_focus_dirty: bool,
@@ -361,6 +366,8 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 			focus: Default::default(),
 			cursor: smithay::input::pointer::CursorImageStatus::default_named(),
 			light: Default::default(),
+			rim_active: Vec::new(),
+			material_profiles: Default::default(),
 			floating: Default::default(),
 			stacked: std::env::var("RCOMP_LAYOUT").as_deref() == Ok("stack"),
 			fullscreen: Vec::new(),
@@ -498,7 +505,10 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for App {
 		token_data: smithay::wayland::xdg_activation::XdgActivationTokenData,
 		surface: WlSurface,
 	) {
-		if token_data.timestamp.elapsed().as_secs() < 10 {
+		if allow_activation(
+			token_data.serial.is_some(),
+			token_data.timestamp.elapsed().as_secs(),
+		) {
 			self.activate_window(surface);
 		}
 	}
@@ -514,12 +524,93 @@ delegate_shm!(App);
 delegate_seat!(App);
 delegate_data_device!(App);
 
+/// Choose the scene for a new toplevel: explicit parents keep parent
+/// placement (handled by the caller), fullscreen requests keep the
+/// fallback, otherwise prefer the scene under the cursor.
+fn placement_target(
+	has_parent: bool,
+	requests_fullscreen: bool,
+	cursor_index: usize,
+	fallback: usize,
+) -> usize {
+	if has_parent || requests_fullscreen {
+		fallback
+	} else {
+		cursor_index
+	}
+}
+
+#[test]
+fn test_server_placement_target_prefers_cursor_unless_explicit() {
+	assert_eq!(placement_target(false, false, 1, 0), 1);
+	assert_eq!(placement_target(true, false, 1, 0), 0);
+	assert_eq!(placement_target(false, true, 1, 0), 0);
+	assert_eq!(placement_target(false, false, 0, 0), 0);
+}
+
 fn background_workspace(
 	parent: Option<crate::workspace::Id>,
 	fullscreen_owner: Option<crate::workspace::Id>,
 	requests_fullscreen: bool,
 ) -> Option<crate::workspace::Id> {
 	parent.or(fullscreen_owner.filter(|_| !requests_fullscreen))
+}
+
+/// Decide whether an xdg-activation token may steal focus.
+///
+/// A token only activates its surface when it carries a real user-initiated
+/// input serial and is still fresh (younger than 10 seconds). Tokens without a
+/// serial (background notification / self-activation) never steal focus or
+/// switch workspaces.
+fn allow_activation(has_serial: bool, age_secs: u64) -> bool {
+	has_serial && age_secs < 10
+}
+
+/// True when `(x, y)` lies within `reach` logical pixels of any edge of `rect`
+/// (either inside or outside), so static windows only redraw their rim glint
+/// while the cursor actually moves inside the border band.
+fn pointer_near_border(x: f64, y: f64, rect: crate::tiling::Rect, reach: f64) -> bool {
+	let left = f64::from(rect.x);
+	let top = f64::from(rect.y);
+	let right = left + f64::from(rect.w);
+	let bottom = top + f64::from(rect.h);
+	if x < left - reach || x > right + reach || y < top - reach || y > bottom + reach {
+		return false;
+	}
+	let inside = x >= left && x <= right && y >= top && y <= bottom;
+	if !inside {
+		return true;
+	}
+	let edge_dist = (x - left).min(right - x).min(y - top).min(bottom - y);
+	edge_dist <= reach
+}
+
+#[test]
+fn test_server_pointer_near_border_checks_perimeter_band() {
+	let rect = crate::tiling::Rect {
+		x: 100,
+		y: 100,
+		w: 600,
+		h: 500,
+	};
+	// Deep inside center: skip redraw.
+	assert!(!pointer_near_border(400.0, 350.0, rect, 140.0));
+	// Just inside left edge: redraw.
+	assert!(pointer_near_border(150.0, 350.0, rect, 140.0));
+	// Just outside top edge: redraw.
+	assert!(pointer_near_border(400.0, 40.0, rect, 140.0));
+	// Far outside: skip redraw.
+	assert!(!pointer_near_border(400.0, -200.0, rect, 140.0));
+}
+
+#[test]
+fn test_server_allow_activation_requires_serial_and_fresh_token() {
+	assert!(!allow_activation(false, 0));
+	assert!(!allow_activation(false, 5));
+	assert!(!allow_activation(true, 10));
+	assert!(!allow_activation(true, 11));
+	assert!(allow_activation(true, 0));
+	assert!(allow_activation(true, 9));
 }
 
 #[test]
@@ -603,6 +694,14 @@ impl App {
 			.as_ref()
 			.and_then(|p| self.parked.iter().find(|w| w.surface == *p));
 		let fullscreen = self.fullscreen.contains(surface);
+		if !fullscreen && parent.is_none() {
+			let cursor_index = self
+				.scenes
+				.iter()
+				.position(|s| s.output == self.at_x(self.pointer_position().0).output)
+				.unwrap_or(fallback);
+			return placement_target(false, false, cursor_index, fallback);
+		}
 		let owner = self.scenes[fallback]
 			.fullscreen
 			.then(|| self.strip.at(fallback));
@@ -690,11 +789,21 @@ impl App {
 						(d.width, d.height)
 					})
 					.ok();
-					self.floating.remember(
+					let work = self.scenes[i].work_area();
+					let pos = self.pointer_position();
+					let cursor = (
+						(pos.0
+							- f64::from(self.scenes[i].output.current_location().x)
+							- f64::from(work.x))
+						.round() as i32,
+						(pos.1 - f64::from(work.y)).round() as i32,
+					);
+					self.floating.remember_at_cursor(
 						surface,
 						self.scenes[i].tiles.len(),
-						self.scenes[i].size,
+						(work.w, work.h),
 						size,
+						Some(cursor),
 					);
 				}
 				self.configure_windows();
@@ -939,12 +1048,14 @@ impl App {
 		{
 			self.follow_window(&Self::input_root(surface));
 		}
+		let prev_location = p.current_location();
 		let location = position
 			.map(Into::into)
 			.unwrap_or_else(|| p.current_location());
 		// Route through Smithay after motion updates the effective grab focus.
 		let relative = delta.filter(|_| !self.is_locked() && follow);
 		let relative_focus = relative.as_ref().and_then(|_| focus.clone());
+		let focus_origin = focus.as_ref().map(|(s, o)| (s.clone(), *o));
 		p.motion(
 			self,
 			focus,
@@ -970,7 +1081,53 @@ impl App {
 		{
 			self.activate_constraint(&p, s);
 		}
-		self.light.publish(recipient, location.x, location.y);
+		let local = recipient.as_ref().and_then(|target| {
+			focus_origin.as_ref().and_then(|(s, origin)| {
+				(s == target).then_some((location.x - origin.x, location.y - origin.y))
+			})
+		});
+		self.light.publish(recipient, location.x, location.y, local);
+		if self.standalone
+			&& !self.is_locked()
+			&& position.is_some()
+			&& (location.x != prev_location.x || location.y != prev_location.y)
+		{
+			let ox = f64::from(self.at_x(location.x).output.current_location().x);
+			let idx = self
+				.scenes
+				.iter()
+				.rposition(|s| s.enabled && location.x >= f64::from(s.output.current_location().x))
+				.unwrap_or(0);
+			let scene = &mut self.scenes[idx];
+			if !(scene.fullscreen && scene.tiles.len() == 1) {
+				let lx = location.x - ox;
+				let ly = location.y;
+				let reach = 140.0;
+				let hit: Vec<WlSurface> = scene
+					.tiles
+					.iter()
+					.filter(|(_, r)| pointer_near_border(lx, ly, *r, reach))
+					.map(|(s, _)| s.clone())
+					.collect();
+				// Redraw any tile that just exited the border band one final
+				// time so its last rim glint is erased cleanly instead of stuck.
+				let prev = std::mem::replace(&mut self.rim_active, hit.clone());
+				let exiting: Vec<WlSurface> =
+					prev.into_iter().filter(|s| !hit.contains(s)).collect();
+				if !hit.is_empty() || !exiting.is_empty() {
+					let scene = &mut self.scenes[idx];
+					// Only mark `rim_dirty` — never `scene.dirty` / `invalidate()` —
+					// so moving the cursor near a border never forces a full-output
+					// repaint or wakes up rshell with frame callbacks.
+					scene.rim_dirty = true;
+					for surface in hit.into_iter().chain(exiting) {
+						if !scene.rim_tiles.contains(&surface) {
+							scene.rim_tiles.push(surface);
+						}
+					}
+				}
+			}
+		}
 		self.sync_cursor_capture_at(Some((location.x, location.y)));
 	}
 	pub fn pointer_position(&self) -> (f64, f64) {
