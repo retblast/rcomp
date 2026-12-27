@@ -522,6 +522,30 @@ delegate_shm!(App);
 delegate_seat!(App);
 delegate_data_device!(App);
 
+/// Choose the scene for a new toplevel: explicit parents keep parent
+/// placement (handled by the caller), fullscreen requests keep the
+/// fallback, otherwise prefer the scene under the cursor.
+fn placement_target(
+	has_parent: bool,
+	requests_fullscreen: bool,
+	cursor_index: usize,
+	fallback: usize,
+) -> usize {
+	if has_parent || requests_fullscreen {
+		fallback
+	} else {
+		cursor_index
+	}
+}
+
+#[test]
+fn test_server_placement_target_prefers_cursor_unless_explicit() {
+	assert_eq!(placement_target(false, false, 1, 0), 1);
+	assert_eq!(placement_target(true, false, 1, 0), 0);
+	assert_eq!(placement_target(false, true, 1, 0), 0);
+	assert_eq!(placement_target(false, false, 0, 0), 0);
+}
+
 fn background_workspace(
 	parent: Option<crate::workspace::Id>,
 	fullscreen_owner: Option<crate::workspace::Id>,
@@ -631,6 +655,14 @@ impl App {
 			.as_ref()
 			.and_then(|p| self.parked.iter().find(|w| w.surface == *p));
 		let fullscreen = self.fullscreen.contains(surface);
+		if !fullscreen && parent.is_none() {
+			let cursor_index = self
+				.scenes
+				.iter()
+				.position(|s| s.output == self.at_x(self.pointer_position().0).output)
+				.unwrap_or(fallback);
+			return placement_target(false, false, cursor_index, fallback);
+		}
 		let owner = self.scenes[fallback]
 			.fullscreen
 			.then(|| self.strip.at(fallback));
@@ -718,11 +750,21 @@ impl App {
 						(d.width, d.height)
 					})
 					.ok();
-					self.floating.remember(
+					let work = self.scenes[i].work_area();
+					let pos = self.pointer_position();
+					let cursor = (
+						(pos.0
+							- f64::from(self.scenes[i].output.current_location().x)
+							- f64::from(work.x))
+						.round() as i32,
+						(pos.1 - f64::from(work.y)).round() as i32,
+					);
+					self.floating.remember_at_cursor(
 						surface,
 						self.scenes[i].tiles.len(),
-						self.scenes[i].size,
+						(work.w, work.h),
 						size,
+						Some(cursor),
 					);
 				}
 				self.configure_windows();
