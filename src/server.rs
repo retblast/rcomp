@@ -288,6 +288,7 @@ pub struct App {
 	pub pending_color_info: Vec<crate::color::protocol::PendingImageInfo>,
 	pub cursor: smithay::input::pointer::CursorImageStatus,
 	pub light: crate::material::Light,
+	rim_active: Vec<WlSurface>,
 	pub material_profiles: std::collections::HashMap<
 		smithay::reexports::wayland_server::backend::ClientId,
 		crate::material::ProfileTable,
@@ -365,6 +366,7 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 			focus: Default::default(),
 			cursor: smithay::input::pointer::CursorImageStatus::default_named(),
 			light: Default::default(),
+			rim_active: Vec::new(),
 			material_profiles: Default::default(),
 			floating: Default::default(),
 			stacked: std::env::var("RCOMP_LAYOUT").as_deref() == Ok("stack"),
@@ -1107,11 +1109,17 @@ impl App {
 					.filter(|(_, r)| pointer_near_border(lx, ly, *r, reach))
 					.map(|(s, _)| s.clone())
 					.collect();
-				if !hit.is_empty() {
+				// Redraw any tile that just exited the border band one final
+				// time so its last rim glint is erased cleanly instead of stuck.
+				let prev = std::mem::replace(&mut self.rim_active, hit.clone());
+				let mut dirty_list = hit.clone();
+				dirty_list.extend(prev.into_iter().filter(|s| !hit.contains(s)));
+				if !dirty_list.is_empty() {
+					let scene = &mut self.scenes[idx];
 					if scene.floating {
 						scene.invalidate();
 					} else {
-						for s in hit {
+						for s in dirty_list {
 							scene.damage_surface(&s);
 						}
 					}
