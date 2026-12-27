@@ -78,8 +78,8 @@ in
     terminalPackage = lib.mkPackageOption pkgs "rterm" { };
     enablePolkitAgent = lib.mkOption {
       type = lib.types.bool;
-      default = true;
-      description = "Start a graphical polkit agent with RComp. Disable this if the session provides another agent.";
+      default = false;
+      description = "Start a fallback graphical polkit agent with RComp. Disabled by default because RShell provides the session agent; enable this if the session shell does not register one.";
     };
     idleLockSeconds = lib.mkOption {
       type = lib.types.ints.positive;
