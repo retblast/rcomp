@@ -11,30 +11,32 @@ use smithay::reexports::wayland_server::{
 use std::hash::{Hash, Hasher};
 use wgpu::*;
 
+const OPTICS_SLOT_BYTES: usize = 256;
+const OPTICS_SLOTS: usize = 64;
+
 pub(super) struct Pyramid {
 	start: RenderPipeline,
 	down: RenderPipeline,
 	up: RenderPipeline,
 	finish: RenderPipeline,
+	finish_layout: BindGroupLayout,
 	sampler: Sampler,
-	optics: [Buffer; 2],
-	last_optics: [Option<[u8; 48]>; 2],
-	slot: usize,
+	optics: Buffer,
 	scratch: Option<Scratch>,
 }
 struct Scratch {
 	extent: [u32; 2],
 	views: [TextureView; 3],
 	sources: [BindGroup; 3],
-	finishes: [BindGroup; 2],
+	finish: BindGroup,
 }
 impl Pyramid {
 	fn new(device: &Device, output: &Texture) -> Self {
 		let shader = device.create_shader_module(include_wgsl!("kawase.wgsl"));
-		let pipeline = |entry, format: TextureFormat| {
+		let pipeline = |entry, format: TextureFormat, layout: Option<&PipelineLayout>| {
 			device.create_render_pipeline(&RenderPipelineDescriptor {
 				label: Some("Meniscus backdrop"),
-				layout: None,
+				layout,
 				vertex: VertexState {
 					module: &shader,
 					entry_point: Some("vertex"),
@@ -59,33 +61,66 @@ impl Pyramid {
 				cache: None,
 			})
 		};
+		let finish_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+			label: Some("Backdrop finish layout"),
+			entries: &[
+				BindGroupLayoutEntry {
+					binding: 0,
+					visibility: ShaderStages::FRAGMENT,
+					ty: BindingType::Texture {
+						sample_type: TextureSampleType::Float { filterable: true },
+						view_dimension: TextureViewDimension::D2,
+						multisampled: false,
+					},
+					count: None,
+				},
+				BindGroupLayoutEntry {
+					binding: 1,
+					visibility: ShaderStages::FRAGMENT,
+					ty: BindingType::Sampler(SamplerBindingType::Filtering),
+					count: None,
+				},
+				BindGroupLayoutEntry {
+					binding: 2,
+					visibility: ShaderStages::FRAGMENT,
+					ty: BindingType::Buffer {
+						ty: BufferBindingType::Uniform,
+						has_dynamic_offset: true,
+						min_binding_size: std::num::NonZeroU64::new(48),
+					},
+					count: None,
+				},
+			],
+		});
+		let finish_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+			label: Some("Backdrop finish pipeline layout"),
+			bind_group_layouts: &[Some(&finish_layout)],
+			immediate_size: 0,
+		});
 		let intermediate = TextureFormat::Rgba16Float;
-		let start = pipeline("start", intermediate);
-		let down = pipeline("down", intermediate);
-		let up = pipeline("up", intermediate);
-		let finish = pipeline("finish", output.format());
+		let start = pipeline("start", intermediate, None);
+		let down = pipeline("down", intermediate, None);
+		let up = pipeline("up", intermediate, None);
+		let finish = pipeline("finish", output.format(), Some(&finish_pipeline_layout));
 		let sampler = device.create_sampler(&SamplerDescriptor {
 			mag_filter: FilterMode::Linear,
 			min_filter: FilterMode::Linear,
 			..Default::default()
 		});
-		let optics = [0, 1].map(|_| {
-			device.create_buffer(&BufferDescriptor {
-				label: Some("Meniscus optics"),
-				size: (std::mem::size_of::<f32>() * 12) as u64,
-				usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-				mapped_at_creation: false,
-			})
+		let optics = device.create_buffer(&BufferDescriptor {
+			label: Some("Meniscus optics ring"),
+			size: (OPTICS_SLOT_BYTES * OPTICS_SLOTS) as u64,
+			usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+			mapped_at_creation: false,
 		});
 		Self {
 			start,
 			down,
 			up,
 			finish,
+			finish_layout,
 			sampler,
 			optics,
-			last_optics: [None, None],
-			slot: 0,
 			scratch: None,
 		}
 	}
@@ -129,35 +164,36 @@ impl Pyramid {
 		let views = [output.create_view(&Default::default()), level(2), level(4)];
 		let bind = |pipeline, index: usize| self.bind(device, pipeline, &views[index]);
 		let sources = [bind(&self.start, 0), bind(&self.down, 1), bind(&self.up, 2)];
-		// One finish bind group per optics buffer. Ping-ponging buffers
-		// keeps each recorded finish bound to its own optics even when
-		// every queue write lands before the encoder is submitted.
-		let finishes: [BindGroup; 2] = std::array::from_fn(|i| {
-			let optics = &self.optics[i];
-			device.create_bind_group(&BindGroupDescriptor {
-				label: Some("Backdrop finish"),
-				layout: &self.finish.get_bind_group_layout(0),
-				entries: &[
-					BindGroupEntry {
-						binding: 0,
-						resource: BindingResource::TextureView(&views[1]),
-					},
-					BindGroupEntry {
-						binding: 1,
-						resource: BindingResource::Sampler(sampler),
-					},
-					BindGroupEntry {
-						binding: 2,
-						resource: optics.as_entire_binding(),
-					},
-				],
-			})
+		// One finish bind group backed by a 64-slot dynamic-offset optics
+		// buffer so all regions in a cluster draw in a single render pass
+		// with their own isolated uniforms.
+		let finish = device.create_bind_group(&BindGroupDescriptor {
+			label: Some("Backdrop finish"),
+			layout: &self.finish_layout,
+			entries: &[
+				BindGroupEntry {
+					binding: 0,
+					resource: BindingResource::TextureView(&views[1]),
+				},
+				BindGroupEntry {
+					binding: 1,
+					resource: BindingResource::Sampler(sampler),
+				},
+				BindGroupEntry {
+					binding: 2,
+					resource: BindingResource::Buffer(BufferBinding {
+						buffer: &self.optics,
+						offset: 0,
+						size: std::num::NonZeroU64::new(48),
+					}),
+				},
+			],
 		});
 		Scratch {
 			extent,
 			views,
 			sources,
-			finishes,
+			finish,
 		}
 	}
 }
@@ -457,6 +493,7 @@ impl Scanout {
 			return;
 		}
 		let mut blur_passes: usize = 0;
+		let mut optics_cursor: usize = 0;
 		let region_count = prepared.len();
 		let mut groups: Vec<(bool, Vec<Prepared>)> = Vec::new();
 		for item in prepared {
@@ -555,13 +592,23 @@ impl Scanout {
 				}
 				let mut ordered = cluster;
 				ordered.sort_by_key(|m| m.index);
-				for member in &ordered {
-					let slot = pyramid.slot;
-					let bytes = optics_bytes(member.params);
-					if pyramid.last_optics[slot] != Some(bytes) {
-						self.queue.write_buffer(&pyramid.optics[slot], 0, &bytes);
-						pyramid.last_optics[slot] = Some(bytes);
+				for chunk in ordered.chunks(OPTICS_SLOTS) {
+					if optics_cursor + chunk.len() > OPTICS_SLOTS {
+						optics_cursor = 0;
 					}
+					let base_slot = optics_cursor;
+					optics_cursor += chunk.len();
+					let mut packed = vec![0u8; chunk.len() * OPTICS_SLOT_BYTES];
+					for (slot, member) in chunk.iter().enumerate() {
+						let bytes = optics_bytes(member.params);
+						let start = slot * OPTICS_SLOT_BYTES;
+						packed[start..start + bytes.len()].copy_from_slice(&bytes);
+					}
+					self.queue.write_buffer(
+						&pyramid.optics,
+						(base_slot * OPTICS_SLOT_BYTES) as u64,
+						&packed,
+					);
 					let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
 						color_attachments: &[Some(RenderPassColorAttachment {
 							view: &scratch.views[0],
@@ -575,19 +622,30 @@ impl Scanout {
 						..Default::default()
 					});
 					pass.set_pipeline(&pyramid.finish);
-					pass.set_bind_group(0, &scratch.finishes[slot], &[]);
-					pass.set_scissor_rect(
-						member.l,
-						member.t,
-						member.r - member.l,
-						member.b - member.t,
-					);
-					pass.draw(0..3, origin..origin + 1);
+					for (slot, member) in chunk.iter().enumerate() {
+						pass.set_bind_group(
+							0,
+							&scratch.finish,
+							&[((base_slot + slot) * OPTICS_SLOT_BYTES) as u32],
+						);
+						pass.set_scissor_rect(
+							member.l,
+							member.t,
+							member.r - member.l,
+							member.b - member.t,
+						);
+						pass.draw(0..3, origin..origin + 1);
+					}
 					blur_passes += 1;
-					pyramid.slot = 1 - slot;
 					if let Some(surface) = &surface {
-						self.backdrop_cache
-							.store(surface.clone(), member.rect, scale, member.hash);
+						for member in chunk {
+							self.backdrop_cache.store(
+								surface.clone(),
+								member.rect,
+								scale,
+								member.hash,
+							);
+						}
 					}
 				}
 			}
