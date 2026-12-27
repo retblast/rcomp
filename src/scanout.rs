@@ -43,6 +43,7 @@ pub struct Scanout {
 	preferences: meniscus_core::theme::Preferences,
 	cursor_light: Option<(f64, f64)>,
 	history: region::History,
+	backdrop_cache: kawase::BackdropCache,
 	lower: Option<LowerLayer>,
 	tile_images: Vec<Option<region::Region>>,
 	clear: Option<blit::Clear>,
@@ -128,6 +129,7 @@ impl Scanout {
 			preferences: Default::default(),
 			cursor_light: None,
 			history: Default::default(),
+			backdrop_cache: Default::default(),
 			lower: None,
 			tile_images: Vec::new(),
 			clear: None,
@@ -762,12 +764,16 @@ impl Scanout {
 				dirty_rects.push(dirty);
 			}
 			if has_backdrop {
+				// `partial` means this tile's image (and its backdrop) is
+				// retained in the output, so an unchanged cached blur can be
+				// skipped instead of re-running the Kawase passes.
 				self.backdrop(
 					&mut encoder,
 					surface,
 					blit,
 					scene.scale.factor(),
 					!scene.floating,
+					(partial, None),
 				);
 			}
 			let scaler = self
@@ -1003,12 +1009,14 @@ impl Scanout {
 				(px(r.y + r.h) - px(r.y)) as u32,
 			];
 			let mut encoder = self.device.create_command_encoder(&Default::default());
+			// Panels are repainted every frame; never reuse a cached blur.
 			self.backdrop(
 				&mut encoder,
 				panel.surface(),
 				blit,
 				scene.scale.factor(),
 				false,
+				(false, None),
 			);
 			let scaler = self
 				.overlay
@@ -1134,12 +1142,14 @@ impl Scanout {
 		let mut encoder = self.device.create_command_encoder(&Default::default());
 		// A window-wide overlay hint would blur the terminal text already drawn.
 		if tile.is_none() {
+			// Subsurfaces are transient; never reuse a cached blur.
 			self.backdrop(
 				&mut encoder,
 				&sub.surface,
 				blit,
 				scene.scale.factor(),
 				false,
+				(false, None),
 			);
 		}
 		let scaler = self
@@ -1219,7 +1229,15 @@ impl Scanout {
 			});
 		blit.origin = [px(base.0 + popup.origin.0), px(base.1 + popup.origin.1)];
 		let mut encoder = self.device.create_command_encoder(&Default::default());
-		self.backdrop(&mut encoder, surface, blit, scene.scale.factor(), false);
+		// Popups are transient; never reuse a cached blur.
+		self.backdrop(
+			&mut encoder,
+			surface,
+			blit,
+			scene.scale.factor(),
+			false,
+			(false, None),
+		);
 		let scaler = self
 			.overlay
 			.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
