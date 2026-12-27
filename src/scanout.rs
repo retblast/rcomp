@@ -787,11 +787,7 @@ impl Scanout {
 					(false, None),
 				);
 			}
-			let is_fullscreen = scene.tiles.len() == 1
-				&& bounds.x == 0
-				&& bounds.y == 0
-				&& bounds.right == self.image.width()
-				&& bounds.bottom == self.image.height();
+			let is_fullscreen = scene.fullscreen && scene.tiles.len() == 1;
 			if !is_fullscreen
 				&& let Some((profile, radius)) = crate::material::window_shadow(surface)
 			{
@@ -861,28 +857,25 @@ impl Scanout {
 					tile_rounding,
 				);
 			}
-			self.queue.submit([encoder.finish()]);
-			if let Some(overlays) = overlays {
-				let (gx, gy) = crate::scale::window_geometry_origin(surface);
-				let base = (rect.x.saturating_sub(gx), rect.y.saturating_sub(gy));
-				for sub in overlays {
-					self.paint_subsurface(scene, sub, base, Some(bounds), tile_rounding);
-				}
-			}
-			if !is_fullscreen
-				&& let Some(params) = rim::Params::from_tokens(
-					&meniscus_core::theme::Meniscus::default(),
-					[
-						bounds.x as i32,
-						bounds.y as i32,
-						bounds.right as i32,
-						bounds.bottom as i32,
-					],
-					scene.scale.factor(),
-					self.cursor_light,
-					self.preferences,
-				) {
-				let mut encoder = self.device.create_command_encoder(&Default::default());
+			let rim_params = (!is_fullscreen)
+				.then(|| {
+					rim::Params::from_tokens(
+						&meniscus_core::theme::Meniscus::default(),
+						[
+							bounds.x as i32,
+							bounds.y as i32,
+							bounds.right as i32,
+							bounds.bottom as i32,
+						],
+						scene.scale.factor(),
+						self.cursor_light,
+						self.preferences,
+					)
+				})
+				.flatten();
+			if overlays.is_none()
+				&& let Some(params) = rim_params
+			{
 				self.rim_pass.draw(
 					&mut encoder,
 					&self.queue,
@@ -890,7 +883,25 @@ impl Scanout {
 					(self.image.width(), self.image.height()),
 					params,
 				);
-				self.queue.submit([encoder.finish()]);
+			}
+			self.queue.submit([encoder.finish()]);
+			if let Some(overlays) = overlays {
+				let (gx, gy) = crate::scale::window_geometry_origin(surface);
+				let base = (rect.x.saturating_sub(gx), rect.y.saturating_sub(gy));
+				for sub in overlays {
+					self.paint_subsurface(scene, sub, base, Some(bounds), tile_rounding);
+				}
+				if let Some(params) = rim_params {
+					let mut encoder = self.device.create_command_encoder(&Default::default());
+					self.rim_pass.draw(
+						&mut encoder,
+						&self.queue,
+						&self.image_view,
+						(self.image.width(), self.image.height()),
+						params,
+					);
+					self.queue.submit([encoder.finish()]);
+				}
 			}
 		}
 		self.paint_window_popups(scene, children);
