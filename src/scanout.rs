@@ -767,16 +767,16 @@ impl Scanout {
 				dirty_rects.push(dirty);
 			}
 			if has_backdrop {
-				// `partial` means this tile's image (and its backdrop) is
-				// retained in the output, so an unchanged cached blur can be
-				// skipped instead of re-running the Kawase passes.
+				// `restore_tile` above overwrote the tile area with the clean
+				// lower layer, so the previous blur is no longer on `image`.
+				// Always re-run the backdrop pass instead of skipping via cache.
 				self.backdrop(
 					&mut encoder,
 					surface,
 					blit,
 					scene.scale.factor(),
 					!scene.floating,
-					(partial, None),
+					(false, None),
 				);
 			}
 			let scaler = self
