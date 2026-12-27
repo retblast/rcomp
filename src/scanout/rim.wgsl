@@ -60,14 +60,14 @@ fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let falloff = 1.0 - smoothstep(reach * 0.15, reach, light_len);
     let to_light = select(vec2f(0.0), light_delta / light_len, light_len > 1e-4);
     let normal = rounded_box_normal(rel, half_size, radius);
-    let spec = pow(max(dot(normal, to_light), 0.0), 6.0);
+    let spec = pow(abs(dot(normal, to_light)), 6.0);
     // Pure specular vanishes when the light sits on the border
     // (light_len ~= 0, to_light is zero) or just inside it (dot < 0).
     // Blend in a soft omnidirectional proximity glow that peaks on the
     // ring itself, so the border catches light smoothly from outside,
     // on the edge, and just inside. The directional accent stays on top.
-    let proximity = clamp(1.0 - light_len / (reach * 0.4), 0.0, 1.0);
-    let intensity = clamp(0.4 * proximity + spec, 0.0, 1.0);
+    let proximity = clamp(1.0 - light_len / (reach * 0.6), 0.0, 1.0);
+    let intensity = clamp(max(spec, 0.5 * proximity), 0.0, 1.0);
     let alpha = params.shape.z * ring * falloff * intensity;
     if alpha <= 0.001 {
         discard;

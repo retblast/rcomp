@@ -290,6 +290,10 @@ mod tests {
 			"rim shader needs proximity glow"
 		);
 		assert!(
+			shader.contains("abs(dot("),
+			"rim specular must be symmetric inside and outside the border"
+		);
+		assert!(
 			shader.contains("intensity"),
 			"rim shader needs blended intensity"
 		);
