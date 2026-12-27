@@ -824,6 +824,7 @@ impl Scanout {
 					},
 				);
 				if let Some(params) = params {
+					let params = params.with_cursor_light(self.cursor_light, scene.scale.factor());
 					self.shadow_pass.draw(
 						&mut encoder,
 						&self.queue,

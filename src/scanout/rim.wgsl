@@ -67,7 +67,7 @@ fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     // ring itself, so the border catches light smoothly from outside,
     // on the edge, and just inside. The directional accent stays on top.
     let proximity = clamp(1.0 - light_len / (reach * 0.6), 0.0, 1.0);
-    let intensity = clamp(max(spec, 0.5 * proximity), 0.0, 1.0);
+    let intensity = clamp(max(spec, 0.65 * proximity), 0.0, 1.0);
     let alpha = params.shape.z * ring * falloff * intensity;
     if alpha <= 0.001 {
         discard;

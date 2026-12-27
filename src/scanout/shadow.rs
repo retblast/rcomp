@@ -18,6 +18,7 @@ pub(super) struct Params {
 	pub color_rgb: [f32; 3],
 	pub opacity: f32,
 	pub radius: f32,
+	pub light: [f32; 4],
 }
 
 impl Params {
@@ -41,6 +42,7 @@ impl Params {
 				profile.unfocused_opacity
 			},
 			radius,
+			light: [0.0; 4],
 		}
 	}
 
@@ -73,10 +75,29 @@ impl Params {
 			],
 			opacity: if focused { opacity } else { opacity * 0.6 },
 			radius: tokens.radii.container * s,
+			light: [0.0; 4],
 		})
 	}
 
-	fn pack(self) -> [u8; 64] {
+	/// Attach the output-pixel cursor light so shadow alpha yields cleanly
+	/// where the rim glint shines.
+	pub(super) fn with_cursor_light(
+		mut self,
+		cursor_light: Option<(f64, f64)>,
+		scale: f64,
+	) -> Self {
+		if let Some((lx, ly)) = cursor_light {
+			self.light = [
+				(lx * scale) as f32,
+				(ly * scale) as f32,
+				280.0 * scale as f32,
+				1.0,
+			];
+		}
+		self
+	}
+
+	fn pack(self) -> [u8; 80] {
 		let values = [
 			self.rect[0],
 			self.rect[1],
@@ -94,8 +115,12 @@ impl Params {
 			0.0,
 			0.0,
 			0.0,
+			self.light[0],
+			self.light[1],
+			self.light[2],
+			self.light[3],
 		];
-		let mut out = [0u8; 64];
+		let mut out = [0u8; 80];
 		for (chunk, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
 			chunk.copy_from_slice(&v.to_le_bytes());
 		}
@@ -146,7 +171,7 @@ impl ShadowPass {
 		});
 		let uniform = device.create_buffer(&BufferDescriptor {
 			label: Some("Window shadow uniform"),
-			size: 64,
+			size: 80,
 			usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
 			mapped_at_creation: false,
 		});
@@ -296,7 +321,7 @@ mod tests {
 		assert_eq!(focused.opacity, 0.45);
 		assert!(focused.scissor((1920, 1080)).is_some());
 		let packed = focused.pack();
-		assert_eq!(packed.len(), 64);
+		assert_eq!(packed.len(), 80);
 
 		let unfocused = Params::from_profile(&profile, [100, 100, 500, 400], 1.0, false, 8.0);
 		assert_eq!(unfocused.opacity, 0.2);

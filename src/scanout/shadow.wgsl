@@ -7,6 +7,8 @@ struct ShadowUniform {
     color: vec4f,
     // corner_radius_px, reserved x3.
     extra: vec4f,
+    // cursor_light_x, cursor_light_y, reach_px, active (1.0 or 0.0).
+    light: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> params: ShadowUniform;
@@ -42,7 +44,14 @@ fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let unshifted_dist = rounded_box_sdf(pos.xy - unshifted_center, unshifted_half, corner_radius);
     let contact_tight = max(2.0, sigma * 0.5);
     let contact_alpha = params.color.a * (1.0 - smoothstep(0.0, contact_tight, unshifted_dist));
-    let alpha = max(shifted_alpha, contact_alpha);
+    var alpha = max(shifted_alpha, contact_alpha);
+    if params.light.w > 0.5 {
+        let reach = max(params.light.z, 1.0);
+        let light_len = length(params.light.xy - pos.xy);
+        let glow = (1.0 - smoothstep(0.0, reach * 0.45, light_len))
+            * (1.0 - smoothstep(0.0, 24.0, abs(unshifted_dist)));
+        alpha *= 1.0 - glow * 0.85;
+    }
     if alpha <= 0.001 {
         discard;
     }

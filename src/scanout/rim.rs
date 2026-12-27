@@ -62,9 +62,9 @@ impl Params {
 		}
 		let rim = tokens.glass.rim.light;
 		// The compositor-side rim is a specular accent, not a fill: cap the
-		// peak opacity so it stays subtle next to kawase.wgsl's ~0.14 default
-		// glare and does not wash out dark windows.
-		let opacity = (f32::from(rim.alpha) / 255.0).min(0.25);
+		// peak opacity so it reads clearly on dark and light windows without
+		// washing out the edge.
+		let opacity = (f32::from(rim.alpha) / 255.0).min(0.55);
 		if opacity <= 0.001 {
 			return None;
 		}
@@ -317,7 +317,7 @@ mod tests {
 			panic!("expected rim params when cursor is inside rect");
 		};
 		assert!(
-			params.opacity <= 0.25,
+			params.opacity <= 0.55,
 			"rim peak opacity must stay subtle: {}",
 			params.opacity
 		);
