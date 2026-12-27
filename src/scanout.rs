@@ -126,7 +126,10 @@ impl Scanout {
 			color_bpc: 8,
 			color_dither: crate::color::DitherMode::None,
 			last_apply_color: false,
-			preferences: Default::default(),
+			preferences: meniscus_core::theme::Preferences {
+				compositor_blur: meniscus_core::theme::BlurCapability::Supported,
+				..Default::default()
+			},
 			cursor_light: None,
 			history: Default::default(),
 			backdrop_cache: Default::default(),
