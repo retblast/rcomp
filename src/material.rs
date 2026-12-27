@@ -241,6 +241,15 @@ impl Dispatch<Manager, ()> for App {
 	}
 }
 
+/// Returns true when the surface currently has committed material hint regions.
+pub fn has_hint(surface: &WlSurface) -> bool {
+	with_states(surface, |s| {
+		let mut state = s.cached_state.get::<Hint>();
+		let current = state.current();
+		current.material.is_some() || !current.regions.is_empty()
+	})
+}
+
 /// Resolve all pending hint regions into output-pixel placements, bottom-to-top.
 ///
 /// Returns empty when the surface is opaque or blur is disabled by

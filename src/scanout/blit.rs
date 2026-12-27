@@ -157,6 +157,22 @@ impl Scaler {
 		group: &BindGroup,
 		blit: Blit,
 	) {
+		self.paint_clipped(encoder, queue, target_view, target_size, group, blit, None);
+	}
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "keeps paint_clipped allocation-free alongside paint"
+	)]
+	pub(super) fn paint_clipped(
+		&self,
+		encoder: &mut CommandEncoder,
+		queue: &Queue,
+		target_view: &TextureView,
+		target_size: (u32, u32),
+		group: &BindGroup,
+		blit: Blit,
+		clip_rect: Option<super::region::Region>,
+	) {
 		let [x, y, width, height] = blit.src;
 		let [dw, dh] = blit.dst;
 		let [left, top] = blit.origin.map(i64::from);
@@ -171,6 +187,19 @@ impl Scaler {
 		]
 		.map(f32::to_ne_bytes);
 		queue.write_buffer(&self.uniform, 0, values.as_flattened());
+		let mut x0 = left.max(0);
+		let mut y0 = top.max(0);
+		let mut x1 = (left + i64::from(dw.min(blit.clip[0]))).min(i64::from(target_size.0));
+		let mut y1 = (top + i64::from(dh.min(blit.clip[1]))).min(i64::from(target_size.1));
+		if let Some(clip) = clip_rect {
+			x0 = x0.max(i64::from(clip.x));
+			y0 = y0.max(i64::from(clip.y));
+			x1 = x1.min(i64::from(clip.right));
+			y1 = y1.min(i64::from(clip.bottom));
+		}
+		if x0 >= x1 || y0 >= y1 {
+			return;
+		}
 		let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
 			color_attachments: &[Some(RenderPassColorAttachment {
 				view: target_view,
@@ -189,13 +218,6 @@ impl Scaler {
 		});
 		pass.set_pipeline(&self.pipeline);
 		pass.set_bind_group(0, group, &[]);
-		let x0 = left.max(0);
-		let y0 = top.max(0);
-		let x1 = (left + i64::from(dw.min(blit.clip[0]))).min(i64::from(target_size.0));
-		let y1 = (top + i64::from(dh.min(blit.clip[1]))).min(i64::from(target_size.1));
-		if x0 >= x1 || y0 >= y1 {
-			return;
-		}
 		pass.set_scissor_rect(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
 		pass.draw(0..3, 0..1);
 	}
