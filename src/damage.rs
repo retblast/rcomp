@@ -1,5 +1,7 @@
 //! Physical damage for the single, untransformed nested surface.
-use smithay::wayland::compositor::{Damage, SurfaceAttributes};
+use smithay::wayland::compositor::Damage;
+#[cfg(test)]
+use smithay::wayland::compositor::SurfaceAttributes;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct Rect(pub i32, pub i32, pub i32, pub i32);
@@ -39,6 +41,7 @@ pub fn regions(changes: &[Damage], size: (i32, i32), full: bool) -> Vec<Rect> {
 /// buffer-coordinate rectangle list. Rects are clamped to `size`. A full
 /// surface damage is returned when the buffer changed size/scale/transform,
 /// or when damage is empty or missing.
+#[cfg(test)]
 pub fn committed_damage(
 	attrs: &SurfaceAttributes,
 	size: (i32, i32),
@@ -86,7 +89,7 @@ mod tests {
 		);
 	}
 	#[test]
-	fn committed_damage_partial() {
+	fn test_damage_committed_partial() {
 		let mut attrs = SurfaceAttributes::default();
 		attrs
 			.damage
@@ -100,7 +103,7 @@ mod tests {
 		);
 	}
 	#[test]
-	fn committed_damage_empty_fallback() {
+	fn test_damage_committed_empty_fallback() {
 		let attrs = SurfaceAttributes::default();
 		assert_eq!(
 			committed_damage(&attrs, (80, 60), false),
@@ -108,7 +111,7 @@ mod tests {
 		);
 	}
 	#[test]
-	fn committed_damage_multi_rect_union() {
+	fn test_damage_committed_multi_rect_union() {
 		let mut attrs = SurfaceAttributes::default();
 		attrs
 			.damage
@@ -128,7 +131,7 @@ mod tests {
 		);
 	}
 	#[test]
-	fn committed_damage_buffer_resize_full() {
+	fn test_damage_committed_buffer_resize_full() {
 		let mut attrs = SurfaceAttributes::default();
 		attrs
 			.damage

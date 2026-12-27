@@ -131,7 +131,6 @@ impl Scene {
 		self.invalidate();
 	}
 	pub fn invalidate(&mut self) {
-		let _ = crate::damage::committed_damage as fn(_, _, _) -> _;
 		self.changed_tiles.clear();
 		self.changed_panels.clear();
 		self.pending_damage.clear();
