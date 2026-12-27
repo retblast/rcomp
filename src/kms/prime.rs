@@ -141,8 +141,8 @@ impl DisplayHead {
 			app.has_panels() || !app.tiles.is_empty() || app.has_window_popups() || lone_overlay;
 		let refresh = app.dirty;
 		let rim_only = !refresh && app.rim_dirty;
-		if flip
-			&& !sliding
+		let mut fullscreen_direct_uploaded = false;
+		if !sliding
 			&& refresh
 			&& let Some(frame) = &app.direct
 		{
@@ -171,7 +171,8 @@ impl DisplayHead {
 				&app.color.plan,
 				&app.color.plane_caps,
 			) == crate::color::DirectScanoutDecision::Allowed;
-			if scanout_ok
+			if flip
+				&& scanout_ok
 				&& !composed && self.cursor.overlay.is_none()
 				&& frame.plain
 				&& frame.dma.format() == crate::direct::FORMAT
@@ -189,12 +190,35 @@ impl DisplayHead {
 					}
 					Err(error) => eprintln!("KMS direct scanout unavailable: {error}"),
 				}
+			} else if stats && flip && !composed {
+				let reason = if !scanout_ok {
+					"color_transform"
+				} else if self.cursor.overlay.is_some() {
+					"software_cursor"
+				} else if !frame.plain {
+					"modifier"
+				} else if frame.dma.format() != crate::direct::FORMAT {
+					"format"
+				} else if app.blit(frame.dma.width(), frame.dma.height()).is_some() {
+					"scaled"
+				} else {
+					"size_mismatch"
+				};
+				eprintln!("KMS direct skipped reason={reason}");
 			}
-			// Keep the DMA-BUF for zero-copy Vulkan import when compositing tiled windows.
+			// Keep the DMA-BUF for zero-copy Vulkan import on both composed and
+			// fullscreen paths instead of falling back to synchronous CPU staging.
 			if (!app.tiles.is_empty() || lone_overlay)
 				&& self.renderer.can_import_dmabuf(&frame.dma)
 			{
 				// Reused directly in compose_tiles without a CPU staging copy.
+			} else if !composed
+				&& self.renderer.can_import_dmabuf(&frame.dma)
+				&& self
+					.renderer
+					.upload_direct(frame, app.blit(frame.dma.width(), frame.dma.height()))
+			{
+				fullscreen_direct_uploaded = true;
 			} else {
 				match frame.copy() {
 					Ok(pixels) => app.frame = Some(pixels),
@@ -215,6 +239,7 @@ impl DisplayHead {
 		{
 			self.renderer.compose_tiles(app, parked, children);
 		}
+		let standalone_refresh = !sliding && refresh && !composed && !fullscreen_direct_uploaded;
 		let (buffer, fb) = &mut self.buffers[self.back];
 		if let Some(target_tex) = self.targets[self.back].as_ref() {
 			self.renderer.render_to_dmabuf(
@@ -222,7 +247,7 @@ impl DisplayHead {
 				app.frame.as_ref().and_then(|(w, h, _)| app.blit(*w, *h)),
 				target_tex,
 				self.cursor.overlay.as_ref(),
-				!sliding && refresh && !composed,
+				standalone_refresh,
 			)?;
 		} else {
 			let pitch = buffer.pitch() as usize;
@@ -232,7 +257,7 @@ impl DisplayHead {
 				card.map_dumb_buffer(buffer)?.as_mut(),
 				pitch,
 				self.cursor.overlay.as_ref(),
-				!sliding && refresh && !composed,
+				standalone_refresh,
 			)?;
 		}
 		let ready_fb = *fb;
