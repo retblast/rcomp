@@ -112,10 +112,13 @@ fn finish(v: Vertex) -> @location(0) vec4f {
     if params.light.z > 0.5 {
         let light_delta = params.light.xy - v.position.xy;
         let light_len = length(light_delta);
-        let to_light = select(vec2f(0.0), light_delta / light_len, light_len > 1e-4);
-        let rim_strength = select(0.14, params.light.w, params.light.w > 0.0);
-        let rim = pow(max(dot(normal, to_light), 0.0), 6.0) * weight * rim_strength;
-        color = vec4f(min(color.rgb + vec3f(rim), vec3f(1.0)), color.a);
+        let falloff = 1.0 - smoothstep(0.0, 240.0, light_len);
+        if falloff > 0.0 {
+            let to_light = select(vec2f(0.0), light_delta / light_len, light_len > 1e-4);
+            let rim_strength = select(0.14, params.light.w, params.light.w > 0.0);
+            let rim = pow(max(dot(normal, to_light), 0.0), 6.0) * weight * rim_strength * falloff * falloff;
+            color = vec4f(min(color.rgb + vec3f(rim), vec3f(1.0)), color.a);
+        }
     }
     if params.optics.w > 0.0 {
         let absorb = 1.0 - clamp(params.optics.w, 0.0, 0.9) * 0.18;
