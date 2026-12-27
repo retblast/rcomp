@@ -3,7 +3,10 @@
 use super::Scanout;
 use crate::material::Placement;
 use meniscus_core::theme::{Preferences, SurfaceTag};
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::{
+	Resource, backend::ObjectId, protocol::wl_surface::WlSurface,
+};
+use std::hash::{Hash, Hasher};
 use wgpu::*;
 
 pub(super) struct Pyramid {
@@ -229,6 +232,80 @@ fn optics_bytes(values: [f32; 12]) -> [u8; 48] {
 	out
 }
 
+/// Hash the filter parameters so the cache can key on them without comparing
+/// floating point directly.
+fn params_hash(params: [f32; 12]) -> u64 {
+	let mut hasher = std::collections::hash_map::DefaultHasher::new();
+	for value in params {
+		value.to_le_bytes().hash(&mut hasher);
+	}
+	hasher.finish()
+}
+
+/// One cached backdrop region: enough to decide whether a region's Kawase
+/// blur can be skipped because it is already present in the retained output.
+#[derive(Clone, Copy, Debug)]
+struct BackdropEntry {
+	rect: [i32; 4],
+	scale_bits: u64,
+	params_hash: u64,
+}
+
+/// Small cache keyed by surface, region rect, output scale and filter
+/// parameters. Unchanged static backdrops skip redundant Kawase passes while
+/// the tile image is retained; the cache is cleared on output resize,
+/// preference or lock changes and on any damage that overlaps a region's
+/// filter margin.
+#[derive(Default)]
+pub(super) struct BackdropCache {
+	entries: std::collections::HashMap<ObjectId, Vec<BackdropEntry>>,
+}
+
+impl BackdropCache {
+	fn has(&self, surface: ObjectId, rect: [i32; 4], scale: f64, params_hash: u64) -> bool {
+		self.entries.get(&surface).is_some_and(|entries| {
+			entries.iter().any(|entry| {
+				entry.rect == rect
+					&& entry.scale_bits == scale.to_bits()
+					&& entry.params_hash == params_hash
+			})
+		})
+	}
+
+	fn store(&mut self, surface: ObjectId, rect: [i32; 4], scale: f64, params_hash: u64) {
+		let entries = self.entries.entry(surface).or_default();
+		let fresh = !entries.iter().any(|entry| {
+			entry.rect == rect
+				&& entry.scale_bits == scale.to_bits()
+				&& entry.params_hash == params_hash
+		});
+		if fresh {
+			entries.push(BackdropEntry {
+				rect,
+				scale_bits: scale.to_bits(),
+				params_hash,
+			});
+		}
+		const CAP: usize = 64;
+		if entries.len() > CAP {
+			entries.drain(..entries.len() - CAP);
+		}
+	}
+
+	/// Drop the cached entry for `rect` so it is redrawn next frame.
+	fn drop_entry(&mut self, surface: ObjectId, rect: [i32; 4]) {
+		if let Some(entries) = self.entries.get_mut(&surface) {
+			entries.retain(|entry| entry.rect != rect);
+		}
+	}
+
+	/// Clear every cached backdrop, e.g. on output resize, preference or lock
+	/// change.
+	fn clear(&mut self) {
+		self.entries.clear();
+	}
+}
+
 impl Scanout {
 	pub(super) fn backdrop(
 		&mut self,
@@ -237,25 +314,37 @@ impl Scanout {
 		blit: crate::scale::Blit,
 		scale: f64,
 		tiled: bool,
+		context: (bool, Option<&[super::region::Region]>),
 	) {
 		let placements = crate::material::regions(surface, blit, scale, self.preferences);
 		if placements.is_empty() {
 			return;
 		}
-		self.draw_backdrop(encoder, &placements, scale, tiled);
+		self.draw_backdrop(
+			encoder,
+			&placements,
+			Some(surface.id()),
+			scale,
+			tiled,
+			context,
+		);
 	}
 
 	/// Paint every pending region bottom-to-top. Each region renders its own
 	/// Kawase pyramid over the current output (glass: half-res only, frost:
 	/// half plus quarter-res) and blends into it, so mixed Glass/Frost roles
-	/// keep distinct blur results per region.
+	/// keep distinct blur results per region. Each placement is its own
+	/// scissored footprint; disjoint regions never share a bounding union.
 	fn draw_backdrop(
 		&mut self,
 		encoder: &mut CommandEncoder,
 		placements: &[Placement],
+		surface: Option<ObjectId>,
 		scale: f64,
 		tiled: bool,
+		context: (bool, Option<&[super::region::Region]>),
 	) {
+		let (retained, damage) = context;
 		let size = self.image.size();
 		let pyramid = self
 			.pyramid
@@ -280,6 +369,32 @@ impl Scanout {
 				placement.radius,
 			);
 			let pads = filter_padding(glass, &params);
+			let margin = pads[0];
+			let hash = params_hash(params);
+			// Damage inside the filter margin invalidates the cached blur for
+			// this region: the new background must be filtered again.
+			if let Some(surface) = &surface
+				&& damage.is_some_and(|d| {
+					let footprint = super::region::Region {
+						x: l.saturating_sub(margin),
+						y: t.saturating_sub(margin),
+						right: r.saturating_add(margin),
+						bottom: b.saturating_add(margin),
+					};
+					d.iter().any(|rect| footprint.intersects(*rect))
+				}) {
+				self.backdrop_cache
+					.drop_entry(surface.clone(), placement.rect);
+			}
+			// While the tile image is retained, an unchanged backdrop is
+			// already blurred in the output: skip the Kawase passes entirely.
+			if retained
+				&& surface.as_ref().is_some_and(|surface| {
+					self.backdrop_cache
+						.has(surface.clone(), placement.rect, scale, hash)
+				}) {
+				continue;
+			}
 			// Clip the scissor to the output without moving the rounded corners.
 			let old = pyramid.scratch.as_ref().map_or([0; 2], |s| s.extent);
 			let (ox, w) = span(l, r, size.width, old[0], pads[0]);
@@ -342,20 +457,12 @@ impl Scanout {
 				} else {
 					(ox / div, oy / div)
 				};
-				if target == 0 && !placement.mask.is_empty() {
-					for part in &placement.mask {
-						let [x, y, end_x, end_y] = part.map(|v| v.max(0) as u32);
-						let w = end_x.min(r).saturating_sub(x);
-						let h = end_y.min(b).saturating_sub(y);
-						if w > 0 && h > 0 {
-							pass.set_scissor_rect(x, y, w, h);
-							pass.draw(0..3, origin..origin + 1);
-						}
-					}
-					continue;
-				}
 				pass.set_scissor_rect(x - dx, y - dy, right - x, bottom - y);
 				pass.draw(0..3, origin..origin + 1);
+			}
+			if let Some(surface) = &surface {
+				self.backdrop_cache
+					.store(surface.clone(), placement.rect, scale, hash);
 			}
 			if self.stats {
 				eprintln!(
@@ -372,6 +479,7 @@ impl Scanout {
 		{
 			eprintln!("KMS blur_scratch_bytes=0");
 		}
+		self.backdrop_cache.clear();
 	}
 	pub fn set_preferences(&mut self, prefs: Preferences) {
 		if prefs.power_saver || prefs.reduced_transparency {
@@ -510,9 +618,8 @@ fn test_kawase_rounded_coverage_preserves_sharp_corners() -> crate::Result<()> {
 				rect: [0, 0, 32, 32],
 				radius: 12.0,
 				optics,
-				mask: Vec::new(),
 			};
-			output.draw_backdrop(&mut encoder, &[placement], 1.0, false);
+			output.draw_backdrop(&mut encoder, &[placement], None, 1.0, false, (false, None));
 			output.queue.submit([encoder.finish()]);
 			let mut pixels = [0; 32 * 32 * 4];
 			output.render(None, None, &mut pixels, 128, None, false)?;
@@ -542,13 +649,12 @@ fn test_kawase_mixed_roles_filter_the_composed_backdrop() -> crate::Result<()> {
 		rect: [0, 0, 64, 64],
 		radius: 12.0,
 		optics,
-		mask: Vec::new(),
 	};
 	let mut sample = |tags: &[SurfaceTag]| -> crate::Result<u8> {
 		output.upload(Some(&edge), None);
 		let mut encoder = output.device.create_command_encoder(&Default::default());
 		let placements: Vec<_> = tags.iter().map(|&tag| placement(tag, true)).collect();
-		output.draw_backdrop(&mut encoder, &placements, 1.0, false);
+		output.draw_backdrop(&mut encoder, &placements, None, 1.0, false, (false, None));
 		output.queue.submit([encoder.finish()]);
 		let mut pixels = [0; 64 * 64 * 4];
 		output.render(None, None, &mut pixels, 256, None, false)?;

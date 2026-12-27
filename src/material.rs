@@ -81,13 +81,12 @@ impl GlobalDispatch<Manager, ()> for App {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placement {
 	pub tag: SurfaceTag,
-	/// Clipped rectangle in output pixels.
+	/// Clipped rectangle in output pixels. Each placement is its own
+	/// scissored footprint; disjoint regions never share a bounding union.
 	pub rect: [i32; 4],
 	/// Clamped corner radius in logical surface pixels.
 	pub radius: f32,
 	pub optics: bool,
-	/// Clip mask parts, empty when the region covers its full clipped rect.
-	pub mask: Vec<[i32; 4]>,
 }
 
 #[derive(Clone, Copy)]
@@ -276,25 +275,28 @@ pub fn regions(
 			rect,
 			radius: clamp_radius(LEGACY_RADIUS, rect, scale),
 			optics: material.optics,
-			mask: Vec::new(),
 		}];
 	}
-	let Some((material, mask)) =
-		background::region(surface, |rect| clip(rect, blit, scale, origin))
+	let Some((tag, parts)) = background::region(surface, |rect| clip(rect, blit, scale, origin))
 	else {
 		return Vec::new();
 	};
-	let tag = effective_tag(material.tag, preferences);
+	let tag = effective_tag(tag, preferences);
 	if !tag.wants_blur() {
 		return Vec::new();
 	}
-	vec![Placement {
-		tag,
-		rect: material.rect,
-		radius: clamp_radius(LEGACY_RADIUS, material.rect, scale),
-		optics: false,
-		mask,
-	}]
+	// Each mask part is its own scissored footprint instead of one bounding
+	// union over every part, so disjoint regions do not waste blur passes on
+	// the gaps between them and blur cannot bleed across a gap.
+	parts
+		.into_iter()
+		.map(|rect| Placement {
+			tag,
+			rect,
+			radius: clamp_radius(LEGACY_RADIUS, rect, scale),
+			optics: false,
+		})
+		.collect()
 }
 
 fn resolve_regions(
@@ -317,7 +319,6 @@ fn resolve_regions(
 				rect,
 				radius: clamp_radius(region.radius, rect, scale),
 				optics: true,
-				mask: Vec::new(),
 			})
 		})
 		.collect()
