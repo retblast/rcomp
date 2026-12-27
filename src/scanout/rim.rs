@@ -4,7 +4,7 @@
 use meniscus_core::theme::{Meniscus, Preferences};
 use wgpu::*;
 
-const DEFAULT_REACH_LOGICAL_PX: f32 = 280.0;
+const DEFAULT_REACH_LOGICAL_PX: f32 = 140.0;
 
 pub(super) struct RimPass {
 	pipeline: RenderPipeline,

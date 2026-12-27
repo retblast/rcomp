@@ -90,7 +90,7 @@ impl Params {
 			self.light = [
 				(lx * scale) as f32,
 				(ly * scale) as f32,
-				280.0 * scale as f32,
+				140.0 * scale as f32,
 				1.0,
 			];
 		}
