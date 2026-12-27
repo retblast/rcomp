@@ -148,12 +148,23 @@ impl App {
 		if !self.standalone {
 			return;
 		}
+		let pointer = (!self.is_locked()).then(|| self.pointer_position());
+		self.sync_cursor_capture_at(pointer);
+	}
+
+	pub(crate) fn sync_cursor_capture_at(&mut self, pointer: Option<(f64, f64)>) {
+		if !self.standalone {
+			return;
+		}
 		let locked = self.is_locked();
 		let status = self.cursor.clone();
-		let pointer = (!locked).then(|| self.pointer_position());
 		let areas = cursor_areas(self);
-		self.image_capture
-			.sync_cursors(locked, &status, pointer, &areas);
+		self.image_capture.sync_cursors(
+			locked,
+			&status,
+			(!locked).then_some(pointer).flatten(),
+			&areas,
+		);
 	}
 }
 

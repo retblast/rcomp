@@ -266,7 +266,9 @@ impl SeatHandler for App {
 		image: smithay::input::pointer::CursorImageStatus,
 	) {
 		self.cursor = image;
-		self.sync_cursor_capture();
+		// Smithay can invoke cursor_image() while holding the pointer mutex
+		// during motion; never call current_location() re-entrantly here.
+		self.cursor_capture_dirty = true;
 	}
 }
 
@@ -289,6 +291,7 @@ pub struct App {
 	shortcuts: crate::shortcuts::Shortcuts,
 	pub captured: Option<WlSurface>,
 	pub(crate) constraint_focus_dirty: bool,
+	pub(crate) cursor_capture_dirty: bool,
 	pub clipboard: crate::clipboard::Clipboard,
 	pub floating: crate::floating::Floating,
 	pub stacked: bool,
@@ -378,6 +381,7 @@ pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSock
 			data_device_state: DataDeviceState::new::<App>(&dh),
 			captured: None,
 			constraint_focus_dirty: false,
+			cursor_capture_dirty: false,
 			clipboard: crate::clipboard::Clipboard::new(&dh, &primary_selection),
 			primary_selection,
 			seat,
@@ -967,7 +971,7 @@ impl App {
 			self.activate_constraint(&p, s);
 		}
 		self.light.publish(recipient, location.x, location.y);
-		self.sync_cursor_capture();
+		self.sync_cursor_capture_at(Some((location.x, location.y)));
 	}
 	pub fn pointer_position(&self) -> (f64, f64) {
 		self.seat

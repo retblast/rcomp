@@ -727,6 +727,9 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			animation = Default::default();
 		}
 		feed.dispatch(&mut app, active && !heads.is_empty());
+		if active && std::mem::take(&mut app.cursor_capture_dirty) {
+			app.sync_cursor_capture();
+		}
 		if active
 			&& std::mem::take(&mut app.constraint_focus_dirty)
 			&& let Some(pointer) = app.seat.get_pointer()
