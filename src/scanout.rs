@@ -7,7 +7,17 @@ mod panels;
 mod region;
 pub(crate) mod slide;
 use crate::Result;
+use std::time::{Duration, Instant};
 use wgpu::{self as gpu, TextureUsages as Usage};
+
+// A lost GPU fence must not block the compositor thread forever.
+const COPY_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn remaining_wait(deadline: Instant, now: Instant) -> Option<Duration> {
+	deadline
+		.checked_duration_since(now)
+		.filter(|wait| !wait.is_zero())
+}
 
 pub struct Overlay {
 	pub frame: (u32, u32, Vec<u8>),
@@ -147,14 +157,49 @@ impl Scanout {
 		self.color_dither = dither;
 	}
 
+	fn wait_device(&self, deadline: Instant, operation: &str) -> Result<()> {
+		loop {
+			let Some(wait) = remaining_wait(deadline, Instant::now()) else {
+				return Err(format!(
+					"{operation} timed out after {} ms",
+					COPY_TIMEOUT.as_millis()
+				)
+				.into());
+			};
+			match self.device.poll(gpu::PollType::Wait {
+				submission_index: None,
+				timeout: Some(wait),
+			}) {
+				Ok(_) => return Ok(()),
+				Err(gpu::PollError::Timeout) => {}
+				Err(error) => {
+					return Err(format!("{operation} poll failed: {error}").into());
+				}
+			}
+		}
+	}
+
 	fn mapped_pixels(&self) -> Result<gpu::BufferView> {
 		let slice = self.staging.slice(..);
 		let (tx, rx) = std::sync::mpsc::sync_channel(1);
 		slice.map_async(gpu::MapMode::Read, move |outcome| {
 			let _ = tx.send(outcome);
 		});
-		self.device.poll(gpu::PollType::wait_indefinitely())?;
-		rx.recv()??;
+		let deadline = Instant::now() + COPY_TIMEOUT;
+		self.wait_device(deadline, "GPU readback")?;
+		match rx.try_recv() {
+			Ok(outcome) => outcome?,
+			// The map callback runs during the successful poll. Bound the wait
+			// anyway so an unexpected driver ordering cannot block the thread.
+			Err(std::sync::mpsc::TryRecvError::Empty) => {
+				let wait = remaining_wait(deadline, Instant::now())
+					.ok_or("GPU readback timed out waiting for map callback")?;
+				rx.recv_timeout(wait)??;
+			}
+			Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+				return Err("GPU readback map callback dropped".into());
+			}
+		}
 		let pixels = slice.get_mapped_range()?;
 		Ok(pixels)
 	}
@@ -391,8 +436,9 @@ impl Scanout {
 			self.queue.submit([encoder.finish()]);
 			// Wait for the DMA-BUF copy to finish before handing the dumb buffer
 			// to KMS page_flip; imported external images are not guaranteed to
-			// carry an implicit write fence on every driver.
-			let _ = self.device.poll(gpu::PollType::wait_indefinitely());
+			// carry an implicit write fence on every driver. Fail the frame on
+			// timeout instead of flipping an unfinished copy or tearing.
+			self.wait_device(Instant::now() + COPY_TIMEOUT, "DMA-BUF copy sync")?;
 			if self.stats {
 				eprintln!(
 					"KMS present=dmabuf_copy readback_bytes=0 rect={}x{}",
@@ -1204,6 +1250,18 @@ impl Scanout {
 	) {
 		self.panels.prune(scene, children);
 	}
+}
+
+#[test]
+fn test_scanout_remaining_wait_expires_at_deadline() {
+	let now = Instant::now();
+	let deadline = now + COPY_TIMEOUT;
+	assert_eq!(remaining_wait(deadline, now), Some(COPY_TIMEOUT));
+	assert_eq!(remaining_wait(deadline, deadline), None);
+	assert_eq!(
+		remaining_wait(deadline, deadline + Duration::from_millis(1)),
+		None
+	);
 }
 
 #[test]

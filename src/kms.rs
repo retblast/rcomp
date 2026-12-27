@@ -26,7 +26,7 @@ use smithay::{
 use std::{
 	os::fd::{AsFd, BorrowedFd, OwnedFd},
 	path::Path,
-	time::Instant,
+	time::{Duration, Instant},
 };
 
 struct Card(OwnedFd);
@@ -194,9 +194,18 @@ struct PendingFlip {
 	cursor_changed: bool,
 	callbacks: server::FrameCallbacks,
 	lock_epoch: Option<u64>,
+	started: Instant,
 }
 
 const BUFFER_COUNT: usize = 3;
+// A missing page flip event must not freeze the head forever.
+const FLIP_TIMEOUT: Duration = Duration::from_secs(2);
+// Bound client accepts per loop iteration so a connection flood cannot starve KMS.
+const ACCEPT_BATCH: usize = 16;
+
+fn flip_stalled(started: Instant, now: Instant) -> bool {
+	now.saturating_duration_since(started) >= FLIP_TIMEOUT
+}
 
 struct DisplayHead {
 	sequence: presentation::Sequence,
@@ -624,7 +633,35 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				}
 			}
 		}
-		while let Some(stream) = listener.accept()? {
+		if active {
+			let now = Instant::now();
+			for (index, head) in heads.iter_mut().enumerate() {
+				if !head
+					.pending
+					.as_ref()
+					.is_some_and(|flip| flip_stalled(flip.started, now))
+				{
+					continue;
+				}
+				let Some(flip_data) = head.pending.take() else {
+					continue;
+				};
+				eprintln!(
+					"KMS page flip stalled on {} after {} ms; releasing pending state",
+					head.output.name,
+					now.saturating_duration_since(flip_data.started).as_millis()
+				);
+				flip_data
+					.callbacks
+					.complete(start.elapsed().as_millis() as u32);
+				app.scenes[index].invalidate();
+				app.lock.confirm_if_ready();
+			}
+		}
+		for _ in 0..ACCEPT_BATCH {
+			let Some(stream) = listener.accept()? else {
+				break;
+			};
 			app.connect_client(stream)?;
 		}
 		let input_ready = ready[3].contains(PollFlags::IN);
@@ -827,6 +864,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						cursor_changed: head.cursor.dirty,
 						callbacks: Default::default(),
 						lock_epoch: app.lock.pending_epoch(),
+						started: Instant::now(),
 					});
 					scene.dirty = false;
 					scene.changed_tiles.clear();
@@ -836,4 +874,19 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			}
 		}
 	}
+}
+
+#[test]
+fn test_kms_flip_stalled_respects_timeout() {
+	let started = Instant::now();
+	assert!(!flip_stalled(started, started));
+	assert!(!flip_stalled(
+		started,
+		started + FLIP_TIMEOUT - Duration::from_millis(1)
+	));
+	assert!(flip_stalled(started, started + FLIP_TIMEOUT));
+	assert!(flip_stalled(
+		started,
+		started + FLIP_TIMEOUT + Duration::from_secs(1)
+	));
 }
