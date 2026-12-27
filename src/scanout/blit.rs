@@ -88,11 +88,9 @@ impl Scaler {
 		rounding: Option<(super::region::Region, f32)>,
 	) {
 		self.upload(device, queue, frame);
-		let values = Self::uniform_values(blit, rounding);
-		self.prepare_uniform(queue, values);
-		if let Some((_, group)) = &self.input {
+		if let Some((_, group)) = self.input.as_ref().map(|(_, g)| ((), g.clone())) {
 			self.paint_rounded(
-				encoder, queue, target.0, target.1, group, blit, None, rounding,
+				encoder, queue, target.0, target.1, &group, blit, None, rounding,
 			);
 		}
 	}
@@ -197,8 +195,6 @@ impl Scaler {
 		blit: Blit,
 		clip_rect: Option<super::region::Region>,
 	) {
-		let values = Self::uniform_values(blit, None);
-		self.prepare_uniform(queue, values);
 		self.paint_rounded(
 			encoder,
 			queue,
@@ -260,16 +256,18 @@ impl Scaler {
 		reason = "keeps paint_rounded aligned with paint without allocating"
 	)]
 	pub(super) fn paint_rounded(
-		&self,
+		&mut self,
 		encoder: &mut CommandEncoder,
-		_queue: &Queue,
+		queue: &Queue,
 		target_view: &TextureView,
 		target_size: (u32, u32),
 		group: &BindGroup,
 		blit: Blit,
 		clip_rect: Option<super::region::Region>,
-		_rounding: Option<(super::region::Region, f32)>,
+		rounding: Option<(super::region::Region, f32)>,
 	) {
+		let values = Self::uniform_values(blit, rounding);
+		self.prepare_uniform(queue, values);
 		let [left, top] = blit.origin.map(i64::from);
 		let [dw, dh] = blit.dst;
 		let mut x0 = left.max(0);
@@ -427,6 +425,96 @@ mod tests {
 		let mut square = [0u8; 32 * 32 * 4];
 		output.render(None, None, &mut square, 128, None, false)?;
 		assert_eq!(&square[0..4], &[255, 255, 255, 255]);
+		Ok(())
+	}
+
+	#[test]
+	fn test_blit_paint_rounded_updates_uniform_across_origins() -> crate::Result<()> {
+		let Ok(mut output) = Scanout::new(32, 32) else {
+			return Ok(());
+		};
+		let bg = (32, 32, [0, 0, 200, 255].repeat(32 * 32));
+		// 12x12 image split vertically: left half green, right half red (BGRA).
+		let mut fg_pixels = Vec::with_capacity(12 * 12 * 4);
+		for _y in 0..12 {
+			for x in 0..12 {
+				if x < 6 {
+					fg_pixels.extend_from_slice(&[0, 255, 0, 255]);
+				} else {
+					fg_pixels.extend_from_slice(&[0, 0, 255, 255]);
+				}
+			}
+		}
+		let fg = (12, 12, fg_pixels);
+		let mut scaler = Scaler::new(&output.device, true);
+		scaler.upload(&output.device, &output.queue, &fg);
+		let group = scaler.take_group().ok_or("missing scaler bind group")?;
+
+		// Draw once at origin (0, 0).
+		let blit_a = Blit {
+			opaque: true,
+			src: [0.0, 0.0, 12.0, 12.0],
+			dst: [12, 12],
+			origin: [0, 0],
+			clip: [12, 12],
+		};
+		let bounds_a = Region {
+			x: 0,
+			y: 0,
+			right: 12,
+			bottom: 12,
+		};
+		output.upload(Some(&bg), None);
+		let mut encoder = output.device.create_command_encoder(&Default::default());
+		scaler.paint_rounded(
+			&mut encoder,
+			&output.queue,
+			&output.image_view,
+			(32, 32),
+			&group,
+			blit_a,
+			None,
+			Some((bounds_a, 4.0)),
+		);
+		output.queue.submit([encoder.finish()]);
+
+		// Move to (12, 8) using the same Scaler via paint_rounded directly.
+		let blit_b = Blit {
+			origin: [12, 8],
+			..blit_a
+		};
+		let bounds_b = Region {
+			x: 12,
+			y: 8,
+			right: 24,
+			bottom: 20,
+		};
+		output.upload(Some(&bg), None);
+		let mut encoder = output.device.create_command_encoder(&Default::default());
+		scaler.paint_rounded(
+			&mut encoder,
+			&output.queue,
+			&output.image_view,
+			(32, 32),
+			&group,
+			blit_b,
+			None,
+			Some((bounds_b, 4.0)),
+		);
+		output.queue.submit([encoder.finish()]);
+
+		let mut pixels = [0u8; 32 * 32 * 4];
+		output.render(None, None, &mut pixels, 128, None, false)?;
+		let px = |x: usize, y: usize| {
+			let i = (y * 32 + x) * 4;
+			[pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+		};
+		// Old origin stays background; moved interior shows green on left, red on right.
+		assert_eq!(px(6, 6), [0, 0, 200, 255]);
+		assert_eq!(px(15, 14), [0, 255, 0, 255]);
+		assert_eq!(px(21, 14), [0, 0, 255, 255]);
+		// Outer corner of moved window stays background.
+		assert_eq!(px(12, 8), [0, 0, 200, 255]);
 		Ok(())
 	}
 }
