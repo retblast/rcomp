@@ -8,6 +8,32 @@ use drm::{
 use smithay::backend::allocator::Buffer as _;
 use std::rc::Rc;
 
+fn direct_skip_reason(
+	scanout_ok: bool,
+	has_cursor: bool,
+	plain: bool,
+	format_ok: bool,
+	scaled: bool,
+	size_matches: bool,
+) -> &'static str {
+	// A non-scaled frame that reaches here must mismatch in size; the
+	// caller only skips direct scanout when the size check fails.
+	let _ = size_matches;
+	if !scanout_ok {
+		"color_transform"
+	} else if has_cursor {
+		"software_cursor"
+	} else if !plain {
+		"modifier"
+	} else if !format_ok {
+		"format"
+	} else if scaled {
+		"scaled"
+	} else {
+		"size_mismatch"
+	}
+}
+
 struct Imported<'a> {
 	frame: &'a Frame,
 	handle: buffer::Handle,
@@ -171,14 +197,15 @@ impl DisplayHead {
 				&app.color.plan,
 				&app.color.plane_caps,
 			) == crate::color::DirectScanoutDecision::Allowed;
+			let scaled = app.blit(frame.dma.width(), frame.dma.height()).is_some();
+			let size_matches =
+				frame.dma.width() == u32::from(w) && frame.dma.height() == u32::from(h);
 			if flip
 				&& scanout_ok
 				&& !composed && self.cursor.overlay.is_none()
 				&& frame.plain
 				&& frame.dma.format() == crate::direct::FORMAT
-				&& app.blit(frame.dma.width(), frame.dma.height()).is_none()
-				&& frame.dma.width() == u32::from(w)
-				&& frame.dma.height() == u32::from(h)
+				&& !scaled && size_matches
 			{
 				match self.submit_direct(card, frame) {
 					Ok(next) => {
@@ -191,19 +218,14 @@ impl DisplayHead {
 					Err(error) => eprintln!("KMS direct scanout unavailable: {error}"),
 				}
 			} else if stats && flip && !composed {
-				let reason = if !scanout_ok {
-					"color_transform"
-				} else if self.cursor.overlay.is_some() {
-					"software_cursor"
-				} else if !frame.plain {
-					"modifier"
-				} else if frame.dma.format() != crate::direct::FORMAT {
-					"format"
-				} else if app.blit(frame.dma.width(), frame.dma.height()).is_some() {
-					"scaled"
-				} else {
-					"size_mismatch"
-				};
+				let reason = direct_skip_reason(
+					scanout_ok,
+					self.cursor.overlay.is_some(),
+					frame.plain,
+					frame.dma.format() == crate::direct::FORMAT,
+					scaled,
+					size_matches,
+				);
 				eprintln!("KMS direct skipped reason={reason}");
 			}
 			// Keep the DMA-BUF for zero-copy Vulkan import on both composed and
@@ -302,4 +324,33 @@ impl DisplayHead {
 		crate::screencopy::copy_region(map.as_ref(), pitch, region, dst, cursor.as_ref())?;
 		Ok(())
 	}
+}
+
+#[test]
+fn test_prime_direct_skip_reason() {
+	// Arguments: scanout_ok, has_cursor, plain, format_ok, scaled, size_matches.
+	assert_eq!(
+		direct_skip_reason(false, false, true, true, false, true),
+		"color_transform"
+	);
+	assert_eq!(
+		direct_skip_reason(true, true, true, true, false, true),
+		"software_cursor"
+	);
+	assert_eq!(
+		direct_skip_reason(true, false, false, true, false, true),
+		"modifier"
+	);
+	assert_eq!(
+		direct_skip_reason(true, false, true, false, false, true),
+		"format"
+	);
+	assert_eq!(
+		direct_skip_reason(true, false, true, true, true, true),
+		"scaled"
+	);
+	assert_eq!(
+		direct_skip_reason(true, false, true, true, false, false),
+		"size_mismatch"
+	);
 }
