@@ -71,18 +71,10 @@ impl Scanout {
 		desc.backends = gpu::Backends::VULKAN;
 		let instance = gpu::Instance::new(desc);
 		let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-		let dmabuf_import = adapter
-			.features()
-			.contains(gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
-		eprintln!(
-			"Vulkan: {} (dmabuf_import={dmabuf_import})",
-			adapter.get_info().name
-		);
-		let required_features = if dmabuf_import {
-			gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
-		} else {
-			gpu::Features::empty()
-		};
+		// wgpu 0.31 has no DMA-BUF feature flag; import availability is
+		// reported by the Vulkan backend at import time.
+		eprintln!("Vulkan: {}", adapter.get_info().name);
+		let required_features = gpu::Features::empty();
 		let (device, queue) = pollster::block_on(adapter.request_device(&gpu::DeviceDescriptor {
 			required_features,
 			..Default::default()
@@ -102,6 +94,7 @@ impl Scanout {
 				| Usage::COPY_DST
 				| Usage::RENDER_ATTACHMENT
 				| Usage::TEXTURE_BINDING,
+			texture_binding_view_dimension: None,
 			view_formats: &[],
 		});
 		let image_view = image.create_view(&Default::default());
@@ -364,6 +357,7 @@ impl Scanout {
 					dimension: gpu::TextureDimension::D2,
 					format: gpu::TextureFormat::Bgra8Unorm,
 					usage: Usage::COPY_SRC | Usage::COPY_DST,
+					texture_binding_view_dimension: None,
 					view_formats: &[],
 				})
 			});
@@ -574,6 +568,7 @@ impl Scanout {
 				dimension: gpu::TextureDimension::D2,
 				format: self.image.format(),
 				usage: Usage::COPY_SRC | Usage::COPY_DST | Usage::TEXTURE_BINDING,
+				texture_binding_view_dimension: None,
 				view_formats: &[],
 			}),
 			source: None,

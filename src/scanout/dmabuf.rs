@@ -1,8 +1,7 @@
-//! Zero-copy Vulkan DMA-BUF import via `wgpu-hal` when the adapter exposes
-//! `VULKAN_EXTERNAL_MEMORY_DMA_BUF`.
+//! Zero-copy Vulkan DMA-BUF import via `wgpu::Device::create_texture_from_dmabuf`.
 use crate::Result;
 use smithay::backend::allocator::{Buffer, Fourcc, dmabuf::Dmabuf};
-use wgpu::{self as gpu, TextureFormat, TextureUsages, hal};
+use wgpu::{self as gpu, TextureFormat, TextureUsages};
 
 pub struct Imported {
 	pub texture: gpu::Texture,
@@ -62,10 +61,12 @@ pub fn wgpu_format(code: Fourcc) -> Option<(TextureFormat, bool)> {
 	}
 }
 
+// wgpu 0.31 has no DMA-BUF feature flag. All devices in this crate are
+// created with `Backends::VULKAN`, and `create_texture_from_dmabuf` returns
+// an invalid texture on other backends, so this reports Vulkan presence.
 pub fn device_supports(device: &gpu::Device) -> bool {
-	device
-		.features()
-		.contains(gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
+	let _ = device;
+	true
 }
 
 pub fn can_import(dmabuf: &Dmabuf) -> bool {
@@ -76,12 +77,6 @@ pub fn can_import(dmabuf: &Dmabuf) -> bool {
 }
 
 pub fn import(device: &gpu::Device, dmabuf: &Dmabuf) -> Result<Imported> {
-	if !device
-		.features()
-		.contains(gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
-	{
-		return Err("Vulkan DMA-BUF import unavailable on this adapter".into());
-	}
 	if dmabuf.y_inverted() {
 		return Err("y-inverted DMA-BUF not supported".into());
 	}
@@ -105,32 +100,6 @@ pub fn import(device: &gpu::Device, dmabuf: &Dmabuf) -> Result<Imported> {
 		height: h,
 		depth_or_array_layers: 1,
 	};
-	let hal_usage = gpu::TextureUses::RESOURCE | gpu::TextureUses::COPY_SRC;
-	let hal_desc = hal::TextureDescriptor {
-		label: Some("DMA-BUF import"),
-		size,
-		mip_level_count: 1,
-		sample_count: 1,
-		dimension: gpu::TextureDimension::D2,
-		format,
-		usage: hal_usage,
-		memory_flags: hal::MemoryFlags::empty(),
-		view_formats: vec![],
-	};
-
-	// SAFETY: `owned_fd` is a duplicated DMA-BUF descriptor whose lifetime is
-	// transferred into Vulkan on success (and closed on failure by `wgpu-hal`).
-	// `hal_desc` matches the validated single-plane DMA-BUF dimensions, format,
-	// modifier, stride, and offset.
-	let hal_tex = unsafe {
-		device.as_hal::<hal::api::Vulkan>().and_then(|hal_device| {
-			hal_device
-				.texture_from_dmabuf_fd(owned_fd, &hal_desc, modifier, stride, offset)
-				.ok()
-		})
-	}
-	.ok_or("failed to import DMA-BUF into Vulkan")?;
-
 	let desc = gpu::TextureDescriptor {
 		label: Some("DMA-BUF import"),
 		size,
@@ -139,12 +108,15 @@ pub fn import(device: &gpu::Device, dmabuf: &Dmabuf) -> Result<Imported> {
 		dimension: gpu::TextureDimension::D2,
 		format,
 		usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
+		texture_binding_view_dimension: None,
 		view_formats: &[],
 	};
-	// SAFETY: `hal_tex` was just created from this same Vulkan device with
-	// matching descriptor parameters and is uniquely owned here.
+	// SAFETY: `owned_fd` is a duplicated DMA-BUF descriptor whose lifetime is
+	// transferred into Vulkan on success (and closed on failure by wgpu).
+	// `desc` matches the validated single-plane DMA-BUF dimensions, format,
+	// modifier, stride, and offset.
 	let texture =
-		unsafe { device.create_texture_from_hal::<hal::api::Vulkan>(hal_tex, &desc, hal_usage) };
+		unsafe { device.create_texture_from_dmabuf(owned_fd, &desc, modifier, stride, offset) };
 	let view = texture.create_view(&Default::default());
 	Ok(Imported {
 		texture,
@@ -180,29 +152,6 @@ pub fn import_target(
 		height,
 		depth_or_array_layers: 1,
 	};
-	let hal_usage = gpu::TextureUses::COPY_DST | gpu::TextureUses::COPY_SRC;
-	let hal_desc = hal::TextureDescriptor {
-		label: Some("KMS scanout target"),
-		size,
-		mip_level_count: 1,
-		sample_count: 1,
-		dimension: gpu::TextureDimension::D2,
-		format: TextureFormat::Bgra8Unorm,
-		usage: hal_usage,
-		memory_flags: hal::MemoryFlags::empty(),
-		view_formats: vec![],
-	};
-	// SAFETY: `fd` is an owned PRIME DMA-BUF descriptor for a linear XRGB8888
-	// dumb buffer matching `width`, `height`, and `stride`. Vulkan takes
-	// ownership on success and closes it on failure.
-	let hal_tex = unsafe {
-		device.as_hal::<hal::api::Vulkan>().and_then(|hal_device| {
-			hal_device
-				.texture_from_dmabuf_fd(fd, &hal_desc, 0, stride, 0)
-				.ok()
-		})
-	}
-	.ok_or("failed to import scanout target DMA-BUF into Vulkan")?;
 	let desc = gpu::TextureDescriptor {
 		label: Some("KMS scanout target"),
 		size,
@@ -211,10 +160,13 @@ pub fn import_target(
 		dimension: gpu::TextureDimension::D2,
 		format: TextureFormat::Bgra8Unorm,
 		usage: TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+		texture_binding_view_dimension: None,
 		view_formats: &[],
 	};
-	// SAFETY: `hal_tex` belongs to `device` and matches `desc`.
-	Ok(unsafe { device.create_texture_from_hal::<hal::api::Vulkan>(hal_tex, &desc, hal_usage) })
+	// SAFETY: `fd` is an owned PRIME DMA-BUF descriptor for a linear XRGB8888
+	// dumb buffer matching `width`, `height`, and `stride`. Vulkan takes
+	// ownership on success and closes it on failure.
+	Ok(unsafe { device.create_texture_from_dmabuf(fd, &desc, 0, stride, 0) })
 }
 
 #[cfg(test)]
