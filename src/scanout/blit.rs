@@ -136,6 +136,7 @@ impl Scaler {
 				dimension: TextureDimension::D2,
 				format: TextureFormat::Bgra8Unorm,
 				usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+				texture_binding_view_dimension: None,
 				view_formats: &[],
 			});
 			let view = texture.create_view(&Default::default());

@@ -24,7 +24,7 @@ xcursor = "0.3"
 rustix = { version = "1", features = ["event", "fs", "net", "process", "time"] }
 smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop", "backend_session_libseat", "backend_libinput", "backend_udev"] }
 winit = { version = "0.30", default-features = false, features = ["wayland", "rwh_06", "wayland-dlopen"] }
-wgpu = { version = "30", default-features = false, features = ["std", "vulkan", "wgsl"] }
+wgpu = { git = "https://github.com/retblast/wgpu.git", branch = "meniscus", default-features = false, features = ["std", "vulkan", "wgsl"] }
 pollster = "0.4"
 
 [profile.dev]

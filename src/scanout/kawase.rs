@@ -157,6 +157,7 @@ impl Pyramid {
 					dimension: TextureDimension::D2,
 					format: intermediate,
 					usage: TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
+					texture_binding_view_dimension: None,
 					view_formats: &[],
 				})
 				.create_view(&Default::default())

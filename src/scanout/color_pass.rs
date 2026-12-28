@@ -93,6 +93,7 @@ impl ColorPass {
 				| TextureUsages::COPY_DST
 				| TextureUsages::RENDER_ATTACHMENT
 				| TextureUsages::TEXTURE_BINDING,
+			texture_binding_view_dimension: None,
 			view_formats: &[],
 		});
 		let shaper = create_shaper_texture(device, queue, &Shaper1D::identity(2));
@@ -266,6 +267,7 @@ impl ColorPass {
 				dimension: TextureDimension::D2,
 				format,
 				usage: TextureUsages::COPY_SRC | TextureUsages::RENDER_ATTACHMENT,
+				texture_binding_view_dimension: None,
 				view_formats: &[],
 			})
 		});
@@ -480,6 +482,7 @@ fn create_shaper_texture(device: &Device, queue: &Queue, shaper: &Shaper1D) -> T
 		dimension: TextureDimension::D2,
 		format: TextureFormat::Rgba16Float,
 		usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+		texture_binding_view_dimension: None,
 		view_formats: &[],
 	});
 	let mut data = Vec::with_capacity(width as usize * 8);
@@ -519,6 +522,7 @@ fn create_lut3d_texture(device: &Device, queue: &Queue, lut: &Lut3D) -> Texture 
 		dimension: TextureDimension::D3,
 		format: TextureFormat::Rgba16Float,
 		usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+		texture_binding_view_dimension: None,
 		view_formats: &[],
 	});
 	let mut data = Vec::with_capacity(lut.table.len() * 8);
@@ -596,6 +600,7 @@ mod tests {
 				dimension: TextureDimension::D2,
 				format: TextureFormat::Bgra8Unorm,
 				usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+				texture_binding_view_dimension: None,
 				view_formats: &[],
 			});
 			pass.upload_calibration(&device, &queue, &Shaper1D::identity(4), &Lut3D::identity(2));
@@ -674,6 +679,7 @@ mod tests {
 			dimension: TextureDimension::D2,
 			format: TextureFormat::Rgba8Unorm,
 			usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+			texture_binding_view_dimension: None,
 			view_formats: &[],
 		});
 		let target_view = target.create_view(&Default::default());
