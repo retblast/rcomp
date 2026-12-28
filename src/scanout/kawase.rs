@@ -309,41 +309,80 @@ fn params_hash(params: [f32; 12]) -> u64 {
 #[derive(Clone, Copy, Debug)]
 struct BackdropEntry {
 	rect: [i32; 4],
+	clip: Option<[i32; 4]>,
 	scale_bits: u64,
 	params_hash: u64,
 }
 
-/// Small cache keyed by surface, region rect, output scale and filter
-/// parameters. Unchanged static backdrops skip redundant Kawase passes while
-/// the tile image is retained; the cache is cleared on output resize,
-/// preference or lock changes and on any damage that overlaps a region's
-/// filter margin.
+fn entry_matches(
+	entry: &BackdropEntry,
+	rect: [i32; 4],
+	clip: Option<[i32; 4]>,
+	scale: f64,
+	params_hash: u64,
+) -> bool {
+	entry.rect == rect
+		&& entry.clip == clip
+		&& entry.scale_bits == scale.to_bits()
+		&& entry.params_hash == params_hash
+}
+
+/// Group items into consecutive runs sharing the same blur depth. Runs
+/// never regroup across a depth change, so painter's order matches the
+/// input (sorted z_order) strictly.
+fn blur_runs<T>(items: Vec<(bool, T)>) -> Vec<(bool, Vec<T>)> {
+	let mut runs: Vec<(bool, Vec<T>)> = Vec::new();
+	for (glass, item) in items {
+		match runs.last_mut() {
+			Some((last_glass, members)) if *last_glass == glass => members.push(item),
+			_ => runs.push((glass, vec![item])),
+		}
+	}
+	runs
+}
+
+/// Small cache keyed by surface, region rect, clip rect, output scale
+/// and filter parameters. Unchanged static backdrops skip redundant
+/// Kawase passes while the tile image is retained; the cache is
+/// cleared on output resize, preference or lock changes and on any
+/// damage that overlaps a region's filter margin.
 #[derive(Default)]
 pub(super) struct BackdropCache {
 	entries: std::collections::HashMap<ObjectId, Vec<BackdropEntry>>,
 }
 
 impl BackdropCache {
-	fn has(&self, surface: ObjectId, rect: [i32; 4], scale: f64, params_hash: u64) -> bool {
+	fn has(
+		&self,
+		surface: ObjectId,
+		rect: [i32; 4],
+		clip: Option<[i32; 4]>,
+		scale: f64,
+		params_hash: u64,
+	) -> bool {
 		self.entries.get(&surface).is_some_and(|entries| {
-			entries.iter().any(|entry| {
-				entry.rect == rect
-					&& entry.scale_bits == scale.to_bits()
-					&& entry.params_hash == params_hash
-			})
+			entries
+				.iter()
+				.any(|entry| entry_matches(entry, rect, clip, scale, params_hash))
 		})
 	}
 
-	fn store(&mut self, surface: ObjectId, rect: [i32; 4], scale: f64, params_hash: u64) {
+	fn store(
+		&mut self,
+		surface: ObjectId,
+		rect: [i32; 4],
+		clip: Option<[i32; 4]>,
+		scale: f64,
+		params_hash: u64,
+	) {
 		let entries = self.entries.entry(surface).or_default();
-		let fresh = !entries.iter().any(|entry| {
-			entry.rect == rect
-				&& entry.scale_bits == scale.to_bits()
-				&& entry.params_hash == params_hash
-		});
+		let fresh = !entries
+			.iter()
+			.any(|entry| entry_matches(entry, rect, clip, scale, params_hash));
 		if fresh {
 			entries.push(BackdropEntry {
 				rect,
+				clip,
 				scale_bits: scale.to_bits(),
 				params_hash,
 			});
@@ -400,9 +439,9 @@ impl Scanout {
 	/// union footprint, then each region gets its own scissored `finish`
 	/// with its own optics. Distinct depths keep distinct results, and
 	/// footprints that do not overlap form separate clusters, so empty
-	/// gaps between sparse regions are never blurred. Blur groups are
-	/// painted in order of first appearance, preserving stacking for
-	/// the common layered-bar layout.
+	/// gaps between sparse regions are never blurred. Only consecutive
+	/// runs of the same blur depth are batched, so painter's order
+	/// matches the sorted z_order strictly.
 	fn draw_backdrop(
 		&mut self,
 		encoder: &mut CommandEncoder,
@@ -421,6 +460,9 @@ impl Scanout {
 		struct Prepared {
 			index: usize,
 			rect: [i32; 4],
+			/// Optional clip rectangle in output pixels, already
+			/// intersected with `rect` by the resolver.
+			clip: Option<[i32; 4]>,
 			l: u32,
 			t: u32,
 			r: u32,
@@ -457,6 +499,9 @@ impl Scanout {
 			);
 			let pads = filter_padding(glass, &params);
 			let hash = params_hash(params);
+			// Already intersected with the rect by the resolver
+			// (`resolve_managed`); use it as-is for the finish scissor.
+			let clip = placement.clip_rect;
 			if let Some(surface) = &surface
 				&& damage.is_some_and(|d| {
 					let footprint = super::region::Region {
@@ -473,13 +518,14 @@ impl Scanout {
 			if retained
 				&& surface.as_ref().is_some_and(|surface| {
 					self.backdrop_cache
-						.has(surface.clone(), placement.rect, scale, hash)
+						.has(surface.clone(), placement.rect, clip, scale, hash)
 				}) {
 				continue;
 			}
 			prepared.push(Prepared {
 				index,
 				rect: placement.rect,
+				clip,
 				l,
 				t,
 				r,
@@ -496,13 +542,12 @@ impl Scanout {
 		let mut blur_passes: usize = 0;
 		let mut optics_cursor: usize = 0;
 		let region_count = prepared.len();
-		let mut groups: Vec<(bool, Vec<Prepared>)> = Vec::new();
-		for item in prepared {
-			match groups.iter_mut().find(|(glass, _)| *glass == item.glass) {
-				Some((_, members)) => members.push(item),
-				None => groups.push((item.glass, vec![item])),
-			}
-		}
+		let groups = blur_runs(
+			prepared
+				.into_iter()
+				.map(|item| (item.glass, item))
+				.collect(),
+		);
 		for (glass, members) in groups {
 			let mut clusters: Vec<Vec<Prepared>> = Vec::new();
 			for member in members {
@@ -629,11 +674,17 @@ impl Scanout {
 							&scratch.finish,
 							&[((base_slot + slot) * OPTICS_SLOT_BYTES) as u32],
 						);
+						let [clip_l, clip_t, clip_r, clip_b] = member.clip.unwrap_or([
+							member.l as i32,
+							member.t as i32,
+							member.r as i32,
+							member.b as i32,
+						]);
 						pass.set_scissor_rect(
-							member.l,
-							member.t,
-							member.r - member.l,
-							member.b - member.t,
+							clip_l as u32,
+							clip_t as u32,
+							(clip_r - clip_l) as u32,
+							(clip_b - clip_t) as u32,
 						);
 						pass.draw(0..3, origin..origin + 1);
 					}
@@ -643,6 +694,7 @@ impl Scanout {
 							self.backdrop_cache.store(
 								surface.clone(),
 								member.rect,
+								member.clip,
 								scale,
 								member.hash,
 							);
@@ -825,6 +877,10 @@ fn test_kawase_rounded_coverage_preserves_sharp_corners() -> crate::Result<()> {
 			let placement = crate::material::Placement {
 				tag,
 				rect: [0, 0, 32, 32],
+				clip_rect: None,
+				z_order: 0,
+				region_id: u32::MAX,
+				motion_id: String::new(),
 				radius: 12.0,
 				optics,
 				optics_override: None,
@@ -860,6 +916,10 @@ fn test_kawase_mixed_roles_filter_the_composed_backdrop() -> crate::Result<()> {
 	let placement = |tag: SurfaceTag, optics: bool| crate::material::Placement {
 		tag,
 		rect: [0, 0, 64, 64],
+		clip_rect: None,
+		z_order: 0,
+		region_id: u32::MAX,
+		motion_id: String::new(),
 		radius: 12.0,
 		optics,
 		optics_override: None,
@@ -899,6 +959,10 @@ fn test_kawase_disjoint_regions_blur_independently() -> crate::Result<()> {
 	let placement = |rect: [i32; 4]| crate::material::Placement {
 		tag: SurfaceTag::Frost,
 		rect,
+		clip_rect: None,
+		z_order: 0,
+		region_id: u32::MAX,
+		motion_id: String::new(),
 		radius: 12.0,
 		optics: true,
 		optics_override: None,
@@ -927,4 +991,104 @@ fn test_kawase_disjoint_regions_blur_independently() -> crate::Result<()> {
 		pixel(120, 64)
 	);
 	Ok(())
+}
+
+#[test]
+fn test_kawase_clip_rect_keeps_pixels_outside_clip() -> crate::Result<()> {
+	let Ok(mut output) = Scanout::new(64, 64) else {
+		return Ok(());
+	};
+	// Left half black, right half white.
+	let black = [0u8, 0, 0, 255];
+	let white = [255u8, 255, 255, 255];
+	let mut row = Vec::with_capacity(64 * 4);
+	for _ in 0..32 {
+		row.extend_from_slice(&black);
+	}
+	for _ in 0..32 {
+		row.extend_from_slice(&white);
+	}
+	let frame = (64, 64, row.repeat(64));
+	output.upload(Some(&frame), None);
+	let mut encoder = output.device.create_command_encoder(&Default::default());
+	let placement = crate::material::Placement {
+		tag: SurfaceTag::Frost,
+		rect: [0, 0, 64, 64],
+		clip_rect: Some([16, 16, 48, 48]),
+		z_order: 0,
+		region_id: u32::MAX,
+		motion_id: String::new(),
+		radius: 0.0,
+		optics: false,
+		optics_override: None,
+		absorption: 0.0,
+		rim_opacity: 0.0,
+		blur_half_only: false,
+	};
+	// Only the clipped footprint may be written; the rest of the output
+	// must keep the uploaded pixels untouched.
+	output.draw_backdrop(&mut encoder, &[placement], None, 1.0, false, (false, None));
+	output.queue.submit([encoder.finish()]);
+	let mut pixels = [0u8; 64 * 64 * 4];
+	output.render(None, None, &mut pixels, 256, None, false)?;
+	let px = |x: usize, y: usize| -> [u8; 4] {
+		let i = (y * 64 + x) * 4;
+		[pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+	};
+	assert_eq!(px(8, 8), [0, 0, 0, 255]);
+	assert_eq!(px(56, 8), [255, 255, 255, 255]);
+	assert_eq!(px(8, 40), [0, 0, 0, 255]);
+	assert_eq!(px(40, 56), [255, 255, 255, 255]);
+	// Inside the clip rect the backdrop is blurred: neither source extreme.
+	let inside = px(32, 32);
+	assert!(inside[0] > 0 && inside[0] < 255);
+	Ok(())
+}
+
+#[test]
+fn test_kawase_blur_runs_preserve_interleaved_depth_order() {
+	// Input is sorted z_order: frost, glass, frost, glass, glass, frost.
+	let items: Vec<(bool, usize)> = vec![
+		(false, 0),
+		(true, 1),
+		(false, 2),
+		(true, 3),
+		(true, 4),
+		(false, 5),
+	];
+	let runs = blur_runs(items);
+	let flattened: Vec<usize> = runs
+		.iter()
+		.flat_map(|(_, members)| members.iter())
+		.copied()
+		.collect();
+	assert_eq!(flattened, [0, 1, 2, 3, 4, 5]);
+	assert_eq!(
+		runs,
+		vec![
+			(false, vec![0]),
+			(true, vec![1]),
+			(false, vec![2]),
+			(true, vec![3, 4]),
+			(false, vec![5]),
+		]
+	);
+	assert!(blur_runs(Vec::<(bool, usize)>::new()).is_empty());
+}
+
+#[test]
+fn test_kawase_backdrop_cache_key_distinguishes_clip_rect() {
+	let mut cache = BackdropCache::default();
+	let surface = ObjectId::null();
+	let rect = [0, 0, 64, 64];
+	cache.store(surface.clone(), rect, Some([16, 16, 48, 48]), 1.0, 42);
+	assert!(cache.has(surface.clone(), rect, Some([16, 16, 48, 48]), 1.0, 42));
+	// A clip-only change with unchanged rect, scale and optics misses.
+	assert!(!cache.has(surface.clone(), rect, Some([8, 8, 56, 56]), 1.0, 42));
+	assert!(!cache.has(surface.clone(), rect, None, 1.0, 42));
+	assert!(!cache.has(surface.clone(), rect, Some([16, 16, 48, 48]), 1.0, 43));
+	// Storing the new clip makes it hit without disturbing the old entry.
+	cache.store(surface.clone(), rect, Some([8, 8, 56, 56]), 1.0, 42);
+	assert!(cache.has(surface.clone(), rect, Some([8, 8, 56, 56]), 1.0, 42));
+	assert!(cache.has(surface.clone(), rect, Some([16, 16, 48, 48]), 1.0, 42));
 }

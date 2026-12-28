@@ -3,10 +3,19 @@ use crate::material::ShadowProfile;
 use meniscus_core::theme::{Meniscus, Preferences};
 use wgpu::*;
 
+// One 256-byte slot per region, matching the Kawase optics ring, so many
+// regions can carry distinct uniforms through one bound layout.
+const SHADOW_SLOT_BYTES: usize = 256;
+const SHADOW_SLOTS: usize = 64;
+
 pub(super) struct ShadowPass {
 	pipeline: RenderPipeline,
 	uniform: Buffer,
 	group: BindGroup,
+	/// Next ring slot consumed by `draw`. Wraps at SHADOW_SLOTS. Writes
+	/// and passes are recorded in order on a single in-order queue, so a
+	/// slot is read by its pass before any later draw reuses it.
+	slot: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -154,9 +163,27 @@ impl Params {
 impl ShadowPass {
 	pub(super) fn new(device: &Device, format: TextureFormat) -> Self {
 		let shader = device.create_shader_module(include_wgsl!("shadow.wgsl"));
+		let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+			label: Some("Window shadow uniform layout"),
+			entries: &[BindGroupLayoutEntry {
+				binding: 0,
+				visibility: ShaderStages::FRAGMENT,
+				ty: BindingType::Buffer {
+					ty: BufferBindingType::Uniform,
+					has_dynamic_offset: true,
+					min_binding_size: std::num::NonZeroU64::new(80),
+				},
+				count: None,
+			}],
+		});
+		let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+			label: Some("Window shadow pipeline layout"),
+			bind_group_layouts: &[Some(&layout)],
+			immediate_size: 0,
+		});
 		let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
 			label: Some("Meniscus window shadow"),
-			layout: None,
+			layout: Some(&pipeline_layout),
 			vertex: VertexState {
 				module: &shader,
 				entry_point: Some("vertex"),
@@ -180,28 +207,33 @@ impl ShadowPass {
 			cache: None,
 		});
 		let uniform = device.create_buffer(&BufferDescriptor {
-			label: Some("Window shadow uniform"),
-			size: 80,
+			label: Some("Window shadow uniform ring"),
+			size: (SHADOW_SLOT_BYTES * SHADOW_SLOTS) as u64,
 			usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
 			mapped_at_creation: false,
 		});
 		let group = device.create_bind_group(&BindGroupDescriptor {
 			label: Some("Window shadow group"),
-			layout: &pipeline.get_bind_group_layout(0),
+			layout: &layout,
 			entries: &[BindGroupEntry {
 				binding: 0,
-				resource: uniform.as_entire_binding(),
+				resource: BindingResource::Buffer(BufferBinding {
+					buffer: &uniform,
+					offset: 0,
+					size: std::num::NonZeroU64::new(80),
+				}),
 			}],
 		});
 		Self {
 			pipeline,
 			uniform,
 			group,
+			slot: 0,
 		}
 	}
 
 	pub(super) fn draw(
-		&self,
+		&mut self,
 		encoder: &mut CommandEncoder,
 		queue: &Queue,
 		target_view: &TextureView,
@@ -214,7 +246,9 @@ impl ShadowPass {
 		let Some([x, y, w, h]) = params.scissor(target_size) else {
 			return;
 		};
-		queue.write_buffer(&self.uniform, 0, &params.pack());
+		let offset = (self.slot * SHADOW_SLOT_BYTES as u32) as u64;
+		queue.write_buffer(&self.uniform, offset, &params.pack());
+		self.slot = (self.slot + 1) % SHADOW_SLOTS as u32;
 		let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
 			color_attachments: &[Some(RenderPassColorAttachment {
 				view: target_view,
@@ -228,7 +262,7 @@ impl ShadowPass {
 			..Default::default()
 		});
 		pass.set_pipeline(&self.pipeline);
-		pass.set_bind_group(0, &self.group, &[]);
+		pass.set_bind_group(0, &self.group, &[offset as u32]);
 		pass.set_scissor_rect(x, y, w, h);
 		pass.draw(0..3, 0..1);
 	}

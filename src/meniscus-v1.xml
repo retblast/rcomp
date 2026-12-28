@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  meniscus_material_manager_v1, version 5.
+  meniscus_material_manager_v1, version 6.
 
   Single source of truth for the Meniscus materials protocol. GPUI and
   rcomp generate bindings from this file. See materials-v5.md in this
@@ -14,9 +14,11 @@
     5: FX profiles (including light aim and travel durations), motion
        profiles, shadow profiles, managed regions with quads, radii,
        and intent events, surface-local cursor light. (No version 4.)
+    6: add_managed_region_v6 with clip_rect and explicit z_order
+       (preserving v5 add_managed_region wire compatibility).
 -->
 <protocol name="meniscus_v1">
-  <interface name="meniscus_material_manager_v1" version="5">
+  <interface name="meniscus_material_manager_v1" version="6">
     <description summary="optional backdrop material and region hints for a surface">
       Version 1 sets one surface-local material rectangle on a layer
       surface, xdg_popup or xdg_toplevel. Version 2 adds cursor_light
@@ -24,8 +26,9 @@
       region list with a corner radius and an opaque semantic tag per
       region. Version 5 adds managed regions (stable region_id, quad
       geometry, corner radius, FX/motion/shadow profiles referenced by
-      id) and surface-local cursor light. Hints are double-buffered with the
-      target wl_surface and take effect with the next wl_surface.commit.
+      id) and surface-local cursor light. Version 6 adds an optional
+      clip rectangle and an explicit z_order to managed regions.
+      Hints are double-buffered with the target wl_surface and take effect with the next wl_surface.commit.
       The client draws its premultiplied tint and content; the
       compositor owns backdrop blur, refraction, absorption, rim light,
       overlay warping, and shadows. The compositor may omit blur or
@@ -263,6 +266,41 @@
       <arg name="x4" type="fixed"/>
       <arg name="y4" type="fixed"/>
       <arg name="radius" type="fixed"/>
+      <arg name="profile_id" type="string"/>
+      <arg name="motion_id" type="string"/>
+      <arg name="shadow_id" type="string"/>
+    </request>
+
+    <request name="add_managed_region_v6" since="6">
+      <description summary="append one managed region with clip rect and z-order">
+        Version 6 replacement for add_managed_region. Adds an optional
+        surface-local clip rectangle (clip_x, clip_y, clip_w, clip_h;
+        nonpositive clip_w or clip_h means clipped only to the surface)
+        and an explicit z_order integer elevation/layer index (higher
+        values composite above lower values). All other semantics match
+        add_managed_region. Clients batch all region and intent updates
+        for a frame before a single wl_surface.commit, and omit
+        redundant requests on unchanged idle frames. The pending list
+        takes effect on the next wl_surface.commit and persists until
+        replaced.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="region_id" type="uint"/>
+      <arg name="tag" type="string"/>
+      <arg name="x1" type="fixed"/>
+      <arg name="y1" type="fixed"/>
+      <arg name="x2" type="fixed"/>
+      <arg name="y2" type="fixed"/>
+      <arg name="x3" type="fixed"/>
+      <arg name="y3" type="fixed"/>
+      <arg name="x4" type="fixed"/>
+      <arg name="y4" type="fixed"/>
+      <arg name="radius" type="fixed"/>
+      <arg name="clip_x" type="fixed"/>
+      <arg name="clip_y" type="fixed"/>
+      <arg name="clip_w" type="fixed"/>
+      <arg name="clip_h" type="fixed"/>
+      <arg name="z_order" type="int"/>
       <arg name="profile_id" type="string"/>
       <arg name="motion_id" type="string"/>
       <arg name="shadow_id" type="string"/>

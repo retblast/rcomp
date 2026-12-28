@@ -95,7 +95,7 @@ impl Light {
 
 pub fn init(dh: &DisplayHandle) {
 	background::init(dh);
-	dh.create_global::<App, Manager, _>(5, ());
+	dh.create_global::<App, Manager, _>(6, ());
 }
 impl GlobalDispatch<Manager, ()> for App {
 	fn bind(
@@ -115,14 +115,27 @@ impl GlobalDispatch<Manager, ()> for App {
 
 /// One resolved backdrop region, ready for the Kawase pass.
 ///
-/// Regions paint bottom-to-top in list order. `optics` selects bevel
-/// refraction/fringe; `radius` is already clamped to half the shorter side.
+/// Regions paint bottom-to-top in z_order (stable on ties). `optics`
+/// selects bevel refraction/fringe; `radius` is already clamped to half
+/// the shorter side. `clip_rect`, when set, is the region's surface clip
+/// rectangle already converted to output pixels and intersected with
+/// `rect`, so the finish pass never writes outside it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placement {
 	pub tag: SurfaceTag,
 	/// Clipped rectangle in output pixels. Each placement is its own
 	/// scissored footprint; disjoint regions never share a bounding union.
 	pub rect: [i32; 4],
+	/// Optional clip rectangle in output pixels, intersected with `rect`.
+	/// Pixels outside it are never written by the backdrop pass.
+	pub clip_rect: Option<[i32; 4]>,
+	/// Explicit z_order from add_managed_region_v6 (0 for legacy hints);
+	/// higher values composite above lower values.
+	pub z_order: i32,
+	/// Stable region_id from add_managed_region[v6]; u32::MAX when unset.
+	pub region_id: u32,
+	/// Motion profile id carried from the request; empty when unset.
+	pub motion_id: String,
 	/// Clamped corner radius in logical surface pixels.
 	pub radius: f32,
 	pub optics: bool,
@@ -158,9 +171,19 @@ struct RegionHint {
 }
 #[derive(Clone)]
 struct ManagedRegionHint {
+	/// Stable region id, echoed on the resolved Placement.
+	region_id: u32,
 	tag: SurfaceTag,
 	rect: [f64; 4],
+	/// Optional surface-local clip rectangle in logical pixels
+	/// (clip_x, clip_y, clip_w, clip_h). Nonpositive clip_w or clip_h
+	/// means no clip beyond the surface.
+	clip_rect: [f64; 4],
 	radius: f64,
+	/// Explicit z_order elevation; higher values composite above lower.
+	z_order: i32,
+	/// Motion profile id referenced by the request.
+	motion_id: String,
 	fx: Option<FxProfile>,
 	shadow: Option<ShadowProfile>,
 }
@@ -246,9 +269,57 @@ impl Hint {
 			0.
 		};
 		self.managed.push(ManagedRegionHint {
+			region_id: u32::MAX,
 			tag,
 			rect,
+			clip_rect: [0., 0., 0., 0.],
 			radius,
+			z_order: 0,
+			motion_id: String::new(),
+			fx,
+			shadow,
+		});
+	}
+	/// Append one v6 managed region with clip rect and explicit z_order.
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "mirrors meniscus_material_manager_v1::add_managed_region_v6 fields"
+	)]
+	fn add_managed_region_v6(
+		&mut self,
+		region_id: u32,
+		tag: &str,
+		corners: [[f64; 2]; 4],
+		radius: f64,
+		clip: [f64; 4],
+		z_order: i32,
+		motion_id: &str,
+		fx: Option<FxProfile>,
+		shadow: Option<ShadowProfile>,
+	) {
+		self.material = None;
+		let Some(tag) = parse_tag(tag).filter(|tag| tag.wants_blur()) else {
+			return;
+		};
+		let Some(rect) = profiles::quad_bounds(corners) else {
+			return;
+		};
+		if self.managed.len() + self.regions.len() >= MAX_REGIONS {
+			return;
+		}
+		let radius = if radius.is_finite() {
+			radius.max(0.)
+		} else {
+			0.
+		};
+		self.managed.push(ManagedRegionHint {
+			region_id,
+			tag,
+			rect,
+			clip_rect: clip,
+			radius,
+			z_order,
+			motion_id: motion_id.to_string(),
 			fx,
 			shadow,
 		});
@@ -503,6 +574,55 @@ impl Dispatch<Manager, ()> for App {
 					);
 				});
 			}
+			Request::AddManagedRegionV6 {
+				surface,
+				region_id,
+				tag,
+				x1,
+				y1,
+				x2,
+				y2,
+				x3,
+				y3,
+				x4,
+				y4,
+				radius,
+				clip_x,
+				clip_y,
+				clip_w,
+				clip_h,
+				z_order,
+				profile_id,
+				motion_id,
+				shadow_id,
+			} => {
+				let (fx, shadow) = app
+					.material_profiles
+					.get(&client.id())
+					.map(|table| {
+						(
+							table.fx(&profile_id).cloned(),
+							table.shadow(&shadow_id).cloned(),
+						)
+					})
+					.unwrap_or((None, None));
+				with_states(&surface, |s| {
+					s.cached_state
+						.get::<Hint>()
+						.pending()
+						.add_managed_region_v6(
+							region_id,
+							&tag,
+							[[x1, y1], [x2, y2], [x3, y3], [x4, y4]],
+							radius,
+							[clip_x, clip_y, clip_w, clip_h],
+							z_order,
+							&motion_id,
+							fx,
+							shadow,
+						);
+				});
+			}
 			Request::SetIntent {
 				surface,
 				region_id,
@@ -585,6 +705,10 @@ pub fn regions(
 			rect,
 			radius: clamp_radius(Meniscus::default().radii.container as f64, rect, scale),
 			optics: material.optics,
+			clip_rect: None,
+			z_order: 0,
+			region_id: u32::MAX,
+			motion_id: String::new(),
 			optics_override: None,
 			absorption: 0.0,
 			rim_opacity: 0.0,
@@ -609,6 +733,10 @@ pub fn regions(
 			rect,
 			radius: clamp_radius(Meniscus::default().radii.container as f64, rect, scale),
 			optics: false,
+			clip_rect: None,
+			z_order: 0,
+			region_id: u32::MAX,
+			motion_id: String::new(),
 			optics_override: None,
 			absorption: 0.0,
 			rim_opacity: 0.0,
@@ -624,7 +752,7 @@ fn resolve_managed(
 	preferences: Preferences,
 	(gx, gy): (i32, i32),
 ) -> Vec<Placement> {
-	regions
+	let mut placements: Vec<Placement> = regions
 		.iter()
 		.filter_map(|region| {
 			let tag = effective_tag(region.tag, preferences);
@@ -632,10 +760,16 @@ fn resolve_managed(
 				return None;
 			}
 			let rect = clip_f64(region.rect, blit, scale, (gx, gy))?;
+			let clip_rect = clip_rect_to_output(region.clip_rect, blit, scale, (gx, gy))
+				.and_then(|clip| intersect_rect(rect, clip));
 			Some(Placement {
 				tag,
 				rect,
+				clip_rect,
 				radius: clamp_radius(region.radius, rect, scale),
+				z_order: region.z_order,
+				region_id: region.region_id,
+				motion_id: region.motion_id.clone(),
 				optics: true,
 				optics_override: region
 					.fx
@@ -646,7 +780,45 @@ fn resolve_managed(
 				blur_half_only: region.fx.as_ref().is_some_and(|fx| fx.blur_levels == 1),
 			})
 		})
-		.collect()
+		.collect();
+	// Composite bottom-to-top by explicit z_order (stable on ties). Glass
+	// and frost regions keep separate blur-depth batches in draw_backdrop,
+	// so interleaved layers are not reordered across depth groups.
+	placements.sort_by_key(|placement| placement.z_order);
+	placements
+}
+
+/// Convert a surface-local logical clip rectangle to output pixels,
+/// clamped to the blit destination. Returns None when no clip is set
+/// (nonpositive width or height, or non-finite values).
+fn clip_rect_to_output(
+	[x, y, w, h]: [f64; 4],
+	blit: Blit,
+	scale: f64,
+	(gx, gy): (i32, i32),
+) -> Option<[i32; 4]> {
+	if w <= 0. || h <= 0. || ![x, y, w, h].into_iter().all(f64::is_finite) {
+		return None;
+	}
+	let x = x - f64::from(gx);
+	let y = y - f64::from(gy);
+	let edge = |axis: usize, n: f64| {
+		let limit = blit.dst[axis].min(blit.clip[axis]);
+		let px = (n * scale).round().clamp(0., f64::from(limit));
+		blit.origin[axis].saturating_add(px as i32)
+	};
+	let r = [edge(0, x), edge(1, y), edge(0, x + w), edge(1, y + h)];
+	(r[2] > r[0] && r[3] > r[1]).then_some(r)
+}
+
+/// Intersect `clip` with `rect` (both [left, top, right, bottom] in
+/// output pixels), returning None when the intersection is empty.
+fn intersect_rect([l, t, r, b]: [i32; 4], [cl, ct, cr, cb]: [i32; 4]) -> Option<[i32; 4]> {
+	let x = l.max(cl);
+	let y = t.max(ct);
+	let right = r.min(cr);
+	let bottom = b.min(cb);
+	(right > x && bottom > y).then_some([x, y, right, bottom])
 }
 
 fn resolve_regions(
@@ -667,6 +839,10 @@ fn resolve_regions(
 			Some(Placement {
 				tag,
 				rect,
+				clip_rect: None,
+				z_order: 0,
+				region_id: u32::MAX,
+				motion_id: String::new(),
 				radius: clamp_radius(region.radius, rect, scale),
 				optics: true,
 				optics_override: None,
@@ -878,4 +1054,129 @@ fn test_material_legacy_material_stores_optics_flag() {
 	assert!(hint.material.is_none());
 	hint.set_material(Some(SurfaceTag::Glass), [0, 0, 10, 0], true);
 	assert!(hint.material.is_none());
+}
+
+#[test]
+fn test_managed_region_v6_preserves_region_id_motion_clip_and_z_order() {
+	let mut hint = Hint::default();
+	hint.set_material(Some(SurfaceTag::Glass), [0, 0, 100, 100], true);
+	hint.add_managed_region_v6(
+		7,
+		"glass",
+		[[0., 0.], [40., 0.], [40., 20.], [0., 20.]],
+		4.0,
+		[5., 5., 30., 10.],
+		3,
+		"motion-1",
+		None,
+		None,
+	);
+	// v6 replaces the legacy hint, like v5.
+	assert!(hint.material.is_none());
+	assert_eq!(hint.managed.len(), 1);
+	let m = &hint.managed[0];
+	assert_eq!(m.region_id, 7);
+	assert_eq!(m.motion_id, "motion-1");
+	assert_eq!(m.clip_rect, [5., 5., 30., 10.]);
+	assert_eq!(m.z_order, 3);
+	assert_eq!(m.radius, 4.0);
+	assert_eq!(m.tag, SurfaceTag::Glass);
+
+	// An invalid quad or a non-blur tag is dropped.
+	let mut bad = Hint::default();
+	bad.add_managed_region_v6(
+		1,
+		"unknown",
+		[[0., 0.], [0., 0.], [0., 0.], [0., 0.]],
+		0.,
+		[0., 0., 0., 0.],
+		0,
+		"",
+		None,
+		None,
+	);
+	assert!(bad.managed.is_empty());
+}
+
+#[test]
+fn test_managed_regions_sort_by_z_order_and_clip_rect() {
+	let blit = Blit {
+		opaque: false,
+		origin: [0, 0],
+		clip: [200, 200],
+		dst: [200, 200],
+		src: [0.; 4],
+	};
+	let normal = Preferences {
+		compositor_blur: BlurCapability::Supported,
+		..Default::default()
+	};
+	let quad = [[0., 0.], [40., 0.], [40., 20.], [0., 20.]];
+	let mut hint = Hint::default();
+	// Deliberately out of z_order.
+	hint.add_managed_region_v6(1, "glass", quad, 0., [0., 0., 0., 0.], 5, "m1", None, None);
+	hint.add_managed_region_v6(
+		2,
+		"glass",
+		quad,
+		0.,
+		[5., 5., 30., 10.],
+		1,
+		"m2",
+		None,
+		None,
+	);
+	hint.add_managed_region_v6(3, "glass", quad, 0., [0., 0., 0., 0.], 3, "m3", None, None);
+	let list = resolve_managed(&hint.managed, blit, 2., normal, (0, 0));
+	assert_eq!(list.len(), 3);
+	// Bottom-to-top by z_order, stable on ties.
+	assert_eq!(list[0].region_id, 2);
+	assert_eq!(list[0].z_order, 1);
+	assert_eq!(list[0].motion_id, "m2");
+	assert_eq!(list[0].rect, [0, 0, 80, 40]);
+	assert_eq!(list[0].clip_rect, Some([10, 10, 70, 30]));
+	assert_eq!(list[1].region_id, 3);
+	assert_eq!(list[1].z_order, 3);
+	assert_eq!(list[1].clip_rect, None);
+	assert_eq!(list[2].region_id, 1);
+	assert_eq!(list[2].z_order, 5);
+	assert_eq!(list[2].clip_rect, None);
+
+	// Equal z_order keeps insertion order (stable sort).
+	let mut tie = Hint::default();
+	tie.add_managed_region_v6(1, "glass", quad, 0., [0., 0., 0., 0.], 0, "a", None, None);
+	tie.add_managed_region_v6(2, "glass", quad, 0., [0., 0., 0., 0.], 0, "b", None, None);
+	let list = resolve_managed(&tie.managed, blit, 2., normal, (0, 0));
+	assert_eq!(list[0].region_id, 1);
+	assert_eq!(list[1].region_id, 2);
+
+	// Nonpositive clip_w means no clip beyond the surface.
+	let mut noclip = Hint::default();
+	noclip.add_managed_region_v6(1, "glass", quad, 0., [2., 2., -1., 5.], 0, "", None, None);
+	let list = resolve_managed(&noclip.managed, blit, 2., normal, (0, 0));
+	assert_eq!(list[0].clip_rect, None);
+
+	// Clip beyond the output clamps to the destination and an empty
+	// intersection yields no clip.
+	let mut beyond = Hint::default();
+	beyond.add_managed_region_v6(
+		1,
+		"glass",
+		quad,
+		0.,
+		[120., 0., 100., 20.],
+		0,
+		"",
+		None,
+		None,
+	);
+	let list = resolve_managed(&beyond.managed, blit, 2., normal, (0, 0));
+	assert_eq!(list[0].clip_rect, None);
+
+	// Clip partially outside the output is clamped to it.
+	let mut partial = Hint::default();
+	partial.add_managed_region_v6(1, "glass", quad, 0., [30., 0., 40., 20.], 0, "", None, None);
+	let list = resolve_managed(&partial.managed, blit, 2., normal, (0, 0));
+	assert_eq!(list[0].rect, [0, 0, 80, 40]);
+	assert_eq!(list[0].clip_rect, Some([60, 0, 80, 40]));
 }

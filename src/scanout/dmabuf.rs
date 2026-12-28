@@ -61,12 +61,24 @@ pub fn wgpu_format(code: Fourcc) -> Option<(TextureFormat, bool)> {
 	}
 }
 
-// wgpu 0.31 has no DMA-BUF feature flag. All devices in this crate are
-// created with `Backends::VULKAN`, and `create_texture_from_dmabuf` returns
-// an invalid texture on other backends, so this reports Vulkan presence.
+// wgpu 0.31 has no DMA-BUF feature flag. `create_texture_from_dmabuf`
+// only works on the Vulkan backend and returns an invalid texture on
+// others, so gate on the adapter's backend instead of assuming Vulkan.
 pub fn device_supports(device: &gpu::Device) -> bool {
-	let _ = device;
-	true
+	device.adapter_info().backend == gpu::Backend::Vulkan
+}
+
+/// Reject the invalid placeholder texture `create_texture_from_dmabuf`
+/// returns on failure (non-Vulkan backend or a failed Vulkan import)
+/// instead of wrapping it in `Ok`. An invalid texture still reports
+/// the requested format and size, so require a wgpu-core backing
+/// resource in addition to the descriptor match.
+fn imported_texture_valid(
+	texture: &gpu::Texture,
+	size: gpu::Extent3d,
+	format: TextureFormat,
+) -> bool {
+	texture.as_core().is_some() && texture.size() == size && texture.format() == format
 }
 
 pub fn can_import(dmabuf: &Dmabuf) -> bool {
@@ -77,6 +89,9 @@ pub fn can_import(dmabuf: &Dmabuf) -> bool {
 }
 
 pub fn import(device: &gpu::Device, dmabuf: &Dmabuf) -> Result<Imported> {
+	if !device_supports(device) {
+		return Err("Vulkan DMA-BUF import unavailable on this adapter".into());
+	}
 	if dmabuf.y_inverted() {
 		return Err("y-inverted DMA-BUF not supported".into());
 	}
@@ -117,6 +132,9 @@ pub fn import(device: &gpu::Device, dmabuf: &Dmabuf) -> Result<Imported> {
 	// modifier, stride, and offset.
 	let texture =
 		unsafe { device.create_texture_from_dmabuf(owned_fd, &desc, modifier, stride, offset) };
+	if !imported_texture_valid(&texture, size, format) {
+		return Err("DMA-BUF import returned an invalid texture".into());
+	}
 	let view = texture.create_view(&Default::default());
 	Ok(Imported {
 		texture,
@@ -166,7 +184,11 @@ pub fn import_target(
 	// SAFETY: `fd` is an owned PRIME DMA-BUF descriptor for a linear XRGB8888
 	// dumb buffer matching `width`, `height`, and `stride`. Vulkan takes
 	// ownership on success and closes it on failure.
-	Ok(unsafe { device.create_texture_from_dmabuf(fd, &desc, 0, stride, 0) })
+	let texture = unsafe { device.create_texture_from_dmabuf(fd, &desc, 0, stride, 0) };
+	if !imported_texture_valid(&texture, size, TextureFormat::Bgra8Unorm) {
+		return Err("DMA-BUF scanout target import returned an invalid texture".into());
+	}
+	Ok(texture)
 }
 
 #[cfg(test)]
