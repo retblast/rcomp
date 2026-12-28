@@ -21,6 +21,17 @@ fn remaining_wait(deadline: Instant, now: Instant) -> Option<Duration> {
 		.filter(|wait| !wait.is_zero())
 }
 
+fn needs_clear_for_direct(blit: crate::scale::Blit, size: (u32, u32)) -> bool {
+	if !blit.opaque {
+		return true;
+	}
+	let covers_x = blit.origin[0] <= 0
+		&& i64::from(blit.origin[0]) + i64::from(blit.dst[0]) >= i64::from(size.0);
+	let covers_y = blit.origin[1] <= 0
+		&& i64::from(blit.origin[1]) + i64::from(blit.dst[1]) >= i64::from(size.1);
+	!(covers_x && covers_y)
+}
+
 pub struct Overlay {
 	pub frame: (u32, u32, Vec<u8>),
 	pub origin: (i32, i32),
@@ -552,6 +563,80 @@ impl Scanout {
 impl Scanout {
 	pub fn can_import_dmabuf(&self, dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf) -> bool {
 		dmabuf::device_supports(&self.device) && dmabuf::can_import(dmabuf)
+	}
+
+	/// Import a standalone (fullscreen) DMA-BUF straight into `self.image`
+	/// without CPU staging readback. Returns `false` if Vulkan import fails
+	/// so the caller can fall back to `frame.copy()`.
+	///
+	/// This mutates `self.image` safely during triple-buffer `prepare_next`
+	/// only because `render_to_dmabuf` waits for the prior DMA-BUF copy
+	/// before returning.
+	pub fn upload_direct(
+		&mut self,
+		direct: &std::rc::Rc<crate::direct::Frame>,
+		blit: Option<crate::scale::Blit>,
+	) -> bool {
+		self.dmabufs.prune();
+		let size = self.image.size();
+		let scaler = self
+			.overlay
+			.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
+		let (tex_w, tex_h, opaque, group) =
+			match self
+				.dmabufs
+				.get_or_import(&self.device, direct, |v| scaler.bind_view(&self.device, v))
+			{
+				Ok((tex, group)) => (tex.texture.width(), tex.texture.height(), tex.opaque, group),
+				Err(err) => {
+					if self.stats {
+						eprintln!("KMS fullscreen dmabuf_import failed: {err}");
+					}
+					return false;
+				}
+			};
+		let mut blit = blit.unwrap_or(crate::scale::Blit {
+			opaque,
+			src: [0., 0., tex_w as f32, tex_h as f32],
+			dst: [tex_w, tex_h],
+			origin: [0, 0],
+			clip: [size.width, size.height],
+		});
+		blit.opaque = opaque;
+		self.lower = None;
+		self.tile_images.clear();
+		self.last_rim_boxes.clear();
+		let mut encoder = self.device.create_command_encoder(&Default::default());
+		// Clear only if the blitted frame does not cover the full output
+		// or is transparent.
+		if needs_clear_for_direct(blit, (size.width, size.height)) {
+			encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+				color_attachments: &[Some(gpu::RenderPassColorAttachment {
+					view: &self.image_view,
+					resolve_target: None,
+					depth_slice: None,
+					ops: gpu::Operations {
+						load: gpu::LoadOp::Clear(gpu::Color::BLACK),
+						store: gpu::StoreOp::Store,
+					},
+				})],
+				..Default::default()
+			});
+		}
+		scaler.paint(
+			&mut encoder,
+			&self.queue,
+			&self.image_view,
+			(size.width, size.height),
+			group,
+			blit,
+		);
+		self.queue.submit([encoder.finish()]);
+		self.history.add(region::Region::full(size));
+		if self.stats {
+			eprintln!("KMS fullscreen dmabuf_import=1 {tex_w}x{tex_h} upload_bytes=0");
+		}
+		true
 	}
 	fn retain_lower(&mut self, visible: bool) {
 		if !visible {
@@ -1573,6 +1658,39 @@ fn test_scanout_remaining_wait_expires_at_deadline() {
 		remaining_wait(deadline, deadline + Duration::from_millis(1)),
 		None
 	);
+}
+
+#[test]
+fn test_scanout_needs_clear_for_direct() {
+	let blit = |opaque: bool, origin: [i32; 2], dst: [u32; 2]| crate::scale::Blit {
+		opaque,
+		origin,
+		clip: dst,
+		src: [0., 0., dst[0] as f32, dst[1] as f32],
+		dst,
+	};
+	let size = (1920, 1080);
+	assert!(!needs_clear_for_direct(
+		blit(true, [0, 0], [1920, 1080]),
+		size
+	));
+	assert!(needs_clear_for_direct(
+		blit(false, [0, 0], [1920, 1080]),
+		size
+	));
+	assert!(needs_clear_for_direct(blit(true, [0, 0], [960, 540]), size));
+	assert!(needs_clear_for_direct(
+		blit(true, [10, 0], [1910, 1080]),
+		size
+	));
+	assert!(!needs_clear_for_direct(
+		blit(true, [-10, -10], [1930, 1090]),
+		size
+	));
+	assert!(needs_clear_for_direct(
+		blit(true, [-10, 0], [1920, 1080]),
+		size
+	));
 }
 
 #[test]
