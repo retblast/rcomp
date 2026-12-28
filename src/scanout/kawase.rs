@@ -304,27 +304,47 @@ fn params_hash(params: [f32; 12]) -> u64 {
 	hasher.finish()
 }
 
-/// One cached backdrop region: enough to decide whether a region's Kawase
-/// blur can be skipped because it is already present in the retained output.
-#[derive(Clone, Copy, Debug)]
-struct BackdropEntry {
+/// Key for one cached backdrop region. Every field that changes the
+/// rendered result or its painter order is part of the key, so a hit
+/// only skips a pass whose output is already in the retained frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BackdropCacheKey {
+	region_id: u32,
+	z_order: i32,
 	rect: [i32; 4],
 	clip: Option<[i32; 4]>,
+	glass: bool,
+	pads: [u32; 4],
 	scale_bits: u64,
 	params_hash: u64,
 }
 
-fn entry_matches(
-	entry: &BackdropEntry,
-	rect: [i32; 4],
-	clip: Option<[i32; 4]>,
-	scale: f64,
-	params_hash: u64,
-) -> bool {
-	entry.rect == rect
-		&& entry.clip == clip
-		&& entry.scale_bits == scale.to_bits()
-		&& entry.params_hash == params_hash
+impl BackdropCacheKey {
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "One argument per key field keeps call sites explicit."
+	)]
+	fn new(
+		region_id: u32,
+		z_order: i32,
+		rect: [i32; 4],
+		clip: Option<[i32; 4]>,
+		glass: bool,
+		pads: [u32; 4],
+		scale: f64,
+		params_hash: u64,
+	) -> Self {
+		Self {
+			region_id,
+			z_order,
+			rect,
+			clip,
+			glass,
+			pads,
+			scale_bits: scale.to_bits(),
+			params_hash,
+		}
+	}
 }
 
 /// Group items into consecutive runs sharing the same blur depth. Runs
@@ -341,63 +361,71 @@ fn blur_runs<T>(items: Vec<(bool, T)>) -> Vec<(bool, Vec<T>)> {
 	runs
 }
 
-/// Small cache keyed by surface, region rect, clip rect, output scale
-/// and filter parameters. Unchanged static backdrops skip redundant
-/// Kawase passes while the tile image is retained; the cache is
+/// Small cache keyed by surface and `BackdropCacheKey`. Current callers
+/// still pass `retained = false`, so the skip path is inactive: no
+/// caller yet proves damage, `z_order` and clip coverage for the
+/// retained tile. The cache is therefore only populated, never used
+/// to skip a pass, until a caller proves that coverage. The cache is
 /// cleared on output resize, preference or lock changes and on any
-/// damage that overlaps a region's filter margin.
+/// damage that overlaps a region's filter margin. Entries are kept in
+/// least-recently-used order and the total is bounded, so moving or
+/// re-clipping regions cannot grow it unboundedly.
 #[derive(Default)]
 pub(super) struct BackdropCache {
-	entries: std::collections::HashMap<ObjectId, Vec<BackdropEntry>>,
+	entries: Vec<(ObjectId, BackdropCacheKey)>,
 }
 
+const MAX_BACKDROP_CACHE_ENTRIES: usize = 64;
+
 impl BackdropCache {
-	fn has(
-		&self,
-		surface: ObjectId,
-		rect: [i32; 4],
-		clip: Option<[i32; 4]>,
-		scale: f64,
-		params_hash: u64,
-	) -> bool {
-		self.entries.get(&surface).is_some_and(|entries| {
-			entries
-				.iter()
-				.any(|entry| entry_matches(entry, rect, clip, scale, params_hash))
-		})
-	}
-
-	fn store(
-		&mut self,
-		surface: ObjectId,
-		rect: [i32; 4],
-		clip: Option<[i32; 4]>,
-		scale: f64,
-		params_hash: u64,
-	) {
-		let entries = self.entries.entry(surface).or_default();
-		let fresh = !entries
+	fn has(&mut self, surface: ObjectId, key: BackdropCacheKey) -> bool {
+		if let Some(pos) = self
+			.entries
 			.iter()
-			.any(|entry| entry_matches(entry, rect, clip, scale, params_hash));
-		if fresh {
-			entries.push(BackdropEntry {
-				rect,
-				clip,
-				scale_bits: scale.to_bits(),
-				params_hash,
-			});
-		}
-		const CAP: usize = 64;
-		if entries.len() > CAP {
-			entries.drain(..entries.len() - CAP);
+			.position(|(id, entry)| *id == surface && *entry == key)
+		{
+			let entry = self.entries.remove(pos);
+			self.entries.push(entry);
+			true
+		} else {
+			false
 		}
 	}
 
-	/// Drop the cached entry for `rect` so it is redrawn next frame.
-	fn drop_entry(&mut self, surface: ObjectId, rect: [i32; 4]) {
-		if let Some(entries) = self.entries.get_mut(&surface) {
-			entries.retain(|entry| entry.rect != rect);
+	fn store(&mut self, surface: ObjectId, key: BackdropCacheKey) {
+		if let Some(pos) = self
+			.entries
+			.iter()
+			.position(|(id, entry)| *id == surface && *entry == key)
+		{
+			let entry = self.entries.remove(pos);
+			self.entries.push(entry);
+			return;
 		}
+		self.entries.push((surface, key));
+		while self.entries.len() > MAX_BACKDROP_CACHE_ENTRIES {
+			let _ = self.entries.remove(0);
+		}
+	}
+
+	/// Drop the cached entry matching `key` exactly, including clip,
+	/// region_id and z_order, so unrelated clips of the same rect stay.
+	fn drop_entry(&mut self, surface: ObjectId, key: BackdropCacheKey) {
+		self.entries
+			.retain(|(id, entry)| !(*id == surface && *entry == key));
+	}
+
+	/// Drop every cached entry for `region_id` on `surface`.
+	#[cfg_attr(
+		not(test),
+		expect(
+			dead_code,
+			reason = "Reserved for region-removal invalidation; exercised by tests."
+		)
+	)]
+	fn invalidate_region(&mut self, surface: ObjectId, region_id: u32) {
+		self.entries
+			.retain(|(id, entry)| !(*id == surface && entry.region_id == region_id));
 	}
 
 	/// Clear every cached backdrop, e.g. on output resize, preference or lock
@@ -471,6 +499,8 @@ impl Scanout {
 			params: [f32; 12],
 			pads: [u32; 4],
 			hash: u64,
+			region_id: u32,
+			z_order: i32,
 		}
 		let mut prepared: Vec<Prepared> = Vec::new();
 		for (index, placement) in placements.iter().enumerate() {
@@ -512,13 +542,39 @@ impl Scanout {
 					};
 					d.iter().any(|rect| footprint.intersects(*rect))
 				}) {
-				self.backdrop_cache
-					.drop_entry(surface.clone(), placement.rect);
+				self.backdrop_cache.drop_entry(
+					surface.clone(),
+					BackdropCacheKey::new(
+						placement.region_id,
+						placement.z_order,
+						placement.rect,
+						clip,
+						glass,
+						pads,
+						scale,
+						hash,
+					),
+				);
 			}
+			// `retained` stays false for every current caller: no caller
+			// yet proves the retained tile still holds this backdrop
+			// (damage/z_order/clip changes are not fully covered), so
+			// never enable it until that invariant is established.
 			if retained
 				&& surface.as_ref().is_some_and(|surface| {
-					self.backdrop_cache
-						.has(surface.clone(), placement.rect, clip, scale, hash)
+					self.backdrop_cache.has(
+						surface.clone(),
+						BackdropCacheKey::new(
+							placement.region_id,
+							placement.z_order,
+							placement.rect,
+							clip,
+							glass,
+							pads,
+							scale,
+							hash,
+						),
+					)
 				}) {
 				continue;
 			}
@@ -534,6 +590,8 @@ impl Scanout {
 				params,
 				pads,
 				hash,
+				region_id: placement.region_id,
+				z_order: placement.z_order,
 			});
 		}
 		if prepared.is_empty() {
@@ -694,10 +752,16 @@ impl Scanout {
 						for member in chunk {
 							self.backdrop_cache.store(
 								surface.clone(),
-								member.rect,
-								member.clip,
-								scale,
-								member.hash,
+								BackdropCacheKey::new(
+									member.region_id,
+									member.z_order,
+									member.rect,
+									member.clip,
+									member.glass,
+									member.pads,
+									scale,
+									member.hash,
+								),
 							);
 						}
 					}
@@ -1108,19 +1172,147 @@ fn test_kawase_clamp_clip_rect_negative_and_out_of_bounds() {
 	assert_eq!(clamp_clip_rect([20, 40, 20, 60], 100, 80), None);
 }
 
+#[cfg(test)]
+fn test_backdrop_cache_key(
+	region_id: u32,
+	z_order: i32,
+	clip: Option<[i32; 4]>,
+) -> BackdropCacheKey {
+	BackdropCacheKey::new(
+		region_id,
+		z_order,
+		[0, 0, 64, 64],
+		clip,
+		false,
+		[20, 16, 6, 0],
+		1.0,
+		42,
+	)
+}
+
+#[cfg(test)]
+fn test_backdrop_cache_key_full(
+	region_id: u32,
+	glass: bool,
+	pads: [u32; 4],
+	params_hash: u64,
+) -> BackdropCacheKey {
+	BackdropCacheKey::new(
+		region_id,
+		0,
+		[0, 0, 64, 64],
+		None,
+		glass,
+		pads,
+		1.0,
+		params_hash,
+	)
+}
+
 #[test]
-fn test_kawase_backdrop_cache_key_distinguishes_clip_rect() {
+fn test_kawase_backdrop_cache_key_hits_identical_and_misses_single_field_changes() {
 	let mut cache = BackdropCache::default();
 	let surface = ObjectId::null();
-	let rect = [0, 0, 64, 64];
-	cache.store(surface.clone(), rect, Some([16, 16, 48, 48]), 1.0, 42);
-	assert!(cache.has(surface.clone(), rect, Some([16, 16, 48, 48]), 1.0, 42));
-	// A clip-only change with unchanged rect, scale and optics misses.
-	assert!(!cache.has(surface.clone(), rect, Some([8, 8, 56, 56]), 1.0, 42));
-	assert!(!cache.has(surface.clone(), rect, None, 1.0, 42));
-	assert!(!cache.has(surface.clone(), rect, Some([16, 16, 48, 48]), 1.0, 43));
-	// Storing the new clip makes it hit without disturbing the old entry.
-	cache.store(surface.clone(), rect, Some([8, 8, 56, 56]), 1.0, 42);
-	assert!(cache.has(surface.clone(), rect, Some([8, 8, 56, 56]), 1.0, 42));
-	assert!(cache.has(surface.clone(), rect, Some([16, 16, 48, 48]), 1.0, 42));
+	let key = test_backdrop_cache_key(1, 0, Some([16, 16, 48, 48]));
+	cache.store(surface.clone(), key);
+	assert!(cache.has(surface.clone(), key));
+	assert!(!cache.has(
+		surface.clone(),
+		test_backdrop_cache_key(1, 0, Some([8, 8, 56, 56]))
+	));
+	assert!(!cache.has(surface.clone(), test_backdrop_cache_key(1, 0, None)));
+	assert!(!cache.has(
+		surface.clone(),
+		test_backdrop_cache_key(1, 1, Some([16, 16, 48, 48]))
+	));
+	assert!(!cache.has(
+		surface.clone(),
+		test_backdrop_cache_key(2, 0, Some([16, 16, 48, 48]))
+	));
+}
+
+#[test]
+fn test_kawase_backdrop_cache_drop_entry_matches_clip_exactly() {
+	let mut cache = BackdropCache::default();
+	let surface = ObjectId::null();
+	let first = test_backdrop_cache_key(1, 0, Some([16, 16, 48, 48]));
+	let second = test_backdrop_cache_key(1, 0, Some([8, 8, 56, 56]));
+	cache.store(surface.clone(), first);
+	cache.store(surface.clone(), second);
+	cache.drop_entry(surface.clone(), first);
+	assert!(!cache.has(surface.clone(), first));
+	assert!(cache.has(surface.clone(), second));
+	cache.invalidate_region(surface.clone(), 1);
+	assert!(!cache.has(surface.clone(), second));
+}
+
+#[test]
+fn test_kawase_backdrop_cache_evicts_oldest_when_full() {
+	let mut cache = BackdropCache::default();
+	let surface = ObjectId::null();
+	for region_id in 0..=MAX_BACKDROP_CACHE_ENTRIES as u32 {
+		cache.store(surface.clone(), test_backdrop_cache_key(region_id, 0, None));
+	}
+	assert_eq!(cache.entries.len(), MAX_BACKDROP_CACHE_ENTRIES);
+	assert!(!cache.has(surface.clone(), test_backdrop_cache_key(0, 0, None)));
+	assert!(cache.has(
+		surface.clone(),
+		test_backdrop_cache_key(MAX_BACKDROP_CACHE_ENTRIES as u32, 0, None)
+	));
+}
+
+#[test]
+fn test_kawase_backdrop_cache_has_promotes_recency() {
+	let mut cache = BackdropCache::default();
+	let surface = ObjectId::null();
+	for region_id in 0..MAX_BACKDROP_CACHE_ENTRIES as u32 {
+		cache.store(surface.clone(), test_backdrop_cache_key(region_id, 0, None));
+	}
+	// Hit the oldest entry; it must move to the most-recent end.
+	assert!(cache.has(surface.clone(), test_backdrop_cache_key(0, 0, None)));
+	cache.store(
+		surface.clone(),
+		test_backdrop_cache_key(MAX_BACKDROP_CACHE_ENTRIES as u32, 0, None),
+	);
+	assert_eq!(cache.entries.len(), MAX_BACKDROP_CACHE_ENTRIES);
+	assert!(cache.has(surface.clone(), test_backdrop_cache_key(0, 0, None)));
+	assert!(!cache.has(surface.clone(), test_backdrop_cache_key(1, 0, None)));
+}
+
+#[test]
+fn test_kawase_backdrop_cache_duplicate_store_promotes_recency() {
+	let mut cache = BackdropCache::default();
+	let surface = ObjectId::null();
+	for region_id in 0..MAX_BACKDROP_CACHE_ENTRIES as u32 {
+		cache.store(surface.clone(), test_backdrop_cache_key(region_id, 0, None));
+	}
+	cache.store(surface.clone(), test_backdrop_cache_key(0, 0, None));
+	cache.store(
+		surface.clone(),
+		test_backdrop_cache_key(MAX_BACKDROP_CACHE_ENTRIES as u32, 0, None),
+	);
+	assert_eq!(cache.entries.len(), MAX_BACKDROP_CACHE_ENTRIES);
+	assert!(cache.has(surface.clone(), test_backdrop_cache_key(0, 0, None)));
+	assert!(!cache.has(surface.clone(), test_backdrop_cache_key(1, 0, None)));
+}
+
+#[test]
+fn test_kawase_backdrop_cache_key_misses_on_glass_pads_and_params_hash() {
+	let mut cache = BackdropCache::default();
+	let surface = ObjectId::null();
+	let base = test_backdrop_cache_key_full(1, false, [20, 16, 6, 0], 42);
+	cache.store(surface.clone(), base);
+	assert!(cache.has(surface.clone(), base));
+	assert!(!cache.has(
+		surface.clone(),
+		test_backdrop_cache_key_full(1, true, [20, 16, 6, 0], 42)
+	));
+	assert!(!cache.has(
+		surface.clone(),
+		test_backdrop_cache_key_full(1, false, [39, 0, 0, 0], 42)
+	));
+	assert!(!cache.has(
+		surface.clone(),
+		test_backdrop_cache_key_full(1, false, [20, 16, 6, 0], 43)
+	));
 }
