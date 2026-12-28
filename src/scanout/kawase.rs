@@ -640,7 +640,9 @@ impl Scanout {
 				ordered.sort_by_key(|m| m.index);
 				for chunk in ordered.chunks(OPTICS_SLOTS) {
 					if optics_cursor + chunk.len() > OPTICS_SLOTS {
-						optics_cursor = 0;
+						// Do not wrap and overwrite optics slots already referenced
+						// by earlier draws in this unsubmitted encoder.
+						break;
 					}
 					let base_slot = optics_cursor;
 					optics_cursor += chunk.len();
@@ -674,18 +676,17 @@ impl Scanout {
 							&scratch.finish,
 							&[((base_slot + slot) * OPTICS_SLOT_BYTES) as u32],
 						);
-						let [clip_l, clip_t, clip_r, clip_b] = member.clip.unwrap_or([
+						let clip = member.clip.unwrap_or([
 							member.l as i32,
 							member.t as i32,
 							member.r as i32,
 							member.b as i32,
 						]);
-						pass.set_scissor_rect(
-							clip_l as u32,
-							clip_t as u32,
-							(clip_r - clip_l) as u32,
-							(clip_b - clip_t) as u32,
-						);
+						let Some([cx, cy, cw, ch]) = clamp_clip_rect(clip, size.width, size.height)
+						else {
+							continue;
+						};
+						pass.set_scissor_rect(cx, cy, cw, ch);
 						pass.draw(0..3, origin..origin + 1);
 					}
 					blur_passes += 1;
@@ -1074,6 +1075,37 @@ fn test_kawase_blur_runs_preserve_interleaved_depth_order() {
 		]
 	);
 	assert!(blur_runs(Vec::<(bool, usize)>::new()).is_empty());
+}
+
+/// Clamp a signed `[l, t, r, b]` clip rectangle to `[0..width, 0..height]`
+/// before casting to `u32` so negative coordinates cannot wrap around.
+/// Returns `None` when the clamped rectangle is empty.
+fn clamp_clip_rect(clip: [i32; 4], width: u32, height: u32) -> Option<[u32; 4]> {
+	let max_w = i32::try_from(width).unwrap_or(i32::MAX);
+	let max_h = i32::try_from(height).unwrap_or(i32::MAX);
+	let l = clip[0].clamp(0, max_w);
+	let t = clip[1].clamp(0, max_h);
+	let r = clip[2].clamp(0, max_w);
+	let b = clip[3].clamp(0, max_h);
+	if l >= r || t >= b {
+		return None;
+	}
+	Some([l as u32, t as u32, (r - l) as u32, (b - t) as u32])
+}
+
+#[test]
+fn test_kawase_clamp_clip_rect_negative_and_out_of_bounds() {
+	assert_eq!(
+		clamp_clip_rect([-10, -20, 30, 40], 100, 80),
+		Some([0, 0, 30, 40])
+	);
+	assert_eq!(
+		clamp_clip_rect([50, 60, 150, 120], 100, 80),
+		Some([50, 60, 50, 20])
+	);
+	assert_eq!(clamp_clip_rect([-50, -50, 0, 40], 100, 80), None);
+	assert_eq!(clamp_clip_rect([120, 10, 140, 40], 100, 80), None);
+	assert_eq!(clamp_clip_rect([20, 40, 20, 60], 100, 80), None);
 }
 
 #[test]
