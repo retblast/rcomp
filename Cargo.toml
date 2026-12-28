@@ -8,7 +8,7 @@ zbus = "5.19"
 async-channel = "2.5"
 async-io = "2.6"
 futures-lite = "2.6"
-meniscus-core = { git = "https://github.com/retblast/meniscus.git", rev = "6cc7be19f0b903322025731d8376924f6798f4cc" }
+meniscus-core = { git = "https://github.com/retblast/meniscus.git", rev = "a14e2c287d1e7fb8ae6ede5bdb9cc6eefd23ba35" }
 wayland-scanner = "0.31.11"
 bitflags = "2"
 serde = { version = "1", features = ["derive", "rc"] }

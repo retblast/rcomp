@@ -19,7 +19,19 @@ pkgs.rustPlatform.buildRustPackage {
     ];
   };
   cargoLock.lockFile = ./Cargo.lock;
-  cargoLock.outputHashes."meniscus-core-0.1.0" = "sha256-LsX3DzfAIZ/s6qh3gPAy+/IIRLBEHxwjKL+sXMBht0Y=";
+  cargoLock.outputHashes = {
+    "meniscus-core-0.3.0" = "sha256-KjErOdH7UcE8Pwv9yBVYApzP6Cvk3rn4q+Qz8hgX5i0=";
+    "naga-31.0.1" = "sha256-36bQyHuERQ5PB8V6osOC7w5vs4AjkfGbY1eoJ91dBLA=";
+    "naga-types-31.0.1" = "sha256-36bQyHuERQ5PB8V6osOC7w5vs4AjkfGbY1eoJ91dBLA=";
+    "wgpu-31.0.1" = "sha256-36bQyHuERQ5PB8V6osOC7w5vs4AjkfGbY1eoJ91dBLA=";
+    "wgpu-core-31.0.1" = "sha256-36bQyHuERQ5PB8V6osOC7w5vs4AjkfGbY1eoJ91dBLA=";
+    "wgpu-core-deps-linux-android-bsd-31.0.1" = "sha256-36bQyHuERQ5PB8V6osOC7w5vs4AjkfGbY1eoJ91dBLA=";
+    "wgpu-core-deps-windows-31.0.1" = "sha256-36bQyHuERQ5PB8V6osOC7w5vs4AjkfGbY1eoJ91dBLA=";
+    "wgpu-hal-31.0.1" = "sha256-36bQyHuERQ5PB8V6osOC7w5vs4AjkfGbY1eoJ91dBLA=";
+    "wgpu-naga-bridge-31.0.1" = "sha256-36bQyHuERQ5PB8V6osOC7w5vs4AjkfGbY1eoJ91dBLA=";
+    "wgpu-sync-31.0.1" = "sha256-36bQyHuERQ5PB8V6osOC7w5vs4AjkfGbY1eoJ91dBLA=";
+    "wgpu-types-31.0.1" = "sha256-36bQyHuERQ5PB8V6osOC7w5vs4AjkfGbY1eoJ91dBLA=";
+  };
 
   nativeBuildInputs = [ pkgs.pkg-config ];
   buildInputs = with pkgs; [
