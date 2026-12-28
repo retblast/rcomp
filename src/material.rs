@@ -253,6 +253,9 @@ impl Hint {
 		fx: Option<FxProfile>,
 		shadow: Option<ShadowProfile>,
 	) {
+		if self.managed.len() + self.regions.len() >= MAX_REGIONS {
+			return;
+		}
 		self.material = None;
 		let Some(tag) = parse_tag(tag).filter(|tag| tag.wants_blur()) else {
 			return;
@@ -260,9 +263,6 @@ impl Hint {
 		let Some(rect) = profiles::quad_bounds(corners) else {
 			return;
 		};
-		if self.managed.len() + self.regions.len() >= MAX_REGIONS {
-			return;
-		}
 		let radius = if radius.is_finite() {
 			radius.max(0.)
 		} else {
@@ -297,6 +297,9 @@ impl Hint {
 		fx: Option<FxProfile>,
 		shadow: Option<ShadowProfile>,
 	) {
+		if self.managed.len() + self.regions.len() >= MAX_REGIONS {
+			return;
+		}
 		self.material = None;
 		let Some(tag) = parse_tag(tag).filter(|tag| tag.wants_blur()) else {
 			return;
@@ -304,9 +307,6 @@ impl Hint {
 		let Some(rect) = profiles::quad_bounds(corners) else {
 			return;
 		};
-		if self.managed.len() + self.regions.len() >= MAX_REGIONS {
-			return;
-		}
 		let radius = if radius.is_finite() {
 			radius.max(0.)
 		} else {
@@ -983,6 +983,26 @@ fn test_material_hint_set_clear_add_and_limit() {
 		hint.regions[MAX_REGIONS - 1].rect[0],
 		MAX_REGIONS as f64 - 1.
 	);
+}
+
+#[test]
+fn test_material_add_managed_region_capacity_preserves_legacy_hint() {
+	let mut hint = Hint::default();
+	hint.set_material(Some(SurfaceTag::Glass), [0, 0, 10, 10], true);
+	let legacy = hint.material;
+	for i in 0..MAX_REGIONS {
+		hint.add_region("frost", [i as f64, 0., 20., 10.], 5.);
+	}
+	// Restore legacy hint directly without clearing `regions` so we can
+	// verify capacity rejection does not clear it.
+	hint.material = legacy;
+	let quad = [[0., 0.], [20., 0.], [20., 10.], [0., 10.]];
+	hint.add_managed_region("glass", quad, 5., None, None);
+	assert!(hint.material.is_some());
+	assert!(hint.managed.is_empty());
+	hint.add_managed_region_v6(1, "glass", quad, 5., [0., 0., 20., 10.], 0, "", None, None);
+	assert!(hint.material.is_some());
+	assert!(hint.managed.is_empty());
 }
 
 #[test]
