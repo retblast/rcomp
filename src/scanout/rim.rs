@@ -153,6 +153,22 @@ impl Params {
 		(x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
 	}
 
+	/// Bounds that must be restored before a rim repaint: the union of the
+	/// previous and current scissor regions. Restoring only the current
+	/// region leaves pixels from a previous rim (which moved with the
+	/// cursor, resized, or disappeared) on screen; restoring only the
+	/// previous region clips the new rim. `None` when neither rim drew.
+	pub(super) fn dirty_box(
+		prev: Option<super::region::Region>,
+		curr: Option<super::region::Region>,
+	) -> Option<super::region::Region> {
+		match (prev, curr) {
+			(Some(a), Some(b)) => Some(a.union(b)),
+			(Some(a), None) | (None, Some(a)) => Some(a),
+			(None, None) => None,
+		}
+	}
+
 	pub(super) fn scissor_region(self, target_size: (u32, u32)) -> Option<super::region::Region> {
 		let [x, y, w, h] = self.scissor(target_size)?;
 		Some(super::region::Region {
@@ -403,6 +419,34 @@ mod tests {
 			]
 		);
 		assert_eq!(params.width_px, tokens.droplet.rim_light.width * 2.0);
+	}
+
+	#[test]
+	fn test_rim_dirty_box_unions_prev_and_curr() {
+		let a = super::super::region::Region {
+			x: 10,
+			y: 10,
+			right: 50,
+			bottom: 40,
+		};
+		let b = super::super::region::Region {
+			x: 40,
+			y: 30,
+			right: 90,
+			bottom: 80,
+		};
+		assert_eq!(
+			Params::dirty_box(Some(a), Some(b)),
+			Some(super::super::region::Region {
+				x: 10,
+				y: 10,
+				right: 90,
+				bottom: 80,
+			})
+		);
+		assert_eq!(Params::dirty_box(Some(a), None), Some(a));
+		assert_eq!(Params::dirty_box(None, Some(b)), Some(b));
+		assert_eq!(Params::dirty_box(None, None), None);
 	}
 
 	#[test]
