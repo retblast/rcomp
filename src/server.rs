@@ -328,7 +328,17 @@ pub struct App {
 	pub(crate) seat: Seat<Self>,
 }
 pub fn init(standalone: bool) -> crate::Result<(Display<App>, App, ListeningSocket)> {
-	let listener = ListeningSocket::bind_auto("rcomp", 0..32)?;
+	init_with(standalone, None)
+}
+
+pub fn init_with(
+	standalone: bool,
+	socket: Option<std::ffi::OsString>,
+) -> crate::Result<(Display<App>, App, ListeningSocket)> {
+	let listener = match socket {
+		Some(name) => ListeningSocket::bind(name)?,
+		None => ListeningSocket::bind_auto("rcomp", 0..32)?,
+	};
 	let shortcuts = crate::shortcuts::Shortcuts::new(
 		listener.socket_name().ok_or("missing socket")?.to_owned(),
 	);
