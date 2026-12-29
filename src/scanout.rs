@@ -23,7 +23,9 @@ fn remaining_wait(deadline: Instant, now: Instant) -> Option<Duration> {
 
 fn needs_clear_for_direct(blit: crate::scale::Blit, size: (u32, u32)) -> bool {
 	if !blit.opaque {
-		return true;
+		// A translucent frame blends over the previous backdrop instead
+		// of clearing it to black.
+		return false;
 	}
 	let covers_x = blit.origin[0] <= 0
 		&& i64::from(blit.origin[0]) + i64::from(blit.dst[0]) >= i64::from(size.0);
@@ -62,6 +64,10 @@ pub struct Scanout {
 	lower: Option<LowerLayer>,
 	tile_images: Vec<Option<region::Region>>,
 	last_rim_boxes: Vec<Option<region::Region>>,
+	last_panel_bounds: Vec<(
+		smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+		region::Region,
+	)>,
 	clear: Option<blit::Clear>,
 	pub(crate) stats: bool,
 	overlay: Option<blit::Scaler>,
@@ -149,6 +155,7 @@ impl Scanout {
 			lower: None,
 			tile_images: Vec::new(),
 			last_rim_boxes: Vec::new(),
+			last_panel_bounds: Vec::new(),
 			clear: None,
 			stats: std::env::var_os("RCOMP_FRAME_STATS").is_some_and(|v| v != "0" && !v.is_empty()),
 			overlay: None,
@@ -603,7 +610,9 @@ impl Scanout {
 			clip: [size.width, size.height],
 		});
 		blit.opaque = opaque;
-		self.lower = None;
+		if blit.opaque {
+			self.lower = None;
+		}
 		self.tile_images.clear();
 		self.last_rim_boxes.clear();
 		let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -956,7 +965,7 @@ impl Scanout {
 					blit,
 					scene.scale.factor(),
 					!scene.floating,
-					(false, None),
+					(false, None, None),
 				);
 			}
 			// Invariant: drop shadows are drawn only for floating windows.
@@ -1175,6 +1184,31 @@ impl Scanout {
 				right: bounds.right.min(img_w),
 				bottom: bounds.bottom.min(img_h),
 			};
+			// Restore the previously painted bounds too: a shrink or move
+			// vacates area outside the new bounds, and the Kawase filter
+			// footprint extends past the rect. Expand by the filter margin.
+			let margin = kawase::max_blur_halo_margin(scene.scale.factor());
+			if let Some((_, prev)) = self
+				.last_panel_bounds
+				.iter()
+				.find(|(surf, _)| surf == surface)
+			{
+				let expanded = region::Region {
+					x: prev.x.saturating_sub(margin),
+					y: prev.y.saturating_sub(margin),
+					right: (prev.right + margin).min(img_w),
+					bottom: (prev.bottom + margin).min(img_h),
+				};
+				if self
+					.tile_images
+					.iter()
+					.flatten()
+					.any(|tile| tile.intersects(expanded))
+				{
+					return None;
+				}
+				rects.push(expanded);
+			}
 			// Narrow to committed buffer damage rects when safe (no subsurfaces
 			// and no material backdrop that would double-blend outside the rect).
 			let sub_rects = if panel.subsurfaces.is_empty() && !crate::material::has_hint(surface) {
@@ -1349,6 +1383,18 @@ impl Scanout {
 			}
 			let r = panel.rect;
 			blit.origin = [px(r.x), px(r.y)];
+			if above {
+				let pr = region::Region {
+					x: px(r.x).max(0) as u32,
+					y: px(r.y).max(0) as u32,
+					right: px(r.x + r.w).max(0) as u32,
+					bottom: px(r.y + r.h).max(0) as u32,
+				};
+				self.last_panel_bounds
+					.retain(|(surf, _)| surf != panel.surface());
+				self.last_panel_bounds.push((panel.surface().clone(), pr));
+			}
+
 			blit.clip = [
 				(px(r.x + r.w) - px(r.x)) as u32,
 				(px(r.y + r.h) - px(r.y)) as u32,
@@ -1361,7 +1407,11 @@ impl Scanout {
 				blit,
 				scene.scale.factor(),
 				false,
-				(false, None),
+				(
+					false,
+					None,
+					(!panel_clips.is_empty()).then_some(panel_clips.as_slice()),
+				),
 			);
 			let scaler = self
 				.overlay
@@ -1523,7 +1573,7 @@ impl Scanout {
 				blit,
 				scene.scale.factor(),
 				false,
-				(false, None),
+				(false, None, None),
 			);
 		}
 		let scaler = self
@@ -1614,7 +1664,7 @@ impl Scanout {
 			blit,
 			scene.scale.factor(),
 			false,
-			(false, None),
+			(false, None, None),
 		);
 		let scaler = self
 			.overlay
@@ -1674,7 +1724,7 @@ fn test_scanout_needs_clear_for_direct() {
 		blit(true, [0, 0], [1920, 1080]),
 		size
 	));
-	assert!(needs_clear_for_direct(
+	assert!(!needs_clear_for_direct(
 		blit(false, [0, 0], [1920, 1080]),
 		size
 	));

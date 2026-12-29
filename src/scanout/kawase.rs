@@ -2,9 +2,7 @@
 //! the requested rectangle plus the filter footprint of subsequent passes.
 use super::Scanout;
 use crate::material::Placement;
-#[cfg(test)]
-use meniscus_core::theme::BlurCapability;
-use meniscus_core::theme::{Preferences, SurfaceTag};
+use meniscus_core::theme::{BlurCapability, Preferences, SurfaceTag};
 use smithay::reexports::wayland_server::{
 	Resource, backend::ObjectId, protocol::wl_surface::WlSurface,
 };
@@ -199,6 +197,26 @@ impl Pyramid {
 	}
 }
 
+/// Intersect a placement's finish clip with output-pixel damage clips.
+/// Returns `None` when no clip touches the placement rect.
+fn intersect_clip(
+	clip: Option<[i32; 4]>,
+	rect: [i32; 4],
+	clips: &[super::region::Region],
+) -> Option<[i32; 4]> {
+	let base: [i32; 4] = clip.unwrap_or(rect);
+	for d in clips {
+		let left = base[0].max(d.x as i32);
+		let top = base[1].max(d.y as i32);
+		let right = base[2].min(d.right as i32);
+		let bottom = base[3].min(d.bottom as i32);
+		if right > left && bottom > top {
+			return Some([left, top, right, bottom]);
+		}
+	}
+	None
+}
+
 // Keep the half and quarter grids aligned with the output, even at the far
 // edge of an odd-sized display. Grow in buckets to absorb small resizes.
 fn span(start: u32, end: u32, limit: u32, previous: u32, pad: u32) -> (u32, u32) {
@@ -284,6 +302,34 @@ fn filter_padding(glass: bool, params: &[f32; 12]) -> [u32; 4] {
 	} else {
 		[20 + shift, 16 + shift, half, 0]
 	}
+}
+
+/// Maximum blur halo, in output pixels, past a panel rect.
+///
+/// Derived from the pads `filter_padding` actually produces for every
+/// surface tag and blur depth at `scale`, so callers that restore or
+/// repaint around a previous panel bounds cover the full footprint.
+/// The rect size does not affect the pads, so a fixed probe rect is used.
+pub(super) fn max_blur_halo_margin(scale: f64) -> u32 {
+	let prefs = Preferences {
+		compositor_blur: BlurCapability::Supported,
+		..Default::default()
+	};
+	[
+		SurfaceTag::Glass,
+		SurfaceTag::Frost,
+		SurfaceTag::DarkFrost,
+		SurfaceTag::None,
+		SurfaceTag::Paper,
+	]
+	.into_iter()
+	.flat_map(|tag| [true, false].into_iter().map(move |glass| (tag, glass)))
+	.map(|(tag, glass)| {
+		let params = optics_params(tag, [0, 0, 100, 100], scale, prefs, None, 12.0, None);
+		*filter_padding(glass, &params).iter().max().unwrap_or(&0)
+	})
+	.max()
+	.unwrap_or(0)
 }
 
 fn optics_bytes(values: [f32; 12]) -> [u8; 48] {
@@ -443,7 +489,11 @@ impl Scanout {
 		blit: crate::scale::Blit,
 		scale: f64,
 		tiled: bool,
-		context: (bool, Option<&[super::region::Region]>),
+		context: (
+			bool,
+			Option<&[super::region::Region]>,
+			Option<&[super::region::Region]>,
+		),
 	) {
 		let placements = crate::material::regions(surface, blit, scale, self.preferences);
 		if placements.is_empty() {
@@ -477,9 +527,13 @@ impl Scanout {
 		surface: Option<ObjectId>,
 		scale: f64,
 		tiled: bool,
-		context: (bool, Option<&[super::region::Region]>),
+		context: (
+			bool,
+			Option<&[super::region::Region]>,
+			Option<&[super::region::Region]>,
+		),
 	) {
-		let (retained, damage) = context;
+		let (retained, damage, clips) = context;
 		let size = self.image.size();
 		let pyramid = self
 			.pyramid
@@ -530,8 +584,16 @@ impl Scanout {
 			let pads = filter_padding(glass, &params);
 			let hash = params_hash(params);
 			// Already intersected with the rect by the resolver
-			// (`resolve_managed`); use it as-is for the finish scissor.
-			let clip = placement.clip_rect;
+			// (`resolve_managed`). When the caller only repainted part of
+			// the panel, intersect with those clips so the blur never
+			// re-blends over content that was not redrawn.
+			let clip = match clips {
+				Some(clips) => intersect_clip(placement.clip_rect, placement.rect, clips),
+				_ => placement.clip_rect,
+			};
+			if clip.is_none() && clips.is_some() {
+				continue;
+			}
 			if let Some(surface) = &surface
 				&& damage.is_some_and(|d| {
 					let footprint = super::region::Region {
@@ -793,6 +855,30 @@ impl Scanout {
 }
 
 #[test]
+fn test_kawase_intersect_clip_clamps_to_damage_and_misses_outside() {
+	use super::region::Region;
+	let clip = [10, 10, 110, 60];
+	let clips = [Region {
+		x: 50,
+		y: 20,
+		right: 200,
+		bottom: 200,
+	}];
+	assert_eq!(
+		intersect_clip(Some(clip), clip, &clips),
+		Some([50, 20, 110, 60])
+	);
+	let outside = [Region {
+		x: 200,
+		y: 200,
+		right: 300,
+		bottom: 300,
+	}];
+	assert_eq!(intersect_clip(Some(clip), clip, &outside), None);
+	assert_eq!(intersect_clip(None, clip, &clips), Some([50, 20, 110, 60]));
+}
+
+#[test]
 fn test_kawase_span_preserves_filter_grid_and_padding() {
 	for pad in [6, 20, 31, 39, 45] {
 		for limit in [1, 127, 128, 129, 130, 131, 799, 1280, 3841] {
@@ -846,6 +932,44 @@ fn test_kawase_filter_padding_includes_outer_channel() {
 		filter_padding(false, &params(SurfaceTag::None)),
 		[20, 16, 6, 0]
 	);
+}
+
+#[test]
+fn test_kawase_max_blur_halo_margin_covers_pads_and_scales() {
+	// Worst case is non-glass at Glass refraction (18 px, fringe 0.28):
+	// shift = ceil(18 * scale * 1.07), margin = 20 + shift.
+	assert_eq!(max_blur_halo_margin(0.5), 30);
+	assert_eq!(max_blur_halo_margin(1.0), 40);
+	assert_eq!(max_blur_halo_margin(1.5), 49);
+	assert_eq!(max_blur_halo_margin(2.0), 59);
+	assert!(max_blur_halo_margin(3.0) > max_blur_halo_margin(2.0));
+	assert!(max_blur_halo_margin(2.0) > max_blur_halo_margin(1.0));
+
+	// The derived margin covers every pad `filter_padding` produces.
+	let prefs = Preferences {
+		compositor_blur: BlurCapability::Supported,
+		..Default::default()
+	};
+	for scale in [0.5, 1.0, 1.5, 2.0, 3.0] {
+		let margin = max_blur_halo_margin(scale);
+		for tag in [
+			SurfaceTag::Glass,
+			SurfaceTag::Frost,
+			SurfaceTag::DarkFrost,
+			SurfaceTag::None,
+			SurfaceTag::Paper,
+		] {
+			for glass in [true, false] {
+				let params = optics_params(tag, [0, 0, 100, 100], scale, prefs, None, 12.0, None);
+				for pad in filter_padding(glass, &params) {
+					assert!(
+						pad <= margin,
+						"pad {pad} exceeds margin {margin} for {tag:?} glass={glass} scale={scale}"
+					);
+				}
+			}
+		}
+	}
 }
 
 #[test]
@@ -953,7 +1077,14 @@ fn test_kawase_rounded_coverage_preserves_sharp_corners() -> crate::Result<()> {
 				rim_opacity: 0.0,
 				blur_half_only: false,
 			};
-			output.draw_backdrop(&mut encoder, &[placement], None, 1.0, false, (false, None));
+			output.draw_backdrop(
+				&mut encoder,
+				&[placement],
+				None,
+				1.0,
+				false,
+				(false, None, None),
+			);
 			output.queue.submit([encoder.finish()]);
 			let mut pixels = [0; 32 * 32 * 4];
 			output.render(None, None, &mut pixels, 128, None, false)?;
@@ -996,7 +1127,14 @@ fn test_kawase_mixed_roles_filter_the_composed_backdrop() -> crate::Result<()> {
 		output.upload(Some(&edge), None);
 		let mut encoder = output.device.create_command_encoder(&Default::default());
 		let placements: Vec<_> = tags.iter().map(|&tag| placement(tag, true)).collect();
-		output.draw_backdrop(&mut encoder, &placements, None, 1.0, false, (false, None));
+		output.draw_backdrop(
+			&mut encoder,
+			&placements,
+			None,
+			1.0,
+			false,
+			(false, None, None),
+		);
 		output.queue.submit([encoder.finish()]);
 		let mut pixels = [0; 64 * 64 * 4];
 		output.render(None, None, &mut pixels, 256, None, false)?;
@@ -1043,7 +1181,7 @@ fn test_kawase_disjoint_regions_blur_independently() -> crate::Result<()> {
 		None,
 		1.0,
 		false,
-		(false, None),
+		(false, None, None),
 	);
 	output.queue.submit([encoder.finish()]);
 	let mut pixels = [0; 128 * 128 * 4];
@@ -1092,7 +1230,14 @@ fn test_kawase_clip_rect_keeps_pixels_outside_clip() -> crate::Result<()> {
 	};
 	// Only the clipped footprint may be written; the rest of the output
 	// must keep the uploaded pixels untouched.
-	output.draw_backdrop(&mut encoder, &[placement], None, 1.0, false, (false, None));
+	output.draw_backdrop(
+		&mut encoder,
+		&[placement],
+		None,
+		1.0,
+		false,
+		(false, None, None),
+	);
 	output.queue.submit([encoder.finish()]);
 	let mut pixels = [0u8; 64 * 64 * 4];
 	output.render(None, None, &mut pixels, 256, None, false)?;
