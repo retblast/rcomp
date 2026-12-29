@@ -51,6 +51,7 @@ pub struct Panel {
 	committed: bool,
 	edge: Option<Anchor>,
 	pending_edge: Option<Anchor>,
+	last_input_region: Option<Vec<(u8, smithay::utils::Rectangle<i32, smithay::utils::Logical>)>>,
 }
 impl Panel {
 	pub fn has_content(&self) -> bool {
@@ -98,6 +99,10 @@ fn axis(
 	};
 	(start + offset, size)
 }
+fn panel_visible(fullscreen: bool, covers_lower: bool, layer: Layer, has_content: bool) -> bool {
+	has_content && (!fullscreen || layer == Layer::Overlay || !covers_lower)
+}
+
 fn place(s: State, area: Rect) -> Rect {
 	let has = |edge| s.anchor.contains(edge);
 	let m = s.margin;
@@ -164,10 +169,12 @@ impl Scene {
 		self.panels.iter().any(|p| self.visible_panel(p))
 	}
 	pub fn visible_panel(&self, p: &Panel) -> bool {
-		p.has_content()
-			&& (!self.fullscreen
-				|| p.state.layer == Layer::Overlay
-				|| (!p.above() && !self.fullscreen_covers_lower()))
+		panel_visible(
+			self.fullscreen,
+			self.fullscreen_covers_lower(),
+			p.state.layer,
+			p.has_content(),
+		)
 	}
 	/// True only when the single fullscreen surface provably covers the
 	/// whole output opaquely and has no backdrop/glass regions.
@@ -308,13 +315,6 @@ impl App {
 		};
 		let panel = &mut scene.panels[panel_index];
 		let prev_interactivity = panel.state.keyboard_interactivity;
-		let prev_input_region = with_states(surface, |s| {
-			s.cached_state
-				.get::<SurfaceAttributes>()
-				.current()
-				.input_region
-				.is_some()
-		});
 		panel.committed = true;
 		let prev_size = panel
 			.frame
@@ -326,13 +326,28 @@ impl App {
 					.as_ref()
 					.map(|d| (d.dma.width() as i32, d.dma.height() as i32))
 			});
-		let input_region_changed = with_states(surface, |s| {
+		let input_region_key = |region: &smithay::wayland::compositor::RegionAttributes| {
+			region
+				.rects
+				.iter()
+				.map(|(kind, rect)| {
+					(
+						matches!(kind, smithay::wayland::compositor::RectangleKind::Add) as u8,
+						*rect,
+					)
+				})
+				.collect::<Vec<_>>()
+		};
+		let next_input_region = with_states(surface, |s| {
 			s.cached_state
 				.get::<SurfaceAttributes>()
 				.current()
 				.input_region
-				.is_some()
-		}) != prev_input_region;
+				.as_ref()
+				.map(input_region_key)
+		});
+		let input_region_changed = next_input_region != panel.last_input_region;
+		panel.last_input_region = next_input_region;
 		let (raw_damage, buffer) = with_states(surface, |s| {
 			panel.state = *s.cached_state.get::<State>().current();
 			panel.edge = panel.pending_edge;
@@ -630,6 +645,7 @@ impl WlrLayerShellHandler for App {
 			committed: false,
 			edge: None,
 			pending_edge: None,
+			last_input_region: None,
 		});
 	}
 	fn new_popup(&mut self, _parent: LayerSurface, popup: PopupSurface) {
@@ -693,4 +709,22 @@ fn test_layer_reservations_and_margins() {
 	state.exclusive_zone = ExclusiveZone::Exclusive(9999);
 	reserve(state, &mut area);
 	assert_eq!(area.w, 1);
+}
+
+#[test]
+fn test_layers_panel_visible_fullscreen_covers_lower() {
+	for layer in [Layer::Background, Layer::Bottom, Layer::Top, Layer::Overlay] {
+		assert!(panel_visible(false, false, layer, true));
+		assert!(panel_visible(false, true, layer, true));
+		assert!(!panel_visible(true, false, layer, false));
+	}
+	// Covering fullscreen hides everything except Overlay.
+	assert!(!panel_visible(true, true, Layer::Background, true));
+	assert!(!panel_visible(true, true, Layer::Bottom, true));
+	assert!(!panel_visible(true, true, Layer::Top, true));
+	assert!(panel_visible(true, true, Layer::Overlay, true));
+	// Non-covering fullscreen keeps all layers visible.
+	for layer in [Layer::Background, Layer::Bottom, Layer::Top, Layer::Overlay] {
+		assert!(panel_visible(true, false, layer, true));
+	}
 }

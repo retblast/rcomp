@@ -600,38 +600,26 @@ impl Scanout {
 			if clip_list.is_empty() {
 				continue;
 			}
-			let clip = clip_list[0];
-			if let Some(surface) = &surface
-				&& damage.is_some_and(|d| {
-					let footprint = super::region::Region {
-						x: l.saturating_sub(pads[0]),
-						y: t.saturating_sub(pads[0]),
-						right: r.saturating_add(pads[0]),
-						bottom: b.saturating_add(pads[0]),
-					};
-					d.iter().any(|rect| footprint.intersects(*rect))
-				}) {
-				self.backdrop_cache.drop_entry(
-					surface.clone(),
-					BackdropCacheKey::new(
-						placement.region_id,
-						placement.z_order,
-						placement.rect,
-						clip,
-						glass,
-						pads,
-						scale,
-						hash,
-					),
-				);
-			}
 			// `retained` stays false for every current caller: no caller
 			// yet proves the retained tile still holds this backdrop
 			// (damage/z_order/clip changes are not fully covered), so
 			// never enable it until that invariant is established.
-			if retained
-				&& surface.as_ref().is_some_and(|surface| {
-					self.backdrop_cache.has(
+			// Damage invalidation and the retained check are per clip:
+			// disjoint clips have independent cache entries.
+			for clip in clip_list {
+				if let Some(surface) = &surface
+					&& damage.is_some_and(|d| {
+						let [cl, ct, cr, cb] =
+							clip.unwrap_or([l as i32, t as i32, r as i32, b as i32]);
+						let footprint = super::region::Region {
+							x: (cl.max(0) as u32).saturating_sub(pads[0]),
+							y: (ct.max(0) as u32).saturating_sub(pads[0]),
+							right: (cr.max(0) as u32).saturating_add(pads[0]),
+							bottom: (cb.max(0) as u32).saturating_add(pads[0]),
+						};
+						d.iter().any(|rect| footprint.intersects(*rect))
+					}) {
+					self.backdrop_cache.drop_entry(
 						surface.clone(),
 						BackdropCacheKey::new(
 							placement.region_id,
@@ -643,11 +631,26 @@ impl Scanout {
 							scale,
 							hash,
 						),
-					)
-				}) {
-				continue;
-			}
-			for clip in clip_list {
+					);
+				}
+				if retained
+					&& surface.as_ref().is_some_and(|surface| {
+						self.backdrop_cache.has(
+							surface.clone(),
+							BackdropCacheKey::new(
+								placement.region_id,
+								placement.z_order,
+								placement.rect,
+								clip,
+								glass,
+								pads,
+								scale,
+								hash,
+							),
+						)
+					}) {
+					continue;
+				}
 				prepared.push(Prepared {
 					index,
 					rect: placement.rect,
