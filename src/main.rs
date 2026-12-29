@@ -5,6 +5,7 @@ mod damage;
 mod devices;
 mod direct;
 mod floating;
+mod headless;
 mod idle;
 mod image_capture;
 mod ipc;
@@ -201,6 +202,10 @@ fn main() -> Result<()> {
 		if (option == "--snapshot" || option == "--watch") && args.len() == 0 {
 			return ipc::read(option == "--watch");
 		}
+		if option == "--headless" {
+			let rest: Vec<_> = args.collect();
+			return headless::run(headless::parse_headless(&rest)?);
+		}
 		if option == "--drm"
 			&& let Some(path) = args.next()
 		{
@@ -219,7 +224,7 @@ fn main() -> Result<()> {
 			return kms::run(std::path::Path::new(&path), &inputs, rshell);
 		}
 		return Err(
-			"usage: rcomp [--snapshot | --watch | --drop-window GENERATION SERIAL WORKSPACE ACTION | --cursor-position GENERATION ACTION | --logout GENERATION confirm ACTION | --keyboard-layout GENERATION es|us|next ACTION | (--focus-workspace | --focus-window | --close-window) GENERATION ID ACTION | --drm DEVICE|auto [--rshell] [--input DEVICE]...]"
+			"usage: rcomp [--snapshot | --watch | --drop-window GENERATION SERIAL WORKSPACE ACTION | --cursor-position GENERATION ACTION | --logout GENERATION confirm ACTION | --keyboard-layout GENERATION es|us|next ACTION | (--focus-workspace | --focus-window | --close-window) GENERATION ID ACTION | --headless [--socket NAME] [--width W] [--height H] [--fake-seat] | --drm DEVICE|auto [--rshell] [--input DEVICE]...]"
 				.into(),
 		);
 	}
