@@ -910,15 +910,20 @@ impl Scanout {
 			};
 			self.tile_images[index] = Some(image);
 			let is_fullscreen = scene.fullscreen && scene.tiles.len() == 1;
-			let rim_params = (!is_fullscreen)
+			// Fallback rim only: surfaces that opt into the meniscus
+			// material manager draw their own rim, so compositing one
+			// here would double-rim them. Use the window footprint
+			// (`image`), not the tile `bounds`, so a window smaller
+			// than its tile gets a rim on the window, not the tile.
+			let rim_params = (!is_fullscreen && !crate::material::has_hint(surface))
 				.then(|| {
 					rim::Params::from_tokens(
 						&meniscus_core::theme::Meniscus::default(),
 						[
-							bounds.x as i32,
-							bounds.y as i32,
-							bounds.right as i32,
-							bounds.bottom as i32,
+							image.x as i32,
+							image.y as i32,
+							image.right as i32,
+							image.bottom as i32,
 						],
 						scene.scale.factor(),
 						self.cursor_light,
@@ -930,18 +935,15 @@ impl Scanout {
 			let curr_rim_box = rim_params.and_then(|p| p.scissor_region(target_size));
 			let prev_rim_box = self.last_rim_boxes[index];
 			self.last_rim_boxes[index] = curr_rim_box;
-			let rim_clip = if rim_only
+			let rim_dirty = rim::Params::dirty_box(prev_rim_box, curr_rim_box);
+			let rim_fast_path = rim_only
 				&& cached_direct.is_some()
 				&& overlays.is_none()
-				&& (!has_backdrop || blit.opaque)
-			{
-				let dirty = match (prev_rim_box, curr_rim_box) {
-					(Some(a), Some(b)) => Some(a.union(b)),
-					(Some(a), None) => Some(a),
-					(None, Some(b)) => Some(b),
-					(None, None) => None,
-				};
-				let Some(dirty) = dirty else {
+				&& (!has_backdrop || blit.opaque);
+			let rim_clip = if rim_fast_path {
+				// Only the rim band changes; restore just the union of
+				// the old and new scissor regions and repaint clipped.
+				let Some(dirty) = rim_dirty else {
 					continue;
 				};
 				Some(dirty)
@@ -950,8 +952,17 @@ impl Scanout {
 			};
 			let mut encoder = self.device.create_command_encoder(&Default::default());
 			if partial {
-				let dirty =
-					rim_clip.unwrap_or_else(|| previous.map_or(image, |old| old.union(image)));
+				// Non-fast partial repaints redraw the whole tile, so
+				// restore the tile footprint unioned with the rim band:
+				// the rim draws up to 1.5 px outside the footprint, and
+				// restoring the footprint alone leaves a stale rim
+				// behind when the cursor moves or the rim disappears.
+				let dirty = if let Some(rim) = rim_clip {
+					rim
+				} else {
+					let base = previous.map_or(image, |old| old.union(image));
+					rim_dirty.map_or(base, |r| base.union(r))
+				};
 				self.restore_tile(&mut encoder, dirty);
 				dirty_rects.push(dirty);
 			}
