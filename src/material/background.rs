@@ -21,7 +21,13 @@ struct Attached(Cell<bool>);
 
 type Rect = Rectangle<i32, Logical>;
 #[derive(Default, Clone)]
-struct Mask(Arc<[Rect]>);
+pub(super) struct Mask(Arc<[Rect]>);
+
+pub(super) fn has_background_effect(surface: &WlSurface) -> bool {
+	with_states(surface, |s| {
+		!s.cached_state.get::<Mask>().current().0.is_empty()
+	})
+}
 
 impl Cacheable for Mask {
 	fn commit(&mut self, _: &DisplayHandle) -> Self {

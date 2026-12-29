@@ -833,6 +833,11 @@ impl App {
 					crate::direct::Frame::attach(&buffer, plain, &self.scenes[i].direct);
 				if self.scenes[i].direct.is_some() {
 					self.scenes[i].frame = None;
+					if self.fullscreen.contains(surface) {
+						self.configure_windows();
+						self.sync_focus();
+						self.refresh_pointer();
+					}
 					return;
 				}
 			}
@@ -1303,8 +1308,6 @@ impl App {
 			}
 			self.scenes[i].show(next);
 		}
-		self.reflow();
-		self.refresh_pointer();
 		let size = self.scenes[i]
 			.tiles
 			.iter()
@@ -1321,6 +1324,7 @@ impl App {
 		top.send_configure();
 		self.configure_windows();
 		self.sync_focus();
+		self.refresh_pointer();
 	}
 	pub fn start_rshell(&self) {
 		let shell = std::env::var_os("RCOMP_SHELL").unwrap_or_else(|| "rshell".into());

@@ -888,6 +888,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						.set_preferences(meniscus_core::theme::Preferences {
 							reduced_transparency: flags & 1 != 0,
 							power_saver: flags & 2 != 0,
+							high_contrast: flags & 4 != 0,
 							compositor_blur: meniscus_core::theme::BlurCapability::Supported,
 							..Default::default()
 						});

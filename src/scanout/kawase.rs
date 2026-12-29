@@ -203,18 +203,18 @@ fn intersect_clip(
 	clip: Option<[i32; 4]>,
 	rect: [i32; 4],
 	clips: &[super::region::Region],
-) -> Option<[i32; 4]> {
+) -> Vec<[i32; 4]> {
 	let base: [i32; 4] = clip.unwrap_or(rect);
-	for d in clips {
-		let left = base[0].max(d.x as i32);
-		let top = base[1].max(d.y as i32);
-		let right = base[2].min(d.right as i32);
-		let bottom = base[3].min(d.bottom as i32);
-		if right > left && bottom > top {
-			return Some([left, top, right, bottom]);
-		}
-	}
-	None
+	clips
+		.iter()
+		.filter_map(|d| {
+			let left = base[0].max(d.x as i32);
+			let top = base[1].max(d.y as i32);
+			let right = base[2].min(d.right as i32);
+			let bottom = base[3].min(d.bottom as i32);
+			(right > left && bottom > top).then_some([left, top, right, bottom])
+		})
+		.collect()
 }
 
 // Keep the half and quarter grids aligned with the output, even at the far
@@ -236,6 +236,9 @@ fn bytes([w, h]: [u32; 2]) -> u64 {
 }
 
 fn surface_optics(tag: SurfaceTag, prefs: Preferences) -> (f32, f32) {
+	if prefs.high_contrast {
+		return (0.0, 0.0);
+	}
 	match tag.effective(prefs) {
 		SurfaceTag::Glass => (18.0, 0.28),
 		SurfaceTag::Frost | SurfaceTag::DarkFrost => (6.0, 0.12),
@@ -270,7 +273,7 @@ fn optics_params(
 	let scale_f = scale as f32;
 	let width = r.saturating_sub(l) as f32;
 	let height = b.saturating_sub(t) as f32;
-	let radius = radius.min(width.min(height) * 0.5);
+	let radius = (radius * scale_f).min(width.min(height) * 0.5);
 	let (lx, ly, active) = match cursor_light {
 		Some((x, y)) => ((x * scale) as f32, (y * scale) as f32, 1.0),
 		None => (0.0, 0.0, 0.0),
@@ -587,13 +590,17 @@ impl Scanout {
 			// (`resolve_managed`). When the caller only repainted part of
 			// the panel, intersect with those clips so the blur never
 			// re-blends over content that was not redrawn.
-			let clip = match clips {
-				Some(clips) => intersect_clip(placement.clip_rect, placement.rect, clips),
-				_ => placement.clip_rect,
+			let clip_list: Vec<Option<[i32; 4]>> = match clips {
+				Some(clips) => intersect_clip(placement.clip_rect, placement.rect, clips)
+					.into_iter()
+					.map(Some)
+					.collect(),
+				_ => vec![placement.clip_rect],
 			};
-			if clip.is_none() && clips.is_some() {
+			if clip_list.is_empty() {
 				continue;
 			}
+			let clip = clip_list[0];
 			if let Some(surface) = &surface
 				&& damage.is_some_and(|d| {
 					let footprint = super::region::Region {
@@ -640,21 +647,23 @@ impl Scanout {
 				}) {
 				continue;
 			}
-			prepared.push(Prepared {
-				index,
-				rect: placement.rect,
-				clip,
-				l,
-				t,
-				r,
-				b,
-				glass,
-				params,
-				pads,
-				hash,
-				region_id: placement.region_id,
-				z_order: placement.z_order,
-			});
+			for clip in clip_list {
+				prepared.push(Prepared {
+					index,
+					rect: placement.rect,
+					clip,
+					l,
+					t,
+					r,
+					b,
+					glass,
+					params,
+					pads,
+					hash,
+					region_id: placement.region_id,
+					z_order: placement.z_order,
+				});
+			}
 		}
 		if prepared.is_empty() {
 			return;
@@ -866,7 +875,7 @@ fn test_kawase_intersect_clip_clamps_to_damage_and_misses_outside() {
 	}];
 	assert_eq!(
 		intersect_clip(Some(clip), clip, &clips),
-		Some([50, 20, 110, 60])
+		vec![[50, 20, 110, 60]]
 	);
 	let outside = [Region {
 		x: 200,
@@ -874,8 +883,8 @@ fn test_kawase_intersect_clip_clamps_to_damage_and_misses_outside() {
 		right: 300,
 		bottom: 300,
 	}];
-	assert_eq!(intersect_clip(Some(clip), clip, &outside), None);
-	assert_eq!(intersect_clip(None, clip, &clips), Some([50, 20, 110, 60]));
+	assert!(intersect_clip(Some(clip), clip, &outside).is_empty());
+	assert_eq!(intersect_clip(None, clip, &clips), vec![[50, 20, 110, 60]]);
 }
 
 #[test]

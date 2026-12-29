@@ -166,8 +166,8 @@ impl Scene {
 	pub fn visible_panel(&self, p: &Panel) -> bool {
 		p.has_content()
 			&& (!self.fullscreen
-				|| self.fullscreen_covers_lower()
-				|| p.state.layer == Layer::Overlay)
+				|| p.state.layer == Layer::Overlay
+				|| (!p.above() && !self.fullscreen_covers_lower()))
 	}
 	/// True only when the single fullscreen surface provably covers the
 	/// whole output opaquely and has no backdrop/glass regions.
@@ -193,7 +193,7 @@ impl Scene {
 			&& blit.origin[0] as f32 + blit.dst[0] as f32 >= full
 			&& blit.origin[1] <= 0
 			&& blit.origin[1] as f32 + blit.dst[1] as f32 >= full_h;
-		blit.opaque && covers && !crate::material::has_hint(surface)
+		blit.opaque && covers && !crate::material::has_hint_tree(surface)
 	}
 	pub fn work_area(&self) -> Rect {
 		let mut area = self.full_area();
@@ -307,6 +307,14 @@ impl App {
 			return false;
 		};
 		let panel = &mut scene.panels[panel_index];
+		let prev_interactivity = panel.state.keyboard_interactivity;
+		let prev_input_region = with_states(surface, |s| {
+			s.cached_state
+				.get::<SurfaceAttributes>()
+				.current()
+				.input_region
+				.is_some()
+		});
 		panel.committed = true;
 		let prev_size = panel
 			.frame
@@ -318,6 +326,13 @@ impl App {
 					.as_ref()
 					.map(|d| (d.dma.width() as i32, d.dma.height() as i32))
 			});
+		let input_region_changed = with_states(surface, |s| {
+			s.cached_state
+				.get::<SurfaceAttributes>()
+				.current()
+				.input_region
+				.is_some()
+		}) != prev_input_region;
 		let (raw_damage, buffer) = with_states(surface, |s| {
 			panel.state = *s.cached_state.get::<State>().current();
 			panel.edge = panel.pending_edge;
@@ -370,7 +385,9 @@ impl App {
 			}
 			None => {}
 		}
-		if scene.arrange_panels() || removed {
+		let interactivity_changed = panel.state.keyboard_interactivity != prev_interactivity;
+		let arrange_changed = scene.arrange_panels() || removed;
+		if arrange_changed {
 			if removed {
 				scene.invalidate();
 			}
@@ -395,6 +412,14 @@ impl App {
 				scene.record_panel_damage(surface, dmg);
 			}
 			scene.damage_panel(surface);
+		}
+		if !arrange_changed {
+			if interactivity_changed {
+				self.sync_focus();
+			}
+			if input_region_changed {
+				self.refresh_pointer();
+			}
 		}
 		true
 	}
