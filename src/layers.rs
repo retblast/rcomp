@@ -164,7 +164,36 @@ impl Scene {
 		self.panels.iter().any(|p| self.visible_panel(p))
 	}
 	pub fn visible_panel(&self, p: &Panel) -> bool {
-		p.has_content() && (!self.fullscreen || p.state.layer == Layer::Overlay)
+		p.has_content()
+			&& (!self.fullscreen
+				|| self.fullscreen_covers_lower()
+				|| p.state.layer == Layer::Overlay)
+	}
+	/// True only when the single fullscreen surface provably covers the
+	/// whole output opaquely and has no backdrop/glass regions.
+	/// Translucent or blurred fullscreen surfaces keep lower panels.
+	pub fn fullscreen_covers_lower(&self) -> bool {
+		let Some(surface) = &self.mapped else {
+			return false;
+		};
+		let dims = self.frame.as_ref().map(|(w, h, _)| (*w, *h)).or_else(|| {
+			self.direct
+				.as_ref()
+				.map(|d| (d.dma.width(), d.dma.height()))
+		});
+		let Some((w, h)) = dims else {
+			return false;
+		};
+		let Some(blit) = self.surface_blit(surface, w, h) else {
+			return false;
+		};
+		let full = (self.size.0 as f64 * self.scale.factor()) as f32;
+		let full_h = (self.size.1 as f64 * self.scale.factor()) as f32;
+		let covers = blit.origin[0] <= 0
+			&& blit.origin[0] as f32 + blit.dst[0] as f32 >= full
+			&& blit.origin[1] <= 0
+			&& blit.origin[1] as f32 + blit.dst[1] as f32 >= full_h;
+		blit.opaque && covers && !crate::material::has_hint(surface)
 	}
 	pub fn work_area(&self) -> Rect {
 		let mut area = self.full_area();
