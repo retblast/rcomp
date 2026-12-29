@@ -2,9 +2,7 @@
 //! the requested rectangle plus the filter footprint of subsequent passes.
 use super::Scanout;
 use crate::material::Placement;
-#[cfg(test)]
-use meniscus_core::theme::BlurCapability;
-use meniscus_core::theme::{Preferences, SurfaceTag};
+use meniscus_core::theme::{BlurCapability, Preferences, SurfaceTag};
 use smithay::reexports::wayland_server::{
 	Resource, backend::ObjectId, protocol::wl_surface::WlSurface,
 };
@@ -304,6 +302,34 @@ fn filter_padding(glass: bool, params: &[f32; 12]) -> [u32; 4] {
 	} else {
 		[20 + shift, 16 + shift, half, 0]
 	}
+}
+
+/// Maximum blur halo, in output pixels, past a panel rect.
+///
+/// Derived from the pads `filter_padding` actually produces for every
+/// surface tag and blur depth at `scale`, so callers that restore or
+/// repaint around a previous panel bounds cover the full footprint.
+/// The rect size does not affect the pads, so a fixed probe rect is used.
+pub(super) fn max_blur_halo_margin(scale: f64) -> u32 {
+	let prefs = Preferences {
+		compositor_blur: BlurCapability::Supported,
+		..Default::default()
+	};
+	[
+		SurfaceTag::Glass,
+		SurfaceTag::Frost,
+		SurfaceTag::DarkFrost,
+		SurfaceTag::None,
+		SurfaceTag::Paper,
+	]
+	.into_iter()
+	.flat_map(|tag| [true, false].into_iter().map(move |glass| (tag, glass)))
+	.map(|(tag, glass)| {
+		let params = optics_params(tag, [0, 0, 100, 100], scale, prefs, None, 12.0, None);
+		*filter_padding(glass, &params).iter().max().unwrap_or(&0)
+	})
+	.max()
+	.unwrap_or(0)
 }
 
 fn optics_bytes(values: [f32; 12]) -> [u8; 48] {
@@ -906,6 +932,44 @@ fn test_kawase_filter_padding_includes_outer_channel() {
 		filter_padding(false, &params(SurfaceTag::None)),
 		[20, 16, 6, 0]
 	);
+}
+
+#[test]
+fn test_kawase_max_blur_halo_margin_covers_pads_and_scales() {
+	// Worst case is non-glass at Glass refraction (18 px, fringe 0.28):
+	// shift = ceil(18 * scale * 1.07), margin = 20 + shift.
+	assert_eq!(max_blur_halo_margin(0.5), 30);
+	assert_eq!(max_blur_halo_margin(1.0), 40);
+	assert_eq!(max_blur_halo_margin(1.5), 49);
+	assert_eq!(max_blur_halo_margin(2.0), 59);
+	assert!(max_blur_halo_margin(3.0) > max_blur_halo_margin(2.0));
+	assert!(max_blur_halo_margin(2.0) > max_blur_halo_margin(1.0));
+
+	// The derived margin covers every pad `filter_padding` produces.
+	let prefs = Preferences {
+		compositor_blur: BlurCapability::Supported,
+		..Default::default()
+	};
+	for scale in [0.5, 1.0, 1.5, 2.0, 3.0] {
+		let margin = max_blur_halo_margin(scale);
+		for tag in [
+			SurfaceTag::Glass,
+			SurfaceTag::Frost,
+			SurfaceTag::DarkFrost,
+			SurfaceTag::None,
+			SurfaceTag::Paper,
+		] {
+			for glass in [true, false] {
+				let params = optics_params(tag, [0, 0, 100, 100], scale, prefs, None, 12.0, None);
+				for pad in filter_padding(glass, &params) {
+					assert!(
+						pad <= margin,
+						"pad {pad} exceeds margin {margin} for {tag:?} glass={glass} scale={scale}"
+					);
+				}
+			}
+		}
+	}
 }
 
 #[test]

@@ -1187,7 +1187,7 @@ impl Scanout {
 			// Restore the previously painted bounds too: a shrink or move
 			// vacates area outside the new bounds, and the Kawase filter
 			// footprint extends past the rect. Expand by the filter margin.
-			let margin = (48.0 * scene.scale.factor()).ceil() as u32;
+			let margin = kawase::max_blur_halo_margin(scene.scale.factor());
 			if let Some((_, prev)) = self
 				.last_panel_bounds
 				.iter()
