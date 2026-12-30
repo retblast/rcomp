@@ -909,6 +909,10 @@ impl Scanout {
 			blit.clip = [bounds.size().width, bounds.size().height];
 			// A child can extend past the parent buffer, up to the tile edges.
 			let overlays = children.get(surface);
+			let overlay_base = overlays.map(|_| {
+				let (gx, gy) = crate::scale::window_geometry_origin(surface);
+				(rect.x.saturating_sub(gx), rect.y.saturating_sub(gy))
+			});
 			let image = if overlays.is_some() {
 				bounds
 			} else {
@@ -984,6 +988,23 @@ impl Scanout {
 					!scene.floating,
 					(false, None, None),
 				);
+				if !blit.opaque
+					&& let (Some(overlays), Some(base)) = (overlays, overlay_base)
+				{
+					for sub in overlays {
+						if let Some(sub_blit) = self.overlay_backdrop_blit(scene, sub, base, bounds)
+						{
+							self.backdrop_filtered(
+								&mut encoder,
+								&sub.surface,
+								sub_blit,
+								(scene.scale.factor(), !scene.floating),
+								(false, None, None),
+								|placement| hoisted_overlay_backdrop_tag(placement.tag),
+							);
+						}
+					}
+				}
 			}
 			// Invariant: drop shadows are drawn only for floating windows.
 			// Floating repaints are full and back-to-front, so a shadow
@@ -1093,9 +1114,7 @@ impl Scanout {
 				);
 			}
 			self.queue.submit([encoder.finish()]);
-			if let Some(overlays) = overlays {
-				let (gx, gy) = crate::scale::window_geometry_origin(surface);
-				let base = (rect.x.saturating_sub(gx), rect.y.saturating_sub(gy));
+			if let (Some(overlays), Some(base)) = (overlays, overlay_base) {
 				for sub in overlays {
 					self.paint_subsurface(scene, sub, base, Some(bounds), tile_rounding, None);
 				}
@@ -1524,6 +1543,50 @@ impl Scanout {
 			}
 		}
 	}
+	fn overlay_backdrop_blit(
+		&mut self,
+		scene: &crate::outputs::Scene,
+		sub: &crate::layers::Subsurface,
+		base: (i32, i32),
+		bounds: region::Region,
+	) -> Option<crate::scale::Blit> {
+		let px = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
+		let (w, h, opaque_override) = if let Some(direct) = sub.direct.as_ref() {
+			let scaler = self
+				.overlay
+				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
+			match self
+				.dmabufs
+				.get_or_import(&self.device, direct, |v| scaler.bind_view(&self.device, v))
+			{
+				Ok((tex, _)) => (tex.texture.width(), tex.texture.height(), Some(tex.opaque)),
+				Err(_) => {
+					let frame = sub.frame.as_ref()?;
+					(frame.0, frame.1, None)
+				}
+			}
+		} else {
+			let frame = sub.frame.as_ref()?;
+			(frame.0, frame.1, None)
+		};
+		let mut blit = scene
+			.surface_blit(&sub.surface, w, h)
+			.unwrap_or(crate::scale::Blit {
+				opaque: false,
+				src: [0., 0., w as f32, h as f32],
+				dst: [w, h],
+				origin: [0, 0],
+				clip: [w, h],
+			});
+		if let Some(opaque) = opaque_override {
+			blit.opaque = opaque;
+		}
+		blit.origin = [
+			px(base.0.saturating_add(sub.location.0)),
+			px(base.1.saturating_add(sub.location.1)),
+		];
+		bounds.clip_child(blit)
+	}
 	fn paint_subsurface(
 		&mut self,
 		scene: &crate::outputs::Scene,
@@ -1744,6 +1807,14 @@ fn subsurface_backdrop_tag(
 	tile.is_none() || tag != meniscus_core::theme::SurfaceTag::Glass
 }
 
+/// Whether a subsurface backdrop placement is hoisted before the base
+/// window draw. Only `SurfaceTag::Glass` is hoisted so translucent
+/// `overlay_split` window shells blur the wallpaper behind the window,
+/// while `Frost`/`DarkFrost` menus still blur on top of the base window.
+fn hoisted_overlay_backdrop_tag(tag: meniscus_core::theme::SurfaceTag) -> bool {
+	tag == meniscus_core::theme::SurfaceTag::Glass
+}
+
 #[test]
 fn test_scanout_subsurface_backdrop_tag_filters_tiled_glass() {
 	use meniscus_core::theme::SurfaceTag;
@@ -1759,6 +1830,12 @@ fn test_scanout_subsurface_backdrop_tag_filters_tiled_glass() {
 	assert!(!subsurface_backdrop_tag(tile, SurfaceTag::Glass));
 	assert!(subsurface_backdrop_tag(tile, SurfaceTag::Frost));
 	assert!(subsurface_backdrop_tag(tile, SurfaceTag::DarkFrost));
+	for tag in [SurfaceTag::Glass, SurfaceTag::Frost, SurfaceTag::DarkFrost] {
+		assert_eq!(
+			!subsurface_backdrop_tag(tile, tag),
+			hoisted_overlay_backdrop_tag(tag)
+		);
+	}
 }
 
 #[test]
