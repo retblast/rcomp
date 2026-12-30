@@ -1126,7 +1126,7 @@ dependencies = [
 [[package]]
 name = "meniscus-core"
 version = "0.3.0"
-source = "git+https://github.com/retblast/meniscus.git?rev=040f62a3c21ce245c0392e6336707057dacbc60f#040f62a3c21ce245c0392e6336707057dacbc60f"
+source = "git+https://github.com/retblast/meniscus.git?rev=a02046d889ce9690bacb9db8d1e79e46cf63d17e#a02046d889ce9690bacb9db8d1e79e46cf63d17e"
 dependencies = [
  "derive_more",
  "serde",
