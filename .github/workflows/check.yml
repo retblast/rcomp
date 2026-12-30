@@ -2,39 +2,69 @@ name: check
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  check:
+  gate:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 2
+    outputs:
+      skip: ${{ steps.gate.outputs.skip }}
     steps:
-      - name: Gate on confirmed local checks
+      - name: Check PR body for confirmed local checks
         id: gate
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           skip=false
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            body="$(printf '%s' "$PR_BODY" | tr '[:upper:]' '[:lower:]')"
-            sha="${HEAD_SHA:0:7}"
-            if [[ "$body" == *"[x] verified locally (${sha}"* ]]; then
-              skip=true
-            fi
-          fi
-          if [ "$skip" = "true" ]; then
-            echo "Local checks confirmed in the PR; skipping CI."
+          reason=missing
+          body="$(printf '%s' "$PR_BODY" | tr '[:upper:]' '[:lower:]')"
+          sha="${HEAD_SHA:0:7}"
+          sha="${sha,,}"
+          found_shas="$(printf '%s\n' "$body" | grep -oE '\[x\] verified locally \([0-9a-f]{7,40}' | grep -oE '[0-9a-f]{7,40}$' | sort -u | tr '\n' ' ' | sed 's/ *$//' || true)"
+          if [ -n "$sha" ] && printf '%s\n' "$body" | grep -qE "\[x\] verified locally \(${sha}[0-9a-f]*([,)[:space:]]|$)"; then
+            skip=true
+            reason=matched
+            msg="Local checks confirmed for ${sha}; skipping CI checks."
+            echo "::notice title=CI skipped::${msg}"
+            printf '### CI gate: skipped\n\n%s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+          elif [ -n "$found_shas" ]; then
+            reason=stale
+            msg="PR body lists verified locally (${found_shas}), but HEAD is ${sha}. Running CI; update the PR body to '- [x] Verified locally (${sha})' after local verification to skip."
+            echo "::warning title=CI gate SHA stale::${msg}"
+            printf '### CI gate: running (stale SHA)\n\n%s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+          else
+            msg="No '- [x] Verified locally (${sha})' marker found in PR body. Running CI."
+            echo "::notice title=CI gate: running::${msg}"
+            printf '### CI gate: running\n\n%s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: gate
+    if: always() && (github.event_name != 'pull_request' || (needs.gate.result == 'success' && needs.gate.outputs.skip != 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
       - uses: actions/checkout@v4
-        if: steps.gate.outputs.skip != 'true'
       - uses: cachix/install-nix-action@v31
-        if: steps.gate.outputs.skip != 'true'
+      - name: Configure the binary cache (read-only)
+        if: vars.CACHIX_CACHE_NAME != ''
+        uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: ${{ vars.CACHIX_CACHE_NAME }}
+          skipPush: true
       - name: Run scripts/check
-        if: steps.gate.outputs.skip != 'true'
         run: nix develop --command scripts/check
