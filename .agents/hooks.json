@@ -1,0 +1,12 @@
+{
+  "rsuite-turn1-gate": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "if [ -x ../scripts/rsuite-session-start ]; then exec ../scripts/rsuite-session-start; fi; if [ -x ../../meniscus/scripts/rsuite-session-start ]; then exec ../../meniscus/scripts/rsuite-session-start; fi; printf '%s\\n' '{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"R-suite Turn-1 gate: Before replying, planning, or editing, read retblast/meniscus AGENTS.md, agents/README.md, agents/design-principles.md, agents/project-goals.md, agents/empirical-research.md, and the role/topic notes matching this task (use ../meniscus when on main; otherwise https://raw.githubusercontent.com/retblast/meniscus/main/). Do not guess rules from memory; if unreachable, report the failure and stop.\"}}]}'",
+        "timeout": 5
+      }
+    ]
+  }
+}
