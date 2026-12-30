@@ -868,11 +868,29 @@ impl App {
 			if !scene.contains(surface) && parked.contains(surface) {
 				continue;
 			}
-			let size = scene
-				.tiles
-				.iter()
-				.find(|(s, _)| s == surface)
-				.map_or(scene.size, |(_, r)| (r.w, r.h));
+			let size = if scene.is_shrunk(surface) {
+				let tile_surfaces: Vec<_> = scene.tiles.iter().map(|(s, _)| s.clone()).collect();
+				let id = self.strip.at(self.scene_index(surface));
+				let offsets = self
+					.strip
+					.splits
+					.get(&id)
+					.map_or(&[] as &[i32], Vec::as_slice);
+				let area = if scene.fullscreen {
+					scene.full_area()
+				} else {
+					scene.work_area()
+				};
+				let unshrunk = crate::tiling::layout((area.w, area.h), &tile_surfaces, offsets);
+				let idx = tile_surfaces.iter().position(|s| s == surface).unwrap_or(0);
+				unshrunk.get(idx).map_or(scene.size, |r| (r.w, r.h))
+			} else {
+				scene
+					.tiles
+					.iter()
+					.find(|(s, _)| s == surface)
+					.map_or(scene.size, |(_, r)| (r.w, r.h))
+			};
 			t.with_pending_state(|s| s.size = Some(size.into()));
 			t.send_pending_configure();
 		}

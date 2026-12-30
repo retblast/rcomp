@@ -4,7 +4,7 @@ use smithay::{utils::SERIAL_COUNTER, wayland::shell::wlr_layer::KeyboardInteract
 
 #[derive(Default)]
 pub struct Focus {
-	window: Option<WlSurface>,
+	pub window: Option<WlSurface>,
 	demand: Option<WlSurface>,
 }
 
@@ -24,9 +24,24 @@ impl App {
 		self.focus.window.clone()
 	}
 	pub fn focus_window(&mut self, window: Option<WlSurface>) {
+		let previous = self.focus.window.clone();
 		self.focus.window = window;
 		self.focus.demand = None;
 		self.sync_focus();
+		if self.focus.window != previous
+			&& (previous
+				.as_ref()
+				.is_some_and(|s| self.windows.is_shrinkable(s))
+				|| self
+					.focus
+					.window
+					.as_ref()
+					.is_some_and(|s| self.windows.is_shrinkable(s))
+				|| self.scenes.iter().any(|s| !s.shrunk.is_empty()))
+		{
+			self.configure_windows();
+			self.refresh_pointer();
+		}
 	}
 	pub fn sync_focus(&mut self) {
 		let Some(k) = self.seat.get_keyboard() else {

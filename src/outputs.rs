@@ -22,6 +22,7 @@ pub struct Scene {
 	pub size: (i32, i32),
 	pub floating: bool,
 	pub tiles: Vec<(WlSurface, crate::tiling::Rect)>,
+	pub shrunk: Vec<WlSurface>,
 	pub mapped: Option<WlSurface>,
 	pub direct: Option<std::rc::Rc<crate::direct::Frame>>,
 	pub frame: Option<(u32, u32, Vec<u8>)>,
@@ -56,6 +57,7 @@ impl Scene {
 			size: (800, 600),
 			floating: false,
 			tiles: Vec::new(),
+			shrunk: Vec::new(),
 			mapped: None,
 			direct: None,
 			frame: None,
@@ -177,6 +179,9 @@ impl Scene {
 		self.dirty = true;
 		self.rim_dirty = false;
 		self.rim_tiles.clear();
+	}
+	pub fn is_shrunk(&self, surface: &WlSurface) -> bool {
+		self.shrunk.contains(surface)
 	}
 	pub fn record_panel_damage(&mut self, surface: &WlSurface, rects: Vec<crate::damage::Rect>) {
 		if rects.is_empty() {

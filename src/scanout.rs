@@ -35,6 +35,29 @@ fn needs_clear_for_direct(blit: crate::scale::Blit, size: (u32, u32)) -> bool {
 	!(covers_x && covers_y)
 }
 
+/// Fit `blit` inside `tile` preserving aspect ratio, centering it
+/// within `blit.origin`..`blit.origin + tile`. Used to render collapsed
+/// shrinkable tiles as filtered thumbnails instead of cropping them.
+fn fit_blit_to_tile(blit: &mut crate::scale::Blit, tile: [u32; 2]) {
+	let [dst_w, dst_h] = blit.dst;
+	let [tile_w, tile_h] = tile;
+	if dst_w == 0 || dst_h == 0 || tile_w == 0 || tile_h == 0 {
+		return;
+	}
+	let scale = (f64::from(tile_w) / f64::from(dst_w))
+		.min(f64::from(tile_h) / f64::from(dst_h))
+		.min(1.0);
+	let fit_w = ((f64::from(dst_w) * scale).round() as u32)
+		.max(1)
+		.min(tile_w);
+	let fit_h = ((f64::from(dst_h) * scale).round() as u32)
+		.max(1)
+		.min(tile_h);
+	blit.dst = [fit_w, fit_h];
+	blit.origin[0] = blit.origin[0].saturating_add(((tile_w - fit_w) / 2) as i32);
+	blit.origin[1] = blit.origin[1].saturating_add(((tile_h - fit_h) / 2) as i32);
+}
+
 pub struct Overlay {
 	pub frame: (u32, u32, Vec<u8>),
 	pub origin: (i32, i32),
@@ -934,6 +957,10 @@ impl Scanout {
 			crate::scale::apply_window_geometry(&mut blit, surface, scene.scale.factor(), w, h);
 			blit.origin = [x, y];
 			blit.clip = [bounds.size().width, bounds.size().height];
+			if scene.is_shrunk(surface) {
+				let tile = blit.clip;
+				fit_blit_to_tile(&mut blit, tile);
+			}
 			// A child can extend past the parent buffer, up to the tile edges.
 			let overlays = children.get(surface);
 			let overlay_base = overlays.map(|_| {
@@ -1909,6 +1936,32 @@ fn test_scanout_needs_clear_for_direct() {
 		blit(true, [-10, 0], [1920, 1080]),
 		size
 	));
+}
+
+#[test]
+fn test_scanout_fit_blit_to_tile_preserves_aspect_and_centers() {
+	let mut wide = crate::scale::Blit {
+		opaque: false,
+		src: [0., 0., 1000., 500.],
+		dst: [1000, 500],
+		origin: [7, 11],
+		clip: [1000, 500],
+	};
+	fit_blit_to_tile(&mut wide, [200, 200]);
+	assert_eq!(wide.dst, [200, 100]);
+	assert_eq!(wide.origin, [7, 61]);
+
+	// A source smaller than the tile is not upscaled; it is centered.
+	let mut small = crate::scale::Blit {
+		opaque: false,
+		src: [0., 0., 100., 100.],
+		dst: [100, 100],
+		origin: [3, 4],
+		clip: [100, 100],
+	};
+	fit_blit_to_tile(&mut small, [200, 200]);
+	assert_eq!(small.dst, [100, 100]);
+	assert_eq!(small.origin, [53, 54]);
 }
 
 #[test]

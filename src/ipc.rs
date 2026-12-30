@@ -62,6 +62,8 @@ struct Window {
 	rect: Option<Rect>,
 	focused: bool,
 	visible: bool,
+	shrinkable: bool,
+	shrunk: bool,
 }
 #[derive(Serialize, PartialEq)]
 struct State {
@@ -133,7 +135,7 @@ impl State {
 		let focused = keyboard.and_then(|k| k.current_focus());
 		let mut owners = std::collections::HashMap::new();
 		for w in &app.parked {
-			owners.insert(&w.surface, (w.workspace, false, None, None));
+			owners.insert(&w.surface, (w.workspace, false, None, None, false));
 		}
 		for (i, s) in app.scenes.iter().enumerate() {
 			let visible = i < connected;
@@ -145,6 +147,7 @@ impl State {
 						visible,
 						Some(s.output.name()),
 						visible.then_some(rect),
+						s.is_shrunk(surface),
 					),
 				);
 			}
@@ -155,7 +158,7 @@ impl State {
 			.iter()
 			.filter_map(|top| {
 				let surface = top.wl_surface();
-				let (workspace, visible, output, rect) = owners.get(surface)?.clone();
+				let (workspace, visible, output, rect, shrunk) = owners.get(surface)?.clone();
 				let metadata = app.windows.get(surface)?;
 				*counts.entry(workspace).or_insert(0) += 1;
 				Some(Window {
@@ -165,6 +168,8 @@ impl State {
 					rect,
 					focused: focused.as_ref() == Some(surface),
 					visible,
+					shrinkable: app.windows.is_shrinkable(surface),
+					shrunk,
 				})
 			})
 			.collect();

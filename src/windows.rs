@@ -30,6 +30,7 @@ pub struct Windows {
 	list: ForeignToplevelListState,
 	management: management::Management,
 	mapped: HashMap<WlSurface, Entry>,
+	pub shrinkable: std::collections::HashSet<WlSurface>,
 }
 
 fn properties(surface: &WlSurface) -> (String, String) {
@@ -51,6 +52,7 @@ impl Windows {
 			list: ForeignToplevelListState::new_with_filter::<App>(dh, move |_| standalone),
 			management: management::Management::new(dh, standalone),
 			mapped: HashMap::new(),
+			shrinkable: std::collections::HashSet::new(),
 		}
 	}
 	pub fn snapshot(&self) -> Vec<(WlSurface, String, String)> {
@@ -99,9 +101,22 @@ impl Windows {
 		});
 	}
 	pub fn unmap(&mut self, surface: &WlSurface) {
+		self.shrinkable.remove(surface);
 		if let Some(entry) = self.mapped.remove(surface) {
 			self.list.remove_toplevel(&entry.handle);
 			self.management.unmap(surface);
+		}
+	}
+	pub fn is_shrinkable(&self, surface: &WlSurface) -> bool {
+		self.shrinkable.contains(surface)
+	}
+	pub fn toggle_shrinkable(&mut self, surface: &WlSurface) -> bool {
+		if self.shrinkable.contains(surface) {
+			self.shrinkable.remove(surface);
+			false
+		} else {
+			self.shrinkable.insert(surface.clone());
+			true
 		}
 	}
 	pub fn find(&self, id: &str) -> Option<WlSurface> {

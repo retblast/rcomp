@@ -81,8 +81,21 @@ fn minimums(surfaces: &[WlSurface]) -> Vec<[i32; 2]> {
 		.collect()
 }
 
+pub const SHRUNK_FRACTION: f64 = 0.15;
+pub const SHRUNK_MIN_W: i32 = 160;
+pub const SHRUNK_MIN_H: i32 = 120;
+
 pub(crate) fn layout(size: (i32, i32), surfaces: &[WlSurface], offsets: &[i32]) -> Vec<Rect> {
-	solve(size, minimums(surfaces), offsets, None)
+	solve(size, minimums(surfaces), offsets, &[], None)
+}
+
+pub(crate) fn layout_with_shrink(
+	size: (i32, i32),
+	surfaces: &[WlSurface],
+	offsets: &[i32],
+	shrunk: &[bool],
+) -> Vec<Rect> {
+	solve(size, minimums(surfaces), offsets, shrunk, None)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
@@ -126,11 +139,12 @@ struct Split {
 	axis: usize,
 	gap: i32,
 	limits: [i32; 2],
+	pair_shrunk: [bool; 2],
 }
 
 #[cfg(test)]
 fn slots(size: (i32, i32), minimums: Vec<[i32; 2]>) -> Vec<Rect> {
-	solve(size, minimums, &[], None)
+	solve(size, minimums, &[], &[], None)
 }
 
 #[derive(Clone, Copy)]
@@ -189,6 +203,7 @@ pub(crate) fn nearest(
 		(area.w, area.h),
 		minimums(&surfaces),
 		offsets,
+		&[],
 		Some(&mut dividers),
 	);
 	dividers
@@ -202,6 +217,7 @@ fn solve(
 	(w, h): (i32, i32),
 	mut minimums: Vec<[i32; 2]>,
 	offsets: &[i32],
+	shrunk: &[bool],
 	mut dividers: Option<&mut Vec<Divider>>,
 ) -> Vec<Rect> {
 	let count = minimums.len();
@@ -235,10 +251,13 @@ fn solve(
 			axis,
 			gap,
 			limits: [0; 2],
+			pair_shrunk: [false; 2],
 		});
 	}
+	let has_shrink = shrunk.iter().any(|&s| s);
 	if offsets.is_empty()
 		&& dividers.is_none()
+		&& !has_shrink
 		&& tiles
 			.iter()
 			.zip(&minimums)
@@ -250,16 +269,23 @@ fn solve(
 	for m in &mut minimums {
 		*m = m.map(|n| n.max(1));
 	}
+	let mut subtree_shrunk: Vec<bool> = (0..count)
+		.map(|i| shrunk.get(i).copied().unwrap_or(false))
+		.collect();
 	for split in splits.iter_mut().rev() {
 		let i = split.index;
 		let axis = split.axis;
 		let right = minimums.remove(i + 1);
+		let right_shrunk = subtree_shrunk.remove(i + 1);
 		let left = &mut minimums[i];
+		let left_shrunk = subtree_shrunk[i];
 		split.limits = [left[axis], right[axis]];
+		split.pair_shrunk = [left_shrunk, right_shrunk];
 		left[axis] = left[axis]
 			.saturating_add(split.gap)
 			.saturating_add(right[axis]);
 		left[1 - axis] = left[1 - axis].max(right[1 - axis]);
+		subtree_shrunk[i] = left_shrunk && right_shrunk;
 	}
 	let fits = [minimums[0][0] <= root.w, minimums[0][1] <= root.h];
 	tiles.truncate(1);
@@ -271,6 +297,7 @@ fn solve(
 			axis,
 			gap,
 			limits,
+			pair_shrunk,
 		},
 	) in splits.into_iter().enumerate()
 	{
@@ -282,9 +309,17 @@ fn solve(
 			let floor = [64, 48][axis].min(half);
 			let low = limits[0].max(floor.min(available - limits[1]));
 			let high = (available - limits[1]).min((available - floor).max(limits[0]));
-			start = half
-				.saturating_add(offsets.get(ordinal).copied().unwrap_or_default())
-				.clamp(low, high);
+			let target = (([root.w, root.h][axis] as f64 * SHRUNK_FRACTION).round() as i32)
+				.max([SHRUNK_MIN_W, SHRUNK_MIN_H][axis]);
+			let min_s = floor.min(available - limits[1]).max(1);
+			let max_s = (available - limits[1]).min(available - floor).max(min_s);
+			start = match pair_shrunk {
+				[true, false] => target.clamp(min_s, max_s),
+				[false, true] => available.saturating_sub(target).clamp(min_s, max_s),
+				_ => half
+					.saturating_add(offsets.get(ordinal).copied().unwrap_or_default())
+					.clamp(low, high),
+			};
 			if let Some(out) = dividers.as_deref_mut()
 				&& low < high
 			{
@@ -298,6 +333,15 @@ fn solve(
 					gap,
 				});
 			}
+		} else if pair_shrunk[0] != pair_shrunk[1] {
+			let target = (([root.w, root.h][axis] as f64 * SHRUNK_FRACTION).round() as i32)
+				.max([SHRUNK_MIN_W, SHRUNK_MIN_H][axis]);
+			let max_s = (available - 1).max(1);
+			start = if pair_shrunk[0] {
+				target.clamp(1, max_s)
+			} else {
+				available.saturating_sub(target).clamp(1, max_s)
+			};
 		}
 		let (a, b) = r.divide(axis == 0, gap, start);
 		tiles[index] = a;
@@ -476,6 +520,8 @@ impl App {
 				scene.work_area()
 			};
 			let available = (area.w, area.h);
+			let mut shrunk_changed = !scene.shrunk.is_empty();
+			let mut next_shrunk = Vec::new();
 			let mut next: Vec<_> = if scene.floating {
 				for (index, surface) in surfaces.iter().enumerate() {
 					let frame = if scene.mapped.as_ref() == Some(surface) {
@@ -498,6 +544,15 @@ impl App {
 				}
 				stack
 			} else {
+				let shrunk_flags: Vec<bool> = surfaces
+					.iter()
+					.map(|s| {
+						!scene.floating
+							&& !scene.fullscreen && surfaces.len() >= 2
+							&& self.windows.is_shrinkable(s)
+							&& self.focus.window.as_ref() != Some(s)
+					})
+					.collect();
 				let slots = if surfaces.len() == 1 && scene.has_panels() {
 					vec![Rect {
 						x: 0,
@@ -506,20 +561,34 @@ impl App {
 						h: area.h,
 					}]
 				} else {
-					layout(
+					layout_with_shrink(
 						available,
 						&surfaces,
 						self.strip.splits.get(&id).map_or(&[], Vec::as_slice),
+						&shrunk_flags,
 					)
 				};
+				next_shrunk = if scene.floating || surfaces.len() < 2 {
+					Vec::new()
+				} else {
+					surfaces
+						.iter()
+						.zip(&shrunk_flags)
+						.filter_map(|(s, &f)| if f { Some(s.clone()) } else { None })
+						.collect()
+				};
+				shrunk_changed = next_shrunk != scene.shrunk;
 				surfaces.into_iter().zip(slots).collect()
 			};
 			for (_, r) in &mut next {
 				r.x += area.x;
 				r.y += area.y;
 			}
-			if next == scene.tiles {
+			if !(next != scene.tiles || shrunk_changed) {
 				continue;
+			}
+			if shrunk_changed {
+				scene.shrunk = next_shrunk;
 			}
 			for (old, _) in &scene.tiles {
 				if scene.mapped.as_ref() != Some(old) && !next.iter().any(|(s, _)| s == old) {
@@ -663,6 +732,7 @@ fn test_tiling_drag_nested_edges_and_minimums() {
 		(768, 480),
 		vec![[0, 0], [120, 0], [0, 0]],
 		&[900, 40],
+		&[],
 		Some(&mut edges),
 	);
 	assert_eq!(tiles[0].w, 624);
@@ -672,7 +742,39 @@ fn test_tiling_drag_nested_edges_and_minimums() {
 	assert_eq!(edges[1].distance(tiles[0], [40., 276.]), None);
 	assert_eq!(edges[1].distance(tiles[2], [650., 285.]), Some(1.));
 	assert_eq!(
-		solve((768, 480), vec![[0, 0]; 2], &[i32::MAX], None)[1].w,
+		solve((768, 480), vec![[0, 0]; 2], &[i32::MAX], &[], None)[1].w,
 		64
 	);
+}
+
+#[test]
+fn test_tiling_shrink_two_windows_one_collapsed() {
+	let tiles = solve((1000, 600), vec![[0, 0]; 2], &[], &[true, false], None);
+	assert_eq!(tiles.len(), 2);
+	assert_eq!(tiles[0].w, SHRUNK_MIN_W);
+	assert_eq!(tiles[1].x, tiles[0].x + tiles[0].w + 8);
+	assert_eq!(tiles[1].x + tiles[1].w, 992);
+}
+
+#[test]
+fn test_tiling_shrink_two_windows_fraction_exceeds_floor() {
+	let tiles = solve((2000, 1000), vec![[0, 0]; 2], &[], &[false, true], None);
+	let expected = (((2000 - 16) as f64) * SHRUNK_FRACTION).round() as i32;
+	assert_eq!(tiles[1].w, expected);
+	assert_eq!(tiles[0].x + tiles[0].w + 8, tiles[1].x);
+}
+
+#[test]
+fn test_tiling_shrink_all_shrunk_keeps_equal_split() {
+	let normal = slots((1000, 600), vec![[0, 0]; 2]);
+	let all_shrunk = solve((1000, 600), vec![[0, 0]; 2], &[], &[true, true], None);
+	assert_eq!(all_shrunk, normal);
+}
+
+#[test]
+fn test_tiling_shrink_small_output_stays_positive() {
+	let tiles = solve((240, 200), vec![[0, 0]; 2], &[], &[true, false], None);
+	assert_eq!(tiles.len(), 2);
+	assert!(tiles.iter().all(|r| r.w >= 1 && r.h >= 1));
+	assert!(tiles[0].x + tiles[0].w <= tiles[1].x);
 }

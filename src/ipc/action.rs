@@ -51,6 +51,7 @@ pub enum Command {
 	FocusMonitor(String),
 	FocusWindow(String),
 	CloseWindow(String),
+	ToggleShrinkable(String),
 	CursorPosition,
 	SetColor {
 		connector: String,
@@ -341,6 +342,15 @@ impl Request {
 				} else if !app.activate_window(surface) {
 					return Status::Unavailable;
 				}
+				Status::Applied
+			}
+			Command::ToggleShrinkable(id) => {
+				let Some(surface) = app.windows.find(id) else {
+					return Status::UnknownWindow;
+				};
+				app.windows.toggle_shrinkable(&surface);
+				app.configure_windows();
+				app.refresh_pointer();
 				Status::Applied
 			}
 		}
@@ -707,6 +717,25 @@ fn test_ipc_drag_preview_commands_round_trip() -> Result<()> {
 		let line = format!(r#"{{"version":1,"generation":"g","action":115,{invalid}}}"#);
 		assert!(serde_json::from_str::<Request>(&line).is_err());
 	}
+	Ok(())
+}
+
+#[test]
+fn test_ipc_action_toggle_shrinkable_round_trip() -> Result<()> {
+	let command: Command = serde_json::from_str(r#"{"toggle_shrinkable":"win-1"}"#)?;
+	assert_eq!(command, Command::ToggleShrinkable("win-1".into()));
+
+	let request = Request {
+		version: 1,
+		generation: "g".into(),
+		action: 116,
+		command: Command::ToggleShrinkable("win-1".into()),
+	};
+	let json = serde_json::to_string(&request)?;
+	assert_eq!(
+		serde_json::from_str::<Request>(&json)?.command,
+		request.command
+	);
 	Ok(())
 }
 
