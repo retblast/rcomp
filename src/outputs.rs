@@ -158,6 +158,12 @@ impl Scene {
 		self.rim_dirty = false;
 		self.rim_tiles.clear();
 	}
+	/// A panel left the scene. Force a full repaint so its pixels and
+	/// blur halo are erased; a rim-only repaint would never touch them
+	/// and would leave a stale panel edge until the next full frame.
+	pub fn panel_removed(&mut self) {
+		self.invalidate();
+	}
 	pub fn damage_panel(&mut self, surface: &WlSurface) {
 		if self.floating || !self.panels.iter().any(|p| p.surface() == surface) {
 			self.invalidate();
@@ -364,6 +370,20 @@ impl App {
 		let focus = self.scenes[target].front_surface();
 		self.focus_window(focus);
 	}
+}
+
+#[test]
+fn test_scene_panel_removed_forces_full_repaint() -> crate::Result<()> {
+	use smithay::reexports::wayland_server::Display;
+	let display = Display::<App>::new()?;
+	let mut scene = Scene::new(&display.handle(), "test");
+	scene.rim_dirty = true;
+	scene.panel_removed();
+	assert!(scene.dirty);
+	assert!(!scene.rim_dirty);
+	assert!(scene.rim_tiles.is_empty());
+	assert!(scene.changed_panels.is_empty());
+	Ok(())
 }
 
 impl Scene {

@@ -590,6 +590,7 @@ impl App {
 		for scene in &mut self.scenes {
 			if let Some(i) = scene.panels.iter().position(|p| p.surface() == surface) {
 				scene.panels.remove(i);
+				scene.panel_removed();
 				scene.output.leave(surface);
 				scene.arrange_panels();
 				self.configure_windows();

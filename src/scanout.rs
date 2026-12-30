@@ -713,7 +713,12 @@ impl Scanout {
 		parked: &mut [crate::outputs::Parked],
 		children: &crate::layers::WindowChildren,
 	) -> bool {
-		if scene.floating || scene.has_window_popups() || scene.rim_tiles.is_empty() {
+		let has_panel_popups = scene.panels.iter().any(|p| !p.popups.is_empty());
+		if scene.floating
+			|| scene.has_window_popups()
+			|| has_panel_popups
+			|| scene.rim_tiles.is_empty()
+		{
 			return false;
 		}
 		self.compose_tiles_inner(scene, parked, children, true)
@@ -1589,9 +1594,11 @@ impl Scanout {
 			blit = clipped;
 		}
 		let mut encoder = self.device.create_command_encoder(&Default::default());
-		// Window overlay subsurfaces with material hints need their own
-		// backdrop even inside a tile; others would blur drawn text.
-		if tile.is_none() || crate::material::has_hint(&sub.surface) {
+		// A tile subsurface sits on top of the base window's already-drawn
+		// text, so a backdrop here would blur that text. Only standalone
+		// subsurfaces (panel children, tile is None) get a backdrop, drawn
+		// behind their own surface.
+		if subsurface_backdrop(tile) {
 			self.backdrop(
 				&mut encoder,
 				&sub.surface,
@@ -1725,6 +1732,24 @@ impl Scanout {
 		self.last_panel_bounds
 			.retain(|(surf, _)| live.contains(surf));
 	}
+}
+
+/// Whether a subsurface may draw a material backdrop. Only standalone
+/// subsurfaces (`tile` is `None`, e.g. panel children) may; a tile
+/// subsurface is composited over the base window's drawn text.
+fn subsurface_backdrop(tile: Option<region::Region>) -> bool {
+	tile.is_none()
+}
+
+#[test]
+fn test_scanout_subsurface_backdrop_only_standalone() {
+	assert!(subsurface_backdrop(None));
+	assert!(!subsurface_backdrop(Some(region::Region {
+		x: 0,
+		y: 0,
+		right: 1920,
+		bottom: 1200,
+	})));
 }
 
 #[test]
