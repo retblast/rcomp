@@ -9,35 +9,31 @@ override the shared guide for `rcomp`.
 <!-- rsuite-agent-layers:start -->
 ## Agent knowledge layers
 
-This guide is one layer of the R-suite instructions. Load the layers in this
-order. A later layer adds local rules and overrides an earlier layer only where
-it says so.
+**Mandatory Turn-1 read (before your first reply, plan, or edit):** In any
+R-suite repository, read these files from `retblast/meniscus` `main` (use
+`../meniscus` when it is on `main`; otherwise fetch from raw GitHub `main`):
 
-1. **Shared R-suite guide** — `retblast/meniscus` `AGENTS.md` on `main`. It
-   applies to Meniscus and every R-suite application.
-2. **Shared topic notes** — `retblast/meniscus` `agents/*.md` on `main`. Read
-   `agents/README.md` for the index, then load the notes for the current task.
-3. **Repository guide** — `AGENTS.md` in the current repository. It holds entry
-   points, local rules, and overrides.
-4. **Repository topic notes** — `agents/*.md` in the current repository. Read
-   `agents/README.md` for the index, then load the notes for the current task.
-5. **Project documents** — `PLAN.md`, `STATUS.md`, `docs/`, and ADRs remain
-   canonical for their subjects.
+1. `AGENTS.md` (shared R-suite guide) and `agents/README.md` (topic index).
+2. `agents/design-principles.md`, `agents/project-goals.md`, and
+   `agents/empirical-research.md`.
+3. The role and topic notes from `agents/README.md` that match the current task.
 
-Read shared layers from the `main` branch of `retblast/meniscus`. Use a sibling
-checkout at `../meniscus` when it is on `main`. Otherwise read the file from
-GitHub `main`:
+Do not answer, triage, plan, or edit until you have read those files. If a
+shared file is unreachable, report the exact failure and stop rather than
+guessing rules from memory. Re-read a shared file mid-session when `main` moves
+or the task changes topic.
+
+Layer order (a later layer adds local rules and overrides an earlier layer only
+where it says so): (1) shared `retblast/meniscus` `AGENTS.md`, (2) shared
+`agents/*.md`, (3) this repo's `AGENTS.md`, (4) this repo's `agents/*.md`,
+(5) `PLAN.md`, `STATUS.md`, `docs/`, and ADRs.
+
+Source URLs when `../meniscus` is absent or not on `main`:
 `https://raw.githubusercontent.com/retblast/meniscus/main/AGENTS.md` and
 `https://raw.githubusercontent.com/retblast/meniscus/main/agents/<name>.md`.
-Do not use a feature-branch copy or a vendored copy, and do not copy shared
-text into another repository.
-
-Shared files can change during a session when `main` moves. Re-read a shared
-file when the task touches its topic. Reloading mid-session is safe and
-expected.
-
-To add knowledge, put a Markdown file in `agents/` and list it in
-`agents/README.md`. Keep the guidance agnostic to the coding tool and model.
+Do not use a feature-branch or vendored copy, and do not copy shared text into
+another repository. To add shared knowledge, add a flat `agents/*.md` file and
+list it in `agents/README.md`. Keep guidance tool- and model-agnostic.
 <!-- rsuite-agent-layers:end -->
 
 ## Project — rcomp
