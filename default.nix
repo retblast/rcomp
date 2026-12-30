@@ -20,7 +20,7 @@ pkgs.rustPlatform.buildRustPackage {
   };
   cargoLock.lockFile = ./Cargo.lock;
   cargoLock.outputHashes = {
-    "meniscus-core-0.3.0" = "sha256-RfAJbcS8RTbRaXkz/qWCsNDkz1ESigMcymwN/4HLQ14=";
+    "meniscus-core-0.3.0" = "sha256-sTO/mPMooEywhadVGOXhepmVHasBwyvPzp4OasCgn0E=";
     "naga-31.0.1" = "sha256-HRs6Dox2zZZ60++39Jh/uQ/QnpaforxqbCOHxdyVrX4=";
     "naga-types-31.0.1" = "sha256-HRs6Dox2zZZ60++39Jh/uQ/QnpaforxqbCOHxdyVrX4=";
     "wgpu-31.0.1" = "sha256-HRs6Dox2zZZ60++39Jh/uQ/QnpaforxqbCOHxdyVrX4=";
