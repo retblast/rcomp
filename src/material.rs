@@ -17,7 +17,9 @@ use smithay::{
 
 mod background;
 mod profiles;
+mod tone;
 pub use profiles::{FxProfile, MotionProfile, ProfileTable, ShadowProfile};
+pub use tone::{ToneSample, quantize_summary};
 mod wire {
 	use smithay::reexports::wayland_server::{self, protocol::*};
 	pub mod __interfaces {
@@ -36,6 +38,7 @@ pub struct Light {
 	managers: std::collections::HashMap<ObjectId, Manager>,
 	last: Option<(ObjectId, f64, f64)>,
 	last_surface: Option<WlSurface>,
+	tone: tone::ToneTracker,
 }
 impl Light {
 	/// Publish the cursor light position.
@@ -97,11 +100,40 @@ impl Light {
 			}
 		}
 	}
+
+	pub fn publish_tones(
+		&mut self,
+		samples: Vec<(WlSurface, u32, ToneSample)>,
+		now: std::time::Instant,
+	) {
+		for (surface, region_id, sample) in samples {
+			if !surface.is_alive() {
+				continue;
+			}
+			if !self.tone.should_emit(surface.id(), region_id, sample, now) {
+				continue;
+			}
+			for manager in self.managers.values() {
+				if manager.version() >= 7 && manager.id().same_client_as(&surface.id()) {
+					manager.region_backdrop_tone(
+						&surface,
+						region_id,
+						u32::from(sample.luma),
+						u32::from(sample.spread),
+						u32::from(sample.hue),
+						u32::from(sample.chroma),
+					);
+				}
+			}
+		}
+		self.tone
+			.retain_surfaces(|id| self.managers.values().any(|m| m.id().same_client_as(id)));
+	}
 }
 
 pub fn init(dh: &DisplayHandle) {
 	background::init(dh);
-	dh.create_global::<App, Manager, _>(6, ());
+	dh.create_global::<App, Manager, _>(7, ());
 }
 impl GlobalDispatch<Manager, ()> for App {
 	fn bind(
@@ -381,6 +413,12 @@ impl Dispatch<Manager, ()> for App {
 			.any(|m| m.id().same_client_as(&manager.id()))
 		{
 			app.material_profiles.remove(&client);
+			app.light.tone.retain_surfaces(|id| {
+				app.light
+					.managers
+					.values()
+					.any(|m| m.id().same_client_as(id))
+			});
 		}
 	}
 

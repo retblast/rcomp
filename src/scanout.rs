@@ -8,6 +8,7 @@ mod region;
 mod rim;
 mod shadow;
 pub(crate) mod slide;
+mod tone;
 use crate::Result;
 use std::time::{Duration, Instant};
 use wgpu::{self as gpu, TextureUsages as Usage};
@@ -51,6 +52,7 @@ pub struct Scanout {
 	pyramid: Option<kawase::Pyramid>,
 	rim_pass: rim::RimPass,
 	shadow_pass: shadow::ShadowPass,
+	tone_sampler: tone::ToneSampler,
 	color_pass: color_pass::ColorPass,
 	color_source: crate::color::SourceColorState,
 	color_output: crate::color::OutputColorState,
@@ -131,6 +133,7 @@ impl Scanout {
 		);
 		let rim_pass = rim::RimPass::new(&device, gpu::TextureFormat::Bgra8Unorm);
 		let shadow_pass = shadow::ShadowPass::new(&device, gpu::TextureFormat::Bgra8Unorm);
+		let tone_sampler = tone::ToneSampler::new(&device);
 		Ok(Self {
 			scaler: None,
 			previews: Default::default(),
@@ -139,6 +142,7 @@ impl Scanout {
 			pyramid: None,
 			rim_pass,
 			shadow_pass,
+			tone_sampler,
 			color_pass,
 			color_source: crate::color::SourceColorState::srgb_default(),
 			color_output: crate::color::OutputColorState::sdr_default(),
@@ -724,6 +728,27 @@ impl Scanout {
 		self.compose_tiles_inner(scene, parked, children, true)
 	}
 
+	pub fn drain_tone_samples(
+		&mut self,
+	) -> Vec<(
+		smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+		u32,
+		crate::material::ToneSample,
+	)> {
+		self.tone_sampler
+			.drain(&self.device)
+			.into_iter()
+			.map(|p| (p.surface, p.region_id, p.sample))
+			.collect()
+	}
+
+	fn finish_tone_frame(&mut self) {
+		let mut encoder = self.device.create_command_encoder(&Default::default());
+		self.tone_sampler.finish_encode(&mut encoder);
+		self.queue.submit([encoder.finish()]);
+		self.tone_sampler.after_submit();
+	}
+
 	fn compose_tiles_inner(
 		&mut self,
 		scene: &crate::outputs::Scene,
@@ -754,6 +779,7 @@ impl Scanout {
 		} else {
 			self.scoped_panel_rects(scene)
 		};
+		let _ = self.tone_sampler.begin_frame();
 		let panel_only = !rim_only
 			&& !scene.floating
 			&& !scene.has_window_popups()
@@ -765,6 +791,7 @@ impl Scanout {
 			if self.stats {
 				eprintln!("KMS panels_only={} app_upload_bytes=0", panel_rects.len());
 			}
+			self.finish_tone_frame();
 			return true;
 		}
 		let target_tiles = if rim_only {
@@ -1156,6 +1183,7 @@ impl Scanout {
 				eprintln!("KMS tiles uploaded={uploads} app_upload_bytes={bytes}");
 			}
 		}
+		self.finish_tone_frame();
 		true
 	}
 	fn scoped_panel_rects(&self, scene: &crate::outputs::Scene) -> Option<Vec<region::Region>> {

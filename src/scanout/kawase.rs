@@ -522,14 +522,7 @@ impl Scanout {
 		if placements.is_empty() {
 			return;
 		}
-		self.draw_backdrop(
-			encoder,
-			&placements,
-			Some(surface.id()),
-			scale,
-			tiled,
-			context,
-		);
+		self.draw_backdrop(encoder, &placements, Some(surface), scale, tiled, context);
 	}
 
 	/// Paint every pending region bottom-to-top.
@@ -547,7 +540,7 @@ impl Scanout {
 		&mut self,
 		encoder: &mut CommandEncoder,
 		placements: &[Placement],
-		surface: Option<ObjectId>,
+		surface: Option<&WlSurface>,
 		scale: f64,
 		tiled: bool,
 		context: (
@@ -640,7 +633,7 @@ impl Scanout {
 						d.iter().any(|rect| footprint.intersects(*rect))
 					}) {
 					self.backdrop_cache.drop_entry(
-						surface.clone(),
+						surface.id(),
 						BackdropCacheKey::new(
 							placement.region_id,
 							placement.z_order,
@@ -654,9 +647,9 @@ impl Scanout {
 					);
 				}
 				if retained
-					&& surface.as_ref().is_some_and(|surface| {
+					&& surface.is_some_and(|surface| {
 						self.backdrop_cache.has(
-							surface.clone(),
+							surface.id(),
 							BackdropCacheKey::new(
 								placement.region_id,
 								placement.z_order,
@@ -788,6 +781,32 @@ impl Scanout {
 					pass.draw(0..3, origin..origin + 1);
 					blur_passes += 1;
 				}
+
+				if let Some(wl_surface) = surface {
+					let coarsest = if glass { 1 } else { 2 };
+					let (fw, fh) = (w as f32, h as f32);
+					if fw > 0.0 && fh > 0.0 {
+						for member in &cluster {
+							if member.region_id == u32::MAX {
+								continue;
+							}
+							let u0 = (member.l.saturating_sub(ox) as f32 / fw).clamp(0.0, 1.0);
+							let v0 = (member.t.saturating_sub(oy) as f32 / fh).clamp(0.0, 1.0);
+							let u1 = (member.r.saturating_sub(ox) as f32 / fw).clamp(0.0, 1.0);
+							let v1 = (member.b.saturating_sub(oy) as f32 / fh).clamp(0.0, 1.0);
+							if u1 > u0 && v1 > v0 {
+								self.tone_sampler.encode_region(
+									(&self.device, &self.queue),
+									encoder,
+									&scratch.views[coarsest],
+									[u0, v0, u1, v1],
+									(wl_surface.clone(), member.region_id),
+								);
+							}
+						}
+					}
+				}
+
 				let mut ordered = cluster;
 				ordered.sort_by_key(|m| m.index);
 				for chunk in ordered.chunks(OPTICS_SLOTS) {
@@ -845,7 +864,7 @@ impl Scanout {
 					if let Some(surface) = &surface {
 						for member in chunk {
 							self.backdrop_cache.store(
-								surface.clone(),
+								surface.id(),
 								BackdropCacheKey::new(
 									member.region_id,
 									member.z_order,

@@ -640,6 +640,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						.complete(start.elapsed().as_millis() as u32);
 					app.lock.mark_presented(index, flip_data.lock_epoch);
 					app.lock.confirm_if_ready();
+					let tones = head.renderer.drain_tone_samples();
+					if !tones.is_empty() {
+						app.light.publish_tones(tones, Instant::now());
+					}
 					if stats {
 						eprintln!("KMS flip complete sequence={}", flip.frame);
 					}
@@ -917,6 +921,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 							!locked && slide != 0.,
 						)?
 					};
+					let tones = head.renderer.drain_tone_samples();
+					if !tones.is_empty() {
+						app.light.publish_tones(tones, Instant::now());
+					}
 					// Only release frame callbacks when the scene actually
 					// changed; compositor-only rim/cursor redraws must not
 					// wake up rshell or client apps at 60 Hz.
