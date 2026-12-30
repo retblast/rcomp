@@ -498,7 +498,27 @@ impl Scanout {
 			Option<&[super::region::Region]>,
 		),
 	) {
-		let placements = crate::material::regions(surface, blit, scale, self.preferences);
+		self.backdrop_filtered(encoder, surface, blit, (scale, tiled), context, |_| true);
+	}
+
+	pub(super) fn backdrop_filtered(
+		&mut self,
+		encoder: &mut CommandEncoder,
+		surface: &WlSurface,
+		blit: crate::scale::Blit,
+		(scale, tiled): (f64, bool),
+		context: (
+			bool,
+			Option<&[super::region::Region]>,
+			Option<&[super::region::Region]>,
+		),
+		keep: impl Fn(&Placement) -> bool,
+	) {
+		let placements: Vec<Placement> =
+			crate::material::regions(surface, blit, scale, self.preferences)
+				.into_iter()
+				.filter(|placement| keep(placement))
+				.collect();
 		if placements.is_empty() {
 			return;
 		}

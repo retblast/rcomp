@@ -1594,20 +1594,14 @@ impl Scanout {
 			blit = clipped;
 		}
 		let mut encoder = self.device.create_command_encoder(&Default::default());
-		// A tile subsurface sits on top of the base window's already-drawn
-		// text, so a backdrop here would blur that text. Only standalone
-		// subsurfaces (panel children, tile is None) get a backdrop, drawn
-		// behind their own surface.
-		if subsurface_backdrop(tile) {
-			self.backdrop(
-				&mut encoder,
-				&sub.surface,
-				blit,
-				scene.scale.factor(),
-				false,
-				(false, None, clips),
-			);
-		}
+		self.backdrop_filtered(
+			&mut encoder,
+			&sub.surface,
+			blit,
+			(scene.scale.factor(), false),
+			(false, None, clips),
+			|placement| subsurface_backdrop_tag(tile, placement.tag),
+		);
 		let scaler = self
 			.overlay
 			.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
@@ -1734,22 +1728,37 @@ impl Scanout {
 	}
 }
 
-/// Whether a subsurface may draw a material backdrop. Only standalone
-/// subsurfaces (`tile` is `None`, e.g. panel children) may; a tile
-/// subsurface is composited over the base window's drawn text.
-fn subsurface_backdrop(tile: Option<region::Region>) -> bool {
-	tile.is_none()
+/// Whether a subsurface backdrop placement may be drawn on top of the
+/// content already composited beneath it. Standalone subsurfaces (`tile`
+/// is `None`, e.g. panel children) keep every placement. Tiled window
+/// overlay subsurfaces (`tile` is `Some`) skip `SurfaceTag::Glass` because
+/// GPUI routes all `set_compositor_regions` hints (including the root
+/// `window_shell` `Glass` hint) to the overlay subsurface when
+/// `overlay_split` is enabled; blurring `Glass` after the base window
+/// draws would blur base window text. Floating `Frost`/`DarkFrost` hints
+/// still receive their backdrop pass.
+fn subsurface_backdrop_tag(
+	tile: Option<region::Region>,
+	tag: meniscus_core::theme::SurfaceTag,
+) -> bool {
+	tile.is_none() || tag != meniscus_core::theme::SurfaceTag::Glass
 }
 
 #[test]
-fn test_scanout_subsurface_backdrop_only_standalone() {
-	assert!(subsurface_backdrop(None));
-	assert!(!subsurface_backdrop(Some(region::Region {
+fn test_scanout_subsurface_backdrop_tag_filters_tiled_glass() {
+	use meniscus_core::theme::SurfaceTag;
+	for tag in [SurfaceTag::Glass, SurfaceTag::Frost, SurfaceTag::DarkFrost] {
+		assert!(subsurface_backdrop_tag(None, tag));
+	}
+	let tile = Some(region::Region {
 		x: 0,
 		y: 0,
 		right: 1920,
 		bottom: 1200,
-	})));
+	});
+	assert!(!subsurface_backdrop_tag(tile, SurfaceTag::Glass));
+	assert!(subsurface_backdrop_tag(tile, SurfaceTag::Frost));
+	assert!(subsurface_backdrop_tag(tile, SurfaceTag::DarkFrost));
 }
 
 #[test]
