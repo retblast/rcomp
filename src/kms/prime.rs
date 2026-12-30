@@ -236,6 +236,13 @@ impl DisplayHead {
 				// Reused directly in compose_tiles without a CPU staging copy.
 			} else if !composed
 				&& self.renderer.can_import_dmabuf(&frame.dma)
+				&& app
+					.blit(frame.dma.width(), frame.dma.height())
+					.is_some_and(|b| b.opaque)
+				&& app
+					.mapped
+					.as_ref()
+					.is_none_or(|s| !crate::material::has_hint_tree(s))
 				&& self
 					.renderer
 					.upload_direct(frame, app.blit(frame.dma.width(), frame.dma.height()))

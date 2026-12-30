@@ -216,7 +216,13 @@ impl Cursor {
 		hotspot: (i32, i32),
 	) -> Result<()> {
 		let Some(pos) = pos else {
-			card.set_cursor::<DumbBuffer>(output.crtc, None)?;
+			// Park the bound cursor off-screen instead of unbinding it:
+			// toggling set_cursor(None)/Some on every output cross
+			// flickers the hardware plane. The buffer stays bound, so
+			// re-entering only needs a move.
+			if self.buffer.is_some() && self.position.is_some() {
+				card.move_cursor(output.crtc, (-(SIDE as i32), -(SIDE as i32)))?;
+			}
 			return Ok(());
 		};
 		let scale = output.scale.factor();
@@ -246,7 +252,10 @@ impl Cursor {
 			std::mem::swap(&mut self.spare, &mut self.buffer);
 			self.image = image.cloned();
 		}
-		if changed || !self.initialized || self.position.is_none() {
+		// Re-bind only when the buffer actually changed or on first use.
+		// The buffer stays bound while parked off-screen, so returning
+		// to an output needs no set_cursor call.
+		if changed || !self.initialized {
 			card.set_cursor(output.crtc, self.buffer.as_ref())?;
 		}
 		let pos = (

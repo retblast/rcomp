@@ -60,6 +60,64 @@ impl Region {
 			bottom: self.bottom.max(other.bottom),
 		}
 	}
+	/// Subtract `other` from `self`, returning up to four disjoint pieces.
+	pub fn subtract(self, other: Self) -> Vec<Self> {
+		if !self.intersects(other) {
+			return vec![self];
+		}
+		let mut out = Vec::new();
+		let push = |out: &mut Vec<Self>, x: u32, y: u32, right: u32, bottom: u32| {
+			if right > x && bottom > y {
+				out.push(Self {
+					x,
+					y,
+					right,
+					bottom,
+				});
+			}
+		};
+		push(
+			&mut out,
+			self.x,
+			self.y,
+			self.right,
+			other.y.min(self.bottom),
+		);
+		push(
+			&mut out,
+			self.x,
+			other.bottom.max(self.y),
+			self.right,
+			self.bottom,
+		);
+		push(
+			&mut out,
+			self.x,
+			self.y.max(other.y),
+			other.x.min(self.right),
+			self.bottom.min(other.bottom),
+		);
+		push(
+			&mut out,
+			other.right.max(self.x),
+			self.y.max(other.y),
+			self.right,
+			self.bottom.min(other.bottom),
+		);
+		out
+	}
+	/// Make `rects` pairwise disjoint by subtracting earlier rects from later ones.
+	pub fn disjoint(rects: &[Self]) -> Vec<Self> {
+		let mut out: Vec<Self> = Vec::new();
+		for rect in rects {
+			let mut pieces = vec![*rect];
+			for kept in &out {
+				pieces = pieces.into_iter().flat_map(|p| p.subtract(*kept)).collect();
+			}
+			out.extend(pieces);
+		}
+		out
+	}
 	pub fn origin(self) -> Origin3d {
 		Origin3d {
 			x: self.x,

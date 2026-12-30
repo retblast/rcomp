@@ -833,6 +833,11 @@ impl App {
 					crate::direct::Frame::attach(&buffer, plain, &self.scenes[i].direct);
 				if self.scenes[i].direct.is_some() {
 					self.scenes[i].frame = None;
+					if self.fullscreen.contains(surface) {
+						self.configure_windows();
+						self.sync_focus();
+						self.refresh_pointer();
+					}
 					return;
 				}
 			}
@@ -1122,8 +1127,17 @@ impl App {
 				// Redraw any tile that just exited the border band one final
 				// time so its last rim glint is erased cleanly instead of stuck.
 				let prev = std::mem::replace(&mut self.rim_active, hit.clone());
-				let exiting: Vec<WlSurface> =
-					prev.into_iter().filter(|s| !hit.contains(s)).collect();
+				// On an output cross, `prev` holds the previous output's
+				// tiles; only tiles of this scene may mark it rim_dirty.
+				let scene_tiles: Vec<WlSurface> = self.scenes[idx]
+					.tiles
+					.iter()
+					.map(|(s, _)| s.clone())
+					.collect();
+				let exiting: Vec<WlSurface> = prev
+					.into_iter()
+					.filter(|s| !hit.contains(s) && scene_tiles.contains(s))
+					.collect();
 				if !hit.is_empty() || !exiting.is_empty() {
 					let scene = &mut self.scenes[idx];
 					// Only mark `rim_dirty` — never `scene.dirty` / `invalidate()` —
@@ -1303,8 +1317,6 @@ impl App {
 			}
 			self.scenes[i].show(next);
 		}
-		self.reflow();
-		self.refresh_pointer();
 		let size = self.scenes[i]
 			.tiles
 			.iter()
@@ -1321,6 +1333,7 @@ impl App {
 		top.send_configure();
 		self.configure_windows();
 		self.sync_focus();
+		self.refresh_pointer();
 	}
 	pub fn start_rshell(&self) {
 		let shell = std::env::var_os("RCOMP_SHELL").unwrap_or_else(|| "rshell".into());

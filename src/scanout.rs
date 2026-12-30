@@ -23,9 +23,9 @@ fn remaining_wait(deadline: Instant, now: Instant) -> Option<Duration> {
 
 fn needs_clear_for_direct(blit: crate::scale::Blit, size: (u32, u32)) -> bool {
 	if !blit.opaque {
-		// A translucent frame blends over the previous backdrop instead
-		// of clearing it to black.
-		return false;
+		// Clear stale content before blending a translucent frame; never
+		// blend over the previous frame's pixels.
+		return true;
 	}
 	let covers_x = blit.origin[0] <= 0
 		&& i64::from(blit.origin[0]) + i64::from(blit.dst[0]) >= i64::from(size.0);
@@ -713,7 +713,12 @@ impl Scanout {
 		parked: &mut [crate::outputs::Parked],
 		children: &crate::layers::WindowChildren,
 	) -> bool {
-		if scene.floating || scene.has_window_popups() || scene.rim_tiles.is_empty() {
+		let has_panel_popups = scene.panels.iter().any(|p| !p.popups.is_empty());
+		if scene.floating
+			|| scene.has_window_popups()
+			|| has_panel_popups
+			|| scene.rim_tiles.is_empty()
+		{
 			return false;
 		}
 		self.compose_tiles_inner(scene, parked, children, true)
@@ -785,6 +790,7 @@ impl Scanout {
 			self.tile_images.resize(tiles.len(), None);
 			self.last_rim_boxes.clear();
 			self.last_rim_boxes.resize(tiles.len(), None);
+			self.last_panel_bounds.clear();
 		} else if self.last_rim_boxes.len() != tiles.len() {
 			self.last_rim_boxes.resize(tiles.len(), None);
 		}
@@ -915,7 +921,7 @@ impl Scanout {
 			// here would double-rim them. Use the window footprint
 			// (`image`), not the tile `bounds`, so a window smaller
 			// than its tile gets a rim on the window, not the tile.
-			let rim_params = (!is_fullscreen && !crate::material::has_hint(surface))
+			let rim_params = (!is_fullscreen && !crate::material::has_hint_tree(surface))
 				.then(|| {
 					rim::Params::from_tokens(
 						&meniscus_core::theme::Meniscus::default(),
@@ -997,7 +1003,7 @@ impl Scanout {
 					shadow_bounds.bottom as i32,
 				];
 				let focused = scene.front_surface().as_ref() == Some(surface);
-				let params = crate::material::window_shadow(surface).map_or_else(
+				let params = crate::material::window_shadow_tree(surface).map_or_else(
 					|| {
 						shadow::Params::from_meniscus_tokens(
 							&meniscus_core::theme::Meniscus::default(),
@@ -1091,7 +1097,7 @@ impl Scanout {
 				let (gx, gy) = crate::scale::window_geometry_origin(surface);
 				let base = (rect.x.saturating_sub(gx), rect.y.saturating_sub(gy));
 				for sub in overlays {
-					self.paint_subsurface(scene, sub, base, Some(bounds), tile_rounding);
+					self.paint_subsurface(scene, sub, base, Some(bounds), tile_rounding, None);
 				}
 				if let Some(params) = rim_params {
 					let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -1169,6 +1175,18 @@ impl Scanout {
 			if hits_tile {
 				return None;
 			}
+			let margin = kawase::max_blur_halo_margin(scene.scale.factor());
+			let expanded_prev = self
+				.last_panel_bounds
+				.iter()
+				.find(|(surf, _)| surf == surface)
+				.filter(|(_, prev)| *prev != bounds)
+				.map(|(_, prev)| region::Region {
+					x: prev.x.saturating_sub(margin),
+					y: prev.y.saturating_sub(margin),
+					right: (prev.right + margin).min(img_w),
+					bottom: (prev.bottom + margin).min(img_h),
+				});
 			// The saved lower image covers lower panels. Overlapping upper
 			// panels still require a full repaint.
 			let hits_other_panel = scene.panels.iter().any(|other| {
@@ -1183,7 +1201,7 @@ impl Scanout {
 							right: (px(or.x + or.w).max(0) as u32).min(img_w),
 							bottom: (px(or.y + or.h).max(0) as u32).min(img_h),
 						};
-						ob.intersects(bounds)
+						ob.intersects(bounds) || expanded_prev.is_some_and(|e| ob.intersects(e))
 					}
 			});
 			if hits_other_panel {
@@ -1195,21 +1213,7 @@ impl Scanout {
 				right: bounds.right.min(img_w),
 				bottom: bounds.bottom.min(img_h),
 			};
-			// Restore the previously painted bounds too: a shrink or move
-			// vacates area outside the new bounds, and the Kawase filter
-			// footprint extends past the rect. Expand by the filter margin.
-			let margin = kawase::max_blur_halo_margin(scene.scale.factor());
-			if let Some((_, prev)) = self
-				.last_panel_bounds
-				.iter()
-				.find(|(surf, _)| surf == surface)
-			{
-				let expanded = region::Region {
-					x: prev.x.saturating_sub(margin),
-					y: prev.y.saturating_sub(margin),
-					right: (prev.right + margin).min(img_w),
-					bottom: (prev.bottom + margin).min(img_h),
-				};
+			if let Some(expanded) = expanded_prev {
 				if self
 					.tile_images
 					.iter()
@@ -1293,7 +1297,7 @@ impl Scanout {
 		panel_rects: &[region::Region],
 	) {
 		let mut encoder = self.device.create_command_encoder(&Default::default());
-		for &rect in panel_rects {
+		for rect in region::Region::disjoint(panel_rects) {
 			self.restore_tile(&mut encoder, rect);
 		}
 		self.queue.submit([encoder.finish()]);
@@ -1332,7 +1336,10 @@ impl Scanout {
 				if matching.is_empty() {
 					continue;
 				}
-				matching
+				region::Region::disjoint(&matching)
+					.into_iter()
+					.filter(|d| d.intersects(pr))
+					.collect()
 			} else {
 				Vec::new()
 			};
@@ -1495,7 +1502,18 @@ impl Scanout {
 			self.queue.submit([encoder.finish()]);
 			// Composite child subsurfaces (e.g. Meniscus/GPUI overlay layer) above the panel base.
 			for sub in &panel.subsurfaces {
-				self.paint_subsurface(scene, sub, (panel.rect.x, panel.rect.y), None, None);
+				self.paint_subsurface(
+					scene,
+					sub,
+					(panel.rect.x, panel.rect.y),
+					None,
+					None,
+					if panel_clips.is_empty() {
+						None
+					} else {
+						Some(panel_clips.as_slice())
+					},
+				);
 			}
 			// Popups draw right after their panel. They are not clipped to it.
 			for popup in crate::layers::popups::placed(panel.surface(), &panel.popups, (0, 0))
@@ -1513,6 +1531,7 @@ impl Scanout {
 		base: (i32, i32),
 		tile: Option<region::Region>,
 		rounding: Option<(region::Region, f32)>,
+		clips: Option<&[region::Region]>,
 	) {
 		let px = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
 		let scaler = self
@@ -1575,16 +1594,18 @@ impl Scanout {
 			blit = clipped;
 		}
 		let mut encoder = self.device.create_command_encoder(&Default::default());
-		// A window-wide overlay hint would blur the terminal text already drawn.
-		if tile.is_none() {
-			// Subsurfaces are transient; never reuse a cached blur.
+		// A tile subsurface sits on top of the base window's already-drawn
+		// text, so a backdrop here would blur that text. Only standalone
+		// subsurfaces (panel children, tile is None) get a backdrop, drawn
+		// behind their own surface.
+		if subsurface_backdrop(tile) {
 			self.backdrop(
 				&mut encoder,
 				&sub.surface,
 				blit,
 				scene.scale.factor(),
 				false,
-				(false, None, None),
+				(false, None, clips),
 			);
 		}
 		let scaler = self
@@ -1706,7 +1727,29 @@ impl Scanout {
 		children: &crate::layers::WindowChildren,
 	) {
 		self.panels.prune(scene, children);
+		let live: std::collections::HashSet<_> =
+			scene.panels.iter().map(|p| p.surface().clone()).collect();
+		self.last_panel_bounds
+			.retain(|(surf, _)| live.contains(surf));
 	}
+}
+
+/// Whether a subsurface may draw a material backdrop. Only standalone
+/// subsurfaces (`tile` is `None`, e.g. panel children) may; a tile
+/// subsurface is composited over the base window's drawn text.
+fn subsurface_backdrop(tile: Option<region::Region>) -> bool {
+	tile.is_none()
+}
+
+#[test]
+fn test_scanout_subsurface_backdrop_only_standalone() {
+	assert!(subsurface_backdrop(None));
+	assert!(!subsurface_backdrop(Some(region::Region {
+		x: 0,
+		y: 0,
+		right: 1920,
+		bottom: 1200,
+	})));
 }
 
 #[test]
@@ -1735,7 +1778,7 @@ fn test_scanout_needs_clear_for_direct() {
 		blit(true, [0, 0], [1920, 1080]),
 		size
 	));
-	assert!(!needs_clear_for_direct(
+	assert!(needs_clear_for_direct(
 		blit(false, [0, 0], [1920, 1080]),
 		size
 	));

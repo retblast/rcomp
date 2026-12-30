@@ -94,7 +94,12 @@ fn finish(v: Vertex) -> @location(0) vec4f {
     let min_half = min(half_size.x, half_size.y);
     let pebble_band = min(max(band * 2.5, 4.0), min_half);
     if dist <= -pebble_band {
-        return expand(base) / 255;
+        var interior = expand(base) / 255;
+        if params.optics.w > 0.0 {
+            let absorb = 1.0 - clamp(params.optics.w, 0.0, 0.9) * 0.18;
+            interior = vec4f(interior.rgb * absorb, interior.a);
+        }
+        return interior;
     }
     let normal = rounded_box_normal(rel, half_size, radius);
     var color = expand(base) / 255;

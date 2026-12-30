@@ -45,17 +45,22 @@ impl Light {
 	/// Legacy v2–v3 managers continue receiving global `cursor_light`.
 	pub fn publish(&mut self, focus: Option<WlSurface>, x: f64, y: f64, local: Option<(f64, f64)>) {
 		let Some(surface) = focus else {
-			if let Some(prev) = self.last_surface.take() {
+			if self.last.is_some()
+				&& let Some(prev) = self.last_surface.take()
+			{
 				for manager in self.managers.values() {
 					if manager.version() >= 5 && manager.id().same_client_as(&prev.id()) {
 						manager.cursor_light_leave(&prev);
 					}
 				}
+			} else {
+				self.last_surface.take();
 			}
 			self.last = None;
 			return;
 		};
-		if let Some(prev) = self.last_surface.as_ref()
+		if self.last.is_some()
+			&& let Some(prev) = self.last_surface.as_ref()
 			&& prev != &surface
 		{
 			for manager in self.managers.values() {
@@ -63,6 +68,7 @@ impl Light {
 					manager.cursor_light_leave(prev);
 				}
 			}
+			self.last = None;
 		}
 		let current = (surface.id(), x, y);
 		let mut notified = false;
@@ -654,6 +660,26 @@ pub fn window_shadow(surface: &WlSurface) -> Option<(ShadowProfile, f32)> {
 			.managed
 			.iter()
 			.find_map(|m| m.shadow.clone().map(|sh| (sh, m.radius as f32)))
+	})
+}
+
+/// Returns true when the surface or any subsurface currently has committed
+/// material hint regions or an ext-background-effect mask.
+pub fn has_hint_tree(surface: &WlSurface) -> bool {
+	if has_hint(surface) || background::has_background_effect(surface) {
+		return true;
+	}
+	smithay::wayland::compositor::get_children(surface)
+		.iter()
+		.any(has_hint_tree)
+}
+
+/// Resolve the committed v5 shadow profile for `surface` or any subsurface.
+pub fn window_shadow_tree(surface: &WlSurface) -> Option<(ShadowProfile, f32)> {
+	window_shadow(surface).or_else(|| {
+		smithay::wayland::compositor::get_children(surface)
+			.iter()
+			.find_map(window_shadow_tree)
 	})
 }
 
