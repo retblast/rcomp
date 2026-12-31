@@ -517,12 +517,7 @@ impl App {
 	/// Dismiss popups of toplevels that no output shows. A workspace switch,
 	/// an unmap and a layout change can hide a window with open popups.
 	pub fn popups_dismiss_hidden(&mut self) {
-		let roots: Vec<WlSurface> = self
-			.xdg_shell_state
-			.toplevel_surfaces()
-			.iter()
-			.map(|t| t.wl_surface().clone())
-			.collect();
+		let roots = self.window_surfaces();
 		let gone: Vec<WlSurface> = hidden(&roots, |r| self.scenes.iter().any(|s| s.contains(r)))
 			.into_iter()
 			.cloned()
@@ -533,12 +528,7 @@ impl App {
 	}
 	/// Dismiss the popups of every window on every output.
 	pub fn popups_dismiss_windows(&mut self) {
-		let roots: Vec<WlSurface> = self
-			.xdg_shell_state
-			.toplevel_surfaces()
-			.iter()
-			.map(|t| t.wl_surface().clone())
-			.collect();
+		let roots = self.window_surfaces();
 		for root in roots {
 			self.popups_dismiss(&root);
 		}

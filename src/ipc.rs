@@ -153,22 +153,20 @@ impl State {
 			}
 		}
 		let windows = app
-			.xdg_shell_state
-			.toplevel_surfaces()
-			.iter()
-			.filter_map(|top| {
-				let surface = top.wl_surface();
-				let (workspace, visible, output, rect, shrunk) = owners.get(surface)?.clone();
-				let metadata = app.windows.get(surface)?;
+			.window_surfaces()
+			.into_iter()
+			.filter_map(|surface| {
+				let (workspace, visible, output, rect, shrunk) = owners.get(&surface)?.clone();
+				let metadata = app.windows.get(&surface)?;
 				*counts.entry(workspace).or_insert(0) += 1;
 				Some(Window {
 					metadata,
 					workspace,
 					output,
 					rect,
-					focused: focused.as_ref() == Some(surface),
+					focused: focused.as_ref() == Some(&surface),
 					visible,
-					shrinkable: app.windows.is_shrinkable(surface),
+					shrinkable: app.windows.is_shrinkable(&surface),
 					shrunk,
 				})
 			})
@@ -204,7 +202,7 @@ fn name(display: &OsStr) -> OsString {
 }
 
 const MAX_CLIENTS: usize = u32::BITS as usize;
-const SOURCES: usize = 7;
+const SOURCES: usize = 8;
 const FIRST_CLIENT: usize = SOURCES + 1;
 
 struct Peer {

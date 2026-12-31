@@ -435,6 +435,18 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 	let mut feed = crate::ipc::Feed::bind(listener.socket_name().ok_or("missing socket")?)?;
 	let effects = std::sync::Arc::new(std::sync::atomic::AtomicU8::default());
 	let mut preferences = crate::preferences::start(app.reduced_motion.clone(), effects.clone());
+	let mut xwayland = if std::env::var_os("RCOMP_NO_XWAYLAND").is_some_and(|v| v == "1") {
+		None
+	} else {
+		let dh = app.dh.clone();
+		match crate::xwayland::Runtime::start(&dh, &mut app) {
+			Ok(rt) => Some(rt),
+			Err(error) => {
+				eprintln!("XWayland unavailable: {error}");
+				None
+			}
+		}
+	};
 	smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<server::App>(&app.dh);
 	smithay::wayland::viewporter::ViewporterState::new::<server::App>(&app.dh);
 	crate::material::init(&app.dh);
@@ -485,6 +497,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			preferences.as_ref().map_or_else(
 				|| PollFd::new(&listener, PollFlags::empty()),
 				|stream| PollFd::new(stream, PollFlags::IN),
+			),
+			xwayland.as_ref().map_or_else(
+				|| PollFd::new(&listener, PollFlags::empty()),
+				|rt| PollFd::new(rt, PollFlags::IN),
 			),
 		];
 		let awake = active
@@ -705,6 +721,18 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		let input_ready = ready[3].contains(PollFlags::IN);
 		if display.dispatch_clients(&mut app)? > 0 {
 			app.prune_window_children(None);
+		}
+		if ready[7].contains(PollFlags::IN)
+			&& let Some(rt) = xwayland.as_mut()
+		{
+			if let Err(error) = rt.dispatch(&mut app) {
+				eprintln!("XWayland dispatch failed: {error}");
+				app.xwayland.clear_runtime();
+				app.shortcuts.set_x11_display(None);
+				xwayland = None;
+			} else {
+				feed.mark_dirty();
+			}
 		}
 		crate::color::protocol::flush_pending_info(&mut app.pending_color_info);
 		if ready[2].contains(PollFlags::IN) {

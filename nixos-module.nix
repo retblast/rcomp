@@ -13,6 +13,7 @@ let
     brightnessctl
     swaylock
     nautilus
+    xwayland
   ];
   programs = [
     cfg.package

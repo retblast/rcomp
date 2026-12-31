@@ -138,6 +138,30 @@ impl XdgShellHandler for App {
 
 impl SelectionHandler for App {
 	type SelectionUserData = ();
+
+	fn new_selection(
+		&mut self,
+		ty: smithay::wayland::selection::SelectionTarget,
+		source: Option<smithay::wayland::selection::SelectionSource>,
+		_seat: Seat<Self>,
+	) {
+		if self.standalone {
+			self.xwayland_new_selection(ty, source);
+		}
+	}
+
+	fn send_selection(
+		&mut self,
+		ty: smithay::wayland::selection::SelectionTarget,
+		mime_type: String,
+		fd: OwnedFd,
+		_seat: Seat<Self>,
+		_user_data: &Self::SelectionUserData,
+	) {
+		if self.standalone {
+			self.xwayland_send_selection(ty, mime_type, fd);
+		}
+	}
 }
 
 impl PrimarySelectionHandler for App {
@@ -164,12 +188,15 @@ impl CompositorHandler for App {
 
 	#[expect(
 		clippy::expect_used,
-		reason = "Smithay requires a reference and every socket is registered with ClientState"
+		reason = "Smithay requires a reference and every socket is registered with ClientState or XWaylandClientData"
 	)]
 	fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+		if let Some(state) = client.get_data::<ClientState>() {
+			return &state.compositor_state;
+		}
 		&client
-			.get_data::<ClientState>()
-			.expect("all accepted connections use ClientState")
+			.get_data::<smithay::xwayland::XWaylandClientData>()
+			.expect("all accepted connections use ClientState or XWaylandClientData")
 			.compositor_state
 	}
 
@@ -259,6 +286,11 @@ impl SeatHandler for App {
 				top.send_pending_configure();
 			}
 		}
+		let x11_surfaces = self.xwayland.surfaces();
+		for surface in x11_surfaces {
+			let active = focused == Some(&surface);
+			self.set_window_activated(&surface, active);
+		}
 	}
 	fn cursor_image(
 		&mut self,
@@ -293,7 +325,8 @@ pub struct App {
 		smithay::reexports::wayland_server::backend::ClientId,
 		crate::material::ProfileTable,
 	>,
-	shortcuts: crate::shortcuts::Shortcuts,
+	pub(crate) shortcuts: crate::shortcuts::Shortcuts,
+	pub xwayland: crate::xwayland::XWaylandState,
 	pub captured: Option<WlSurface>,
 	pub(crate) constraint_focus_dirty: bool,
 	pub(crate) cursor_capture_dirty: bool,
@@ -419,6 +452,7 @@ pub fn init_with(
 			pending_color_info: Vec::new(),
 			relay: None,
 			dmabuf: smithay::wayland::dmabuf::DmabufState::new(),
+			xwayland: crate::xwayland::XWaylandState::new(&dh, standalone),
 			dh: dh.clone(),
 		}
 	};
@@ -685,15 +719,16 @@ impl App {
 	// A transient belongs on its parent's workspace. Stage background maps in
 	// the ordinary parked list so they cannot displace the fullscreen owner.
 	fn map_output(&mut self, surface: &WlSurface, fallback: usize) -> usize {
-		let Some(top) = self
+		let top = self
 			.xdg_shell_state
 			.toplevel_surfaces()
 			.iter()
-			.find(|t| t.wl_surface() == surface)
-		else {
+			.find(|t| t.wl_surface() == surface);
+		if top.is_none() && !self.xwayland.is_x11_surface(surface) {
 			return fallback;
-		};
-		let parent = top.parent();
+		}
+		let parent = self.window_parent(surface);
+		let is_x11 = top.is_none();
 		if let Some(index) = parent
 			.as_ref()
 			.and_then(|p| self.scenes.iter().position(|s| s.contains(p)))
@@ -718,15 +753,23 @@ impl App {
 		if let Some(workspace) =
 			background_workspace(hidden_parent.map(|p| p.workspace), owner, fullscreen)
 		{
-			self.windows.map(surface, fullscreen);
+			if let Some((title, app_id)) = self.xwayland.title_and_class(surface) {
+				self.windows.map_x11(surface, &title, &app_id, fullscreen);
+			} else if !is_x11 {
+				self.windows.map(surface, fullscreen);
+			}
 			self.parked.push(crate::outputs::Parked {
 				workspace,
 				surface: surface.clone(),
 				direct: None,
 				frame: None,
 			});
-			top.with_pending_state(|s| s.states.unset(xdg_toplevel::State::Activated));
-			top.send_pending_configure();
+			if let Some(top) = top {
+				top.with_pending_state(|s| s.states.unset(xdg_toplevel::State::Activated));
+				top.send_pending_configure();
+			} else if is_x11 {
+				self.set_window_activated(surface, false);
+			}
 		}
 		fallback
 	}
@@ -758,8 +801,14 @@ impl App {
 			return;
 		};
 		let mut i = self.scene_index(surface);
-		let top = smithay::wayland::compositor::get_role(surface)
-			== Some(smithay::wayland::shell::xdg::XDG_TOPLEVEL_ROLE);
+		let top = self.is_window_surface(surface);
+		if self.standalone && self.xwayland.is_override_redirect(surface) {
+			if self.scenes[i].contains(surface) {
+				self.scenes[i].damage_surface(surface);
+			}
+			buffer.release();
+			return;
+		}
 		if top {
 			if self.standalone {
 				crate::scanout::slide::new_buffer(surface);
@@ -791,7 +840,16 @@ impl App {
 				}
 				self.scenes[i].mapped = Some(surface.clone());
 				if self.standalone {
-					self.windows.map(surface, self.fullscreen.contains(surface));
+					if let Some((title, app_id)) = self.xwayland.title_and_class(surface) {
+						self.windows.map_x11(
+							surface,
+							&title,
+							&app_id,
+							self.fullscreen.contains(surface),
+						);
+					} else {
+						self.windows.map(surface, self.fullscreen.contains(surface));
+					}
 				}
 				self.scenes[i].scale.notify(surface);
 				if self.scenes[i].floating {
@@ -893,6 +951,26 @@ impl App {
 			};
 			t.with_pending_state(|s| s.size = Some(size.into()));
 			t.send_pending_configure();
+		}
+		let x11_surfaces = self.xwayland.surfaces();
+		for surface in x11_surfaces {
+			let i = self.scene_index(&surface);
+			if !self.scenes[i].contains(&surface) && parked.contains(&surface) {
+				continue;
+			}
+			let Some((_, rect)) = self.scenes[i].tiles.iter().find(|(s, _)| *s == surface) else {
+				continue;
+			};
+			let origin = self.scenes[i].output.current_location();
+			let Some(x11) = self.xwayland.find_by_surface(&surface).cloned() else {
+				continue;
+			};
+			if let Err(error) = x11.configure(Some(smithay::utils::Rectangle::new(
+				(origin.x + rect.x, origin.y + rect.y).into(),
+				(rect.w, rect.h).into(),
+			))) {
+				eprintln!("failed to configure X11 window: {error}");
+			}
 		}
 	}
 	pub fn done(&self, time: u32) {
@@ -1309,6 +1387,172 @@ pub(crate) fn copy_shm(
 }
 
 impl App {
+	pub(crate) fn is_window_surface(&self, surface: &WlSurface) -> bool {
+		smithay::wayland::compositor::get_role(surface)
+			== Some(smithay::wayland::shell::xdg::XDG_TOPLEVEL_ROLE)
+			|| self.xwayland.is_x11_surface(surface)
+	}
+
+	pub(crate) fn window_surfaces(&self) -> Vec<WlSurface> {
+		self.xdg_shell_state
+			.toplevel_surfaces()
+			.iter()
+			.map(|t| t.wl_surface().clone())
+			.chain(self.xwayland.surfaces())
+			.collect()
+	}
+
+	pub(crate) fn window_parent(&self, surface: &WlSurface) -> Option<WlSurface> {
+		if let Some(top) = self
+			.xdg_shell_state
+			.toplevel_surfaces()
+			.iter()
+			.find(|t| t.wl_surface() == surface)
+		{
+			return top.parent();
+		}
+		self.xwayland.parent_surface(surface)
+	}
+
+	pub(crate) fn send_window_close(&self, surface: &WlSurface) -> bool {
+		if let Some(top) = self
+			.xdg_shell_state
+			.toplevel_surfaces()
+			.iter()
+			.find(|t| t.wl_surface() == surface)
+		{
+			top.send_close();
+			return true;
+		}
+		if let Some(x11) = self.xwayland.find_by_surface(surface).cloned() {
+			if let Err(error) = x11.close() {
+				eprintln!("failed to close X11 window: {error}");
+			}
+			return true;
+		}
+		false
+	}
+
+	pub(crate) fn set_window_fullscreen(&mut self, surface: &WlSurface, enabled: bool) {
+		if let Some(top) = self
+			.xdg_shell_state
+			.toplevel_surfaces()
+			.iter()
+			.find(|t| t.wl_surface() == surface)
+			.cloned()
+		{
+			self.set_fullscreen(&top, enabled);
+			return;
+		}
+		let Some(x11) = self.xwayland.find_by_surface(surface).cloned() else {
+			return;
+		};
+		self.popups_dismiss(surface);
+		self.fullscreen.retain(|s| s != surface);
+		if enabled {
+			self.fullscreen.push(surface.clone());
+		}
+		let focused = self
+			.seat
+			.get_keyboard()
+			.and_then(|k| k.current_focus())
+			.map(|s| self.popup_root_of(&s));
+		self.windows
+			.sync_management(focused.as_ref(), &self.fullscreen);
+		let i = self.scene_index(surface);
+		if enabled
+			&& self.scenes[i].contains(surface)
+			&& self.scenes[i].mapped.as_ref() != Some(surface)
+			&& let Some(index) = self.parked.iter().position(|p| p.surface == *surface)
+		{
+			let next = self.parked.remove(index);
+			if let Some(old) = self.scenes[i].park(self.strip.at(i)) {
+				self.parked.push(old);
+			}
+			self.scenes[i].show(next);
+		}
+		if let Err(error) = x11.set_fullscreen(enabled) {
+			eprintln!("failed to set X11 fullscreen: {error}");
+		}
+		self.configure_windows();
+		self.sync_focus();
+		self.refresh_pointer();
+	}
+
+	pub(crate) fn set_window_resizing(&self, surface: &WlSurface, active: bool) {
+		if let Some(top) = self
+			.xdg_shell_state
+			.toplevel_surfaces()
+			.iter()
+			.find(|t| t.wl_surface() == surface)
+		{
+			top.with_pending_state(|state| {
+				if active {
+					state.states.set(xdg_toplevel::State::Resizing);
+				} else {
+					state.states.unset(xdg_toplevel::State::Resizing);
+				}
+			});
+			top.send_pending_configure();
+		}
+	}
+
+	pub(crate) fn set_window_activated(&self, surface: &WlSurface, active: bool) {
+		if let Some(top) = self
+			.xdg_shell_state
+			.toplevel_surfaces()
+			.iter()
+			.find(|t| t.wl_surface() == surface)
+		{
+			top.with_pending_state(|state| {
+				if active {
+					state.states.set(xdg_toplevel::State::Activated);
+				} else {
+					state.states.unset(xdg_toplevel::State::Activated);
+				}
+			});
+			top.send_pending_configure();
+			return;
+		}
+		if let Some(x11) = self.xwayland.find_by_surface(surface).cloned()
+			&& let Err(error) = x11.set_activated(active)
+		{
+			eprintln!("failed to set X11 activation: {error}");
+		}
+	}
+
+	pub(crate) fn map_x11_surface(&mut self, surface: &WlSurface) {
+		if self.scenes.iter().any(|s| s.contains(surface))
+			|| self.parked.iter().any(|p| p.surface == *surface)
+		{
+			return;
+		}
+		let mut i = self.scene_index(surface);
+		i = self.map_output(surface, i);
+		if self.scenes.iter().any(|s| s.contains(surface))
+			|| self.parked.iter().any(|p| p.surface == *surface)
+		{
+			return;
+		}
+		self.scenes[i].output.enter(surface);
+		if self.scenes[i].mapped.as_ref() != Some(surface) {
+			if let Some(old) = self.scenes[i].park(self.strip.at(i)) {
+				self.parked.push(old);
+			}
+			self.scenes[i].mapped = Some(surface.clone());
+			if let Some((title, app_id)) = self.xwayland.title_and_class(surface) {
+				self.windows
+					.map_x11(surface, &title, &app_id, self.fullscreen.contains(surface));
+			}
+		}
+		self.configure_windows();
+		self.focus_window(Some(surface.clone()));
+	}
+
+	pub(crate) fn unmap_window_surface(&mut self, surface: &WlSurface) {
+		self.unmap(surface);
+	}
+
 	pub(crate) fn set_fullscreen(&mut self, top: &ToplevelSurface, enabled: bool) {
 		let surface = top.wl_surface();
 		self.popups_dismiss(surface);
@@ -1374,20 +1618,22 @@ impl App {
 				let Some(focus) = self.seat.get_keyboard().and_then(|k| k.current_focus()) else {
 					return;
 				};
-				let Some(top) = self
-					.xdg_shell_state
-					.toplevel_surfaces()
-					.iter()
-					.find(|t| *t.wl_surface() == focus)
-				else {
-					return;
-				};
 				if action == Action::Close {
-					top.send_close();
+					self.send_window_close(&focus);
 				} else {
-					let fullscreen = top
-						.with_pending_state(|s| s.states.contains(xdg_toplevel::State::Fullscreen));
-					self.set_fullscreen(&top.clone(), !fullscreen);
+					let is_fs = if let Some(top) = self
+						.xdg_shell_state
+						.toplevel_surfaces()
+						.iter()
+						.find(|t| *t.wl_surface() == focus)
+					{
+						top.with_pending_state(|s| {
+							s.states.contains(xdg_toplevel::State::Fullscreen)
+						})
+					} else {
+						self.fullscreen.contains(&focus)
+					};
+					self.set_window_fullscreen(&focus, !is_fs);
 				}
 			}
 		}

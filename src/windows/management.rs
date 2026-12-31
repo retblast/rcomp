@@ -212,36 +212,13 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WlSurface> for App {
 				state.activate_window(surface.clone());
 			}
 			zwlr_foreign_toplevel_handle_v1::Request::Close => {
-				if let Some(top) = state
-					.xdg_shell_state
-					.toplevel_surfaces()
-					.iter()
-					.find(|t| t.wl_surface() == surface)
-				{
-					top.send_close();
-				}
+				state.send_window_close(surface);
 			}
 			zwlr_foreign_toplevel_handle_v1::Request::SetFullscreen { .. } => {
-				if let Some(top) = state
-					.xdg_shell_state
-					.toplevel_surfaces()
-					.iter()
-					.find(|t| t.wl_surface() == surface)
-					.cloned()
-				{
-					state.set_fullscreen(&top, true);
-				}
+				state.set_window_fullscreen(surface, true);
 			}
 			zwlr_foreign_toplevel_handle_v1::Request::UnsetFullscreen => {
-				if let Some(top) = state
-					.xdg_shell_state
-					.toplevel_surfaces()
-					.iter()
-					.find(|t| t.wl_surface() == surface)
-					.cloned()
-				{
-					state.set_fullscreen(&top, false);
-				}
+				state.set_window_fullscreen(surface, false);
 			}
 			_ => {}
 		}

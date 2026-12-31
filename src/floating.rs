@@ -10,7 +10,7 @@ use smithay::{
 };
 use smithay::{
 	reexports::{
-		wayland_protocols::xdg::shell::server::xdg_toplevel::{ResizeEdge as Edge, State},
+		wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge as Edge,
 		wayland_server::protocol::wl_seat::WlSeat,
 	},
 	utils::Serial,
@@ -438,21 +438,7 @@ impl App {
 		});
 	}
 	fn resizing(&self, surface: &WlSurface, active: bool) {
-		if let Some(top) = self
-			.xdg_shell_state
-			.toplevel_surfaces()
-			.iter()
-			.find(|t| t.wl_surface() == surface)
-		{
-			top.with_pending_state(|s| {
-				if active {
-					s.states.set(State::Resizing);
-				} else {
-					s.states.unset(State::Resizing);
-				}
-			});
-			top.send_pending_configure();
-		}
+		self.set_window_resizing(surface, active);
 	}
 	fn begin_drag(&mut self, mut drag: Drag) {
 		let work = self.scenes[self.scene_index(&drag.surface)].work_area();

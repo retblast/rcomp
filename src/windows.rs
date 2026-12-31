@@ -82,6 +82,38 @@ impl Windows {
 		self.mapped
 			.insert(surface.clone(), Entry { handle, metadata });
 	}
+	pub fn map_x11(&mut self, surface: &WlSurface, title: &str, app_id: &str, fullscreen: bool) {
+		if self.mapped.contains_key(surface) {
+			self.update_x11(surface, title, app_id);
+			return;
+		}
+		let handle = self.list.new_toplevel::<App>(title, app_id);
+		self.management.map(surface, title, app_id, fullscreen);
+		let metadata = Rc::new(Metadata {
+			id: handle.identifier(),
+			title: title.to_owned(),
+			app_id: app_id.to_owned(),
+		});
+		self.mapped
+			.insert(surface.clone(), Entry { handle, metadata });
+	}
+	pub fn update_x11(&mut self, surface: &WlSurface, title: &str, app_id: &str) {
+		let Some(entry) = self.mapped.get_mut(surface) else {
+			return;
+		};
+		if entry.metadata.title == title && entry.metadata.app_id == app_id {
+			return;
+		}
+		entry.handle.send_title(title);
+		entry.handle.send_app_id(app_id);
+		entry.handle.send_done();
+		self.management.update(surface, title, app_id);
+		entry.metadata = Rc::new(Metadata {
+			id: entry.handle.identifier(),
+			title: title.to_owned(),
+			app_id: app_id.to_owned(),
+		});
+	}
 	pub fn update(&mut self, surface: &WlSurface) {
 		let Some(entry) = self.mapped.get_mut(surface) else {
 			return;

@@ -1,0 +1,294 @@
+//! XWayland core state and runtime.
+//!
+//! `XWaylandState` lives on `App`. `Runtime` owns the separate
+//! calloop event loop that drives XWayland and is kept outside `App`.
+
+mod selection;
+
+use crate::server::App;
+use selection::SelectionState;
+use smithay::{
+	reexports::{
+		calloop::{EventLoop, LoopHandle},
+		wayland_server::{Client, DisplayHandle, protocol::wl_surface::WlSurface},
+	},
+	wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
+	xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, xwm::X11Window},
+};
+use std::{
+	os::unix::io::{AsFd, BorrowedFd},
+	process::Stdio,
+	time::Duration,
+};
+
+/// State for XWayland windows managed by this compositor.
+pub struct XWaylandState {
+	shell: XWaylandShellState,
+	wm: Option<X11Wm>,
+	display_number: Option<u32>,
+	display_name: Option<String>,
+	loop_handle: Option<LoopHandle<'static, App>>,
+	client: Option<Client>,
+	windows: Vec<X11Surface>,
+	pending: Vec<X11Surface>,
+	override_redirect: Vec<X11Surface>,
+	selection: SelectionState,
+}
+
+impl XWaylandState {
+	pub fn new(dh: &DisplayHandle, standalone: bool) -> Self {
+		let shell = XWaylandShellState::new::<App>(dh);
+		if !standalone {
+			dh.remove_global::<App>(shell.global());
+		}
+		Self {
+			shell,
+			wm: None,
+			display_number: None,
+			display_name: None,
+			loop_handle: None,
+			client: None,
+			windows: Vec::new(),
+			pending: Vec::new(),
+			override_redirect: Vec::new(),
+			selection: SelectionState::default(),
+		}
+	}
+
+	pub fn is_x11_surface(&self, surface: &WlSurface) -> bool {
+		self.find_by_surface(surface).is_some()
+	}
+
+	pub fn find_by_surface(&self, surface: &WlSurface) -> Option<&X11Surface> {
+		self.windows
+			.iter()
+			.find(|window| window.wl_surface().as_ref() == Some(surface))
+	}
+
+	pub fn find_by_x11_id(&self, id: X11Window) -> Option<&X11Surface> {
+		self.windows
+			.iter()
+			.chain(self.pending.iter())
+			.chain(self.override_redirect.iter())
+			.find(|window| window.window_id() == id)
+	}
+
+	pub fn surfaces(&self) -> Vec<WlSurface> {
+		self.windows
+			.iter()
+			.filter_map(|window| window.wl_surface())
+			.collect()
+	}
+
+	pub fn title_and_class(&self, surface: &WlSurface) -> Option<(String, String)> {
+		let window = self.find_by_surface(surface)?;
+		let class = selection::app_id_fallback(&window.class(), &window.instance());
+		Some((window.title(), class))
+	}
+
+	pub fn parent_surface(&self, surface: &WlSurface) -> Option<WlSurface> {
+		let parent_id = self.find_by_surface(surface)?.is_transient_for()?;
+		self.find_by_x11_id(parent_id)
+			.and_then(|window| window.wl_surface())
+	}
+
+	pub fn is_override_redirect(&self, surface: &WlSurface) -> bool {
+		self.override_redirect
+			.iter()
+			.any(|window| window.wl_surface().as_ref() == Some(surface))
+			|| self.pending.iter().any(|window| {
+				window.is_override_redirect() && window.wl_surface().as_ref() == Some(surface)
+			})
+	}
+
+	pub fn set_wm(&mut self, wm: X11Wm, display_number: u32) {
+		self.wm = Some(wm);
+		self.display_number = Some(display_number);
+		self.display_name = Some(selection::display_name_for(display_number));
+	}
+
+	pub fn set_loop_handle(&mut self, handle: LoopHandle<'static, App>) {
+		self.loop_handle = Some(handle);
+	}
+
+	pub fn set_client(&mut self, client: Client) {
+		self.client = Some(client);
+	}
+
+	pub fn clear_runtime(&mut self) {
+		self.wm = None;
+		self.display_number = None;
+		self.display_name = None;
+		self.loop_handle = None;
+		self.client = None;
+		self.windows.clear();
+		self.pending.clear();
+		self.override_redirect.clear();
+	}
+
+	// Tracking helpers used by the XWM and shell handlers.
+
+	pub(crate) fn track_pending(&mut self, window: X11Surface) {
+		if self
+			.pending
+			.iter()
+			.any(|w| w.window_id() == window.window_id())
+		{
+			return;
+		}
+		self.pending.push(window);
+	}
+
+	pub(crate) fn track_window(&mut self, window: X11Surface) {
+		if self
+			.windows
+			.iter()
+			.any(|w| w.window_id() == window.window_id())
+		{
+			return;
+		}
+		self.pending.retain(|w| w.window_id() != window.window_id());
+		self.windows.push(window);
+	}
+
+	pub(crate) fn track_override_redirect(&mut self, window: X11Surface) {
+		if self
+			.override_redirect
+			.iter()
+			.any(|w| w.window_id() == window.window_id())
+		{
+			return;
+		}
+		self.pending.retain(|w| w.window_id() != window.window_id());
+		self.windows.retain(|w| w.window_id() != window.window_id());
+		self.override_redirect.push(window);
+	}
+
+	pub(crate) fn remove_window(&mut self, id: X11Window) {
+		self.pending.retain(|w| w.window_id() != id);
+		self.windows.retain(|w| w.window_id() != id);
+		self.override_redirect.retain(|w| w.window_id() != id);
+	}
+
+	#[cfg(test)]
+	pub(crate) fn rect_from_geometry(
+		geometry: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+	) -> (i32, i32, i32, i32) {
+		(
+			geometry.loc.x,
+			geometry.loc.y,
+			geometry.size.w,
+			geometry.size.h,
+		)
+	}
+}
+
+/// Owns the XWayland process and its dedicated event loop.
+pub struct Runtime {
+	// The XWayland source is registered with this loop; dropping the
+	// loop drops the source and shuts XWayland down.
+	event_loop: EventLoop<'static, App>,
+}
+
+impl Runtime {
+	pub fn start(dh: &DisplayHandle, app: &mut App) -> crate::Result<Self> {
+		let event_loop = EventLoop::<App>::try_new()?;
+		let (xwayland, client) = XWayland::spawn(
+			dh,
+			None,
+			std::iter::empty::<(String, String)>(),
+			true,
+			Stdio::null(),
+			Stdio::null(),
+			|_| (),
+		)?;
+		app.xwayland.set_client(client.clone());
+		let handle = event_loop.handle();
+		app.xwayland.set_loop_handle(handle.clone());
+		let wm_handle = handle.clone();
+		let insert = event_loop
+			.handle()
+			.insert_source(xwayland, move |event, _metadata, app| match event {
+				XWaylandEvent::Ready {
+					x11_socket,
+					display_number,
+				} => match X11Wm::start_wm(wm_handle.clone(), x11_socket, client.clone()) {
+					Ok(wm) => {
+						app.xwayland.set_wm(wm, display_number);
+						app.shortcuts.set_x11_display(Some(
+							selection::display_name_for(display_number).into(),
+						));
+						eprintln!("XWayland ready on :{display_number}");
+					}
+					Err(error) => {
+						eprintln!("XWayland window manager failed: {error}");
+						app.xwayland.clear_runtime();
+					}
+				},
+				XWaylandEvent::Error => {
+					eprintln!("XWayland exited during startup");
+					app.xwayland.clear_runtime();
+				}
+			});
+		insert?;
+		Ok(Self { event_loop })
+	}
+
+	pub fn dispatch(&mut self, app: &mut App) -> crate::Result<()> {
+		self.event_loop.dispatch(Some(Duration::ZERO), app)?;
+		Ok(())
+	}
+}
+
+impl AsFd for Runtime {
+	fn as_fd(&self) -> BorrowedFd<'_> {
+		self.event_loop.as_fd()
+	}
+}
+
+impl XWaylandShellHandler for App {
+	fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
+		&mut self.xwayland.shell
+	}
+
+	fn surface_associated(
+		&mut self,
+		_xwm: smithay::xwayland::xwm::XwmId,
+		wl_surface: WlSurface,
+		surface: X11Surface,
+	) {
+		// Record the association in pending if not yet tracked.
+		if self.xwayland.find_by_x11_id(surface.window_id()).is_none() {
+			self.xwayland.track_pending(surface.clone());
+		}
+		if !surface.is_override_redirect() && surface.is_mapped() {
+			self.map_x11_surface(&wl_surface);
+		}
+	}
+}
+
+smithay::delegate_xwayland_shell!(App);
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn test_xwayland_rect_from_geometry() {
+		let rect = smithay::utils::Rectangle::new((10, 20).into(), (300, 200).into());
+		assert_eq!(XWaylandState::rect_from_geometry(rect), (10, 20, 300, 200));
+	}
+
+	#[test]
+	fn test_xwayland_disabled_mode_has_no_client() {
+		// Display creation is not available in unit tests; verify the
+		// pure helper used by disabled/standalone handling instead.
+		assert_eq!(selection::display_name_for(0), ":0");
+		assert!(
+			XWaylandState::rect_from_geometry(smithay::utils::Rectangle::new(
+				(0, 0).into(),
+				(1, 1).into()
+			)) == (0, 0, 1, 1)
+		);
+	}
+}

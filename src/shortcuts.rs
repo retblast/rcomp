@@ -64,14 +64,19 @@ fn binding(code: u32, mods: ModifiersState, standalone: bool) -> Option<Action> 
 
 pub struct Shortcuts {
 	display: OsString,
+	x11_display: Option<OsString>,
 	held: HashSet<u32>,
 }
 impl Shortcuts {
 	pub fn new(display: OsString) -> Self {
 		Self {
 			display,
+			x11_display: None,
 			held: HashSet::new(),
 		}
+	}
+	pub fn set_x11_display(&mut self, display: Option<OsString>) {
+		self.x11_display = display;
 	}
 	pub fn intercept(
 		&mut self,
@@ -113,9 +118,13 @@ impl Shortcuts {
 			.env("XDG_SESSION_TYPE", "wayland")
 			.env("XDG_CURRENT_DESKTOP", "rcomp")
 			.env_remove("WAYLAND_SOCKET")
-			.env_remove("DISPLAY")
 			.env_remove("HYPRLAND_INSTANCE_SIGNATURE")
 			.stdin(Stdio::null());
+		if let Some(display) = &self.x11_display {
+			command.env("DISPLAY", display);
+		} else {
+			command.env_remove("DISPLAY");
+		}
 		// Spawn and reap outside the compositor thread. No periodic child polling.
 		if let Err(error) = std::thread::Builder::new()
 			.name("app-launch".into())
@@ -175,6 +184,16 @@ fn test_shortcuts_suppress_both_edges_and_leave_modified_keys_alone() {
 		binding(115, Default::default(), true),
 		Some(Action::Run("pamixer", &["-i", "5"]))
 	);
+}
+
+#[test]
+fn test_shortcuts_x11_display_setter() {
+	let mut keys = Shortcuts::new("test".into());
+	assert_eq!(keys.x11_display, None);
+	keys.set_x11_display(Some(":0".into()));
+	assert_eq!(keys.x11_display, Some(OsString::from(":0")));
+	keys.set_x11_display(None);
+	assert_eq!(keys.x11_display, None);
 }
 
 #[test]

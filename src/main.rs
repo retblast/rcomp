@@ -31,6 +31,7 @@ mod swipe;
 mod tiling;
 mod windows;
 mod workspace;
+mod xwayland;
 use rustix::event::{PollFd, PollFlags, poll};
 use std::{
 	sync::Arc,

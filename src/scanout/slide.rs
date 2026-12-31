@@ -103,11 +103,10 @@ impl App {
 			return vec![(top.clone(), full)];
 		}
 		let positions: HashMap<_, _> = self
-			.xdg_shell_state
-			.toplevel_surfaces()
-			.iter()
+			.window_surfaces()
+			.into_iter()
 			.enumerate()
-			.map(|(i, t)| (t.wl_surface(), i))
+			.map(|(i, s)| (s, i))
 			.collect();
 		windows.sort_by_cached_key(|s| positions.get(s).copied());
 		let slots = layout(
