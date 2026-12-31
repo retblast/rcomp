@@ -112,6 +112,17 @@ pub fn record_format(
 	});
 }
 
+// X11 clients do not distinguish opaque and translucent storage.
+// Treat a committed X11 buffer as opaque so fullscreen windows can cover lower panels.
+pub fn mark_x11_opaque(surface: &WlSurface) {
+	with_states(surface, |s| {
+		s.data_map.insert_if_missing(Opaque::default);
+		if let Some(value) = s.data_map.get::<Opaque>() {
+			value.0.set(true);
+		}
+	});
+}
+
 impl crate::outputs::Scene {
 	pub fn blit(&self, w: u32, h: u32) -> Option<Blit> {
 		let blit = self.surface_blit(self.mapped.as_ref()?, w, h)?;

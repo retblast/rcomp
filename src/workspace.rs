@@ -249,14 +249,17 @@ impl App {
 			.checked_sub(base)
 			.filter(|&i| i < self.scenes.len())
 			.ok_or(FocusError::Unavailable)?;
-		self.navigate(nav);
+		self.navigate(nav, false);
 		if destination != output {
 			let next = self.scenes[destination].front_surface();
 			self.focus_window(next);
 		}
 		Ok(())
 	}
-	pub fn navigate(&mut self, nav: Navigation) {
+	pub fn navigate(&mut self, nav: Navigation, preserve_drag: bool) {
+		if !preserve_drag {
+			self.cancel_drag();
+		}
 		if self.strip.gaming_visible && matches!(nav, Navigation::Step(_)) {
 			self.toggle_gaming(false);
 			return;

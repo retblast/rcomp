@@ -438,6 +438,13 @@ impl App {
 		});
 	}
 	pub(crate) fn begin_x11_drag(&mut self, surface: &WlSurface, button: u32, edge: Edge) {
+		let button = match button {
+			1 => 272,
+			2 => 274,
+			3 => 273,
+			n if n >= 4 => 271 + n,
+			_ => button,
+		};
 		if !self.standalone || self.floating.drag.is_some() {
 			return;
 		}
@@ -602,7 +609,10 @@ impl App {
 			drag.start.0 += f64::from(target - origin + b.x - a.x);
 			drag.start.1 += f64::from(b.y - a.y);
 		}
-		self.navigate(crate::workspace::Navigation::Move(to as i32 - from as i32));
+		self.navigate(
+			crate::workspace::Navigation::Move(to as i32 - from as i32),
+			true,
+		);
 	}
 	pub fn float_motion(&mut self, position: (f64, f64)) -> bool {
 		let Some(drag) = &self.floating.drag else {

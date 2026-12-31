@@ -478,7 +478,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 	let mut previous_slide = 0.;
 	let mut animation = crate::pointer_image::Animation::default();
 	loop {
-		if start_shell && active && !heads.is_empty() {
+		let x11_ready = app.shortcuts.x11_display().is_some();
+		let x11_failed =
+			!app.xwayland.wm_ready() && start.elapsed() > std::time::Duration::from_secs(2);
+		if start_shell && active && !heads.is_empty() && (x11_ready || x11_failed) {
 			app.start_rshell();
 			start_shell = false;
 		}

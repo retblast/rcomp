@@ -228,7 +228,7 @@ impl smithay::xwayland::XwmHandler for App {
 					.into(),
 			))
 		} else {
-			self.tile_rect_for(&window).map(|rect| {
+			self.tile_rect_global(&window).map(|rect| {
 				smithay::utils::Rectangle::new((rect.x, rect.y).into(), (rect.w, rect.h).into())
 			})
 		};
@@ -242,9 +242,10 @@ impl smithay::xwayland::XwmHandler for App {
 		_xwm: XwmId,
 		window: smithay::xwayland::X11Surface,
 		_geometry: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
-		_above: Option<smithay::xwayland::xwm::X11Window>,
+		above: Option<smithay::xwayland::xwm::X11Window>,
 	) {
 		if window.is_override_redirect() {
+			self.xwayland.reorder_override_redirect(&window, above);
 			self.sync_override_redirect_to_scenes();
 			self.invalidate_scenes();
 		}
@@ -399,13 +400,26 @@ impl App {
 		})
 	}
 
-	fn tile_rect_for(&self, window: &smithay::xwayland::X11Surface) -> Option<crate::tiling::Rect> {
+	fn tile_rect_global(
+		&self,
+		window: &smithay::xwayland::X11Surface,
+	) -> Option<crate::tiling::Rect> {
 		let surface = window.wl_surface()?;
-		self.scenes
-			.iter()
-			.flat_map(|scene| scene.tiles.iter())
-			.find(|(s, _)| s == &surface)
-			.map(|(_, rect)| *rect)
+		self.scenes.iter().find_map(|scene| {
+			scene
+				.tiles
+				.iter()
+				.find(|(s, _)| s == &surface)
+				.map(|(_, rect)| {
+					let origin = scene.output.current_location();
+					crate::tiling::Rect {
+						x: origin.x + rect.x,
+						y: origin.y + rect.y,
+						w: rect.w,
+						h: rect.h,
+					}
+				})
+		})
 	}
 }
 

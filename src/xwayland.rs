@@ -56,7 +56,7 @@ pub(crate) fn overlay_rect_local(
 /// State for XWayland windows managed by this compositor.
 pub struct XWaylandState {
 	shell: XWaylandShellState,
-	wm: Option<X11Wm>,
+	pub wm: Option<X11Wm>,
 	display_number: Option<u32>,
 	display_name: Option<String>,
 	loop_handle: Option<LoopHandle<'static, App>>,
@@ -202,6 +202,39 @@ impl XWaylandState {
 		self.override_redirect.retain(|w| w.window_id() != id);
 	}
 
+	pub(crate) fn wm_ready(&self) -> bool {
+		self.wm.is_some()
+	}
+
+	pub(crate) fn reorder_override_redirect(
+		&mut self,
+		window: &X11Surface,
+		above: Option<X11Window>,
+	) {
+		let Some(pos) = self
+			.override_redirect
+			.iter()
+			.position(|w| w.window_id() == window.window_id())
+		else {
+			return;
+		};
+		let item = self.override_redirect.remove(pos);
+		match above {
+			None => self.override_redirect.insert(0, item),
+			Some(sibling) => {
+				if let Some(target) = self
+					.override_redirect
+					.iter()
+					.position(|w| w.window_id() == sibling)
+				{
+					self.override_redirect.insert(target + 1, item);
+				} else {
+					self.override_redirect.push(item);
+				}
+			}
+		}
+	}
+
 	#[cfg(test)]
 	pub(crate) fn rect_from_geometry(
 		geometry: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
@@ -260,6 +293,7 @@ impl Runtime {
 				XWaylandEvent::Error => {
 					eprintln!("XWayland exited during startup");
 					app.xwayland.clear_runtime();
+					app.shortcuts.set_x11_display(None);
 				}
 			});
 		insert?;

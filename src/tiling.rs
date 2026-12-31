@@ -574,7 +574,7 @@ impl App {
 							&& self.focus.window.as_ref() != Some(s)
 					})
 					.collect();
-				let slots = if surfaces.len() == 1 && scene.has_panels() {
+				let slots = if surfaces.len() == 1 && (scene.has_panels() || scene.fullscreen) {
 					vec![Rect {
 						x: 0,
 						y: 0,

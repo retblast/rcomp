@@ -822,6 +822,8 @@ impl App {
 		let mut i = self.scene_index(surface);
 		let top = self.is_window_surface(surface);
 		if self.standalone && self.xwayland.is_override_redirect(surface) {
+			crate::scale::record_format(surface, &buffer);
+			crate::scale::mark_x11_opaque(surface);
 			let frame = copy_shm(&buffer, None).or_else(|| {
 				crate::direct::Frame::attach(&buffer, plain, &None)
 					.and_then(|direct| direct.copy().ok())
@@ -834,6 +836,7 @@ impl App {
 			if self.standalone {
 				crate::scanout::slide::new_buffer(surface);
 				crate::scale::record_format(surface, &buffer);
+				crate::scale::mark_x11_opaque(surface);
 				if !self.scenes[i].contains(surface)
 					&& !self.parked.iter().any(|p| p.surface == *surface)
 				{
@@ -1328,7 +1331,7 @@ impl App {
 			if m.logo && !m.shift && !m.alt && !m.ctrl {
 				let steps = self.strip.wheel_steps(units);
 				if steps != 0 {
-					self.navigate(crate::workspace::Navigation::Step(steps));
+					self.navigate(crate::workspace::Navigation::Step(steps), false);
 				}
 				return;
 			}
@@ -1632,7 +1635,7 @@ impl App {
 			},
 			Action::Run(program, args) => self.shortcuts.launch(program.into(), args),
 			Action::Gaming { move_focused } => self.toggle_gaming(move_focused),
-			Action::Workspace(nav) => self.navigate(nav),
+			Action::Workspace(nav) => self.navigate(nav, false),
 			Action::Cycle => self.cycle_window(),
 			Action::ToggleFloating => self.toggle_floating(),
 			Action::Close | Action::Fullscreen => {

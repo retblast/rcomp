@@ -78,6 +78,9 @@ impl Shortcuts {
 	pub fn set_x11_display(&mut self, display: Option<OsString>) {
 		self.x11_display = display;
 	}
+	pub fn x11_display(&self) -> Option<&OsString> {
+		self.x11_display.as_ref()
+	}
 	pub fn intercept(
 		&mut self,
 		code: u32,
