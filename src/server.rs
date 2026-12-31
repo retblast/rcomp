@@ -372,9 +372,24 @@ pub fn init_with(
 		Some(name) => ListeningSocket::bind(name)?,
 		None => ListeningSocket::bind_auto("rcomp", 0..32)?,
 	};
-	let shortcuts = crate::shortcuts::Shortcuts::new(
-		listener.socket_name().ok_or("missing socket")?.to_owned(),
-	);
+	let socket_name = listener.socket_name().ok_or("missing socket")?.to_owned();
+	let (display, state) = init_state(standalone, socket_name)?;
+	Ok((display, state, listener))
+}
+
+#[cfg(test)]
+pub(crate) fn init_without_socket(
+	standalone: bool,
+	socket_name: std::ffi::OsString,
+) -> crate::Result<(Display<App>, App)> {
+	init_state(standalone, socket_name)
+}
+
+fn init_state(
+	standalone: bool,
+	socket_name: std::ffi::OsString,
+) -> crate::Result<(Display<App>, App)> {
+	let shortcuts = crate::shortcuts::Shortcuts::new(socket_name);
 	let display: Display<App> = Display::new()?;
 	let dh = display.handle();
 	let scenes = vec![crate::outputs::Scene::new(&dh, "nested-0")];
@@ -465,7 +480,7 @@ pub fn init_with(
 		25,
 	)?;
 	state.seat.add_pointer();
-	Ok((display, state, listener))
+	Ok((display, state))
 }
 #[derive(Default)]
 pub struct FrameCallbacks(Vec<wayland_server::protocol::wl_callback::WlCallback>);
