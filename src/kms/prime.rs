@@ -163,8 +163,11 @@ impl DisplayHead {
 			}
 		}
 		let lone_overlay = app.lone_overlay(children).is_some();
-		let composed =
-			app.has_panels() || !app.tiles.is_empty() || app.has_window_popups() || lone_overlay;
+		let composed = app.has_panels()
+			|| !app.tiles.is_empty()
+			|| app.has_window_popups()
+			|| !app.x11_overlays.is_empty()
+			|| lone_overlay;
 		let refresh = app.dirty;
 		let rim_only = !refresh && app.rim_dirty;
 		let mut fullscreen_direct_uploaded = false;

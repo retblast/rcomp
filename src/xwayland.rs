@@ -21,6 +21,38 @@ use std::{
 	time::Duration,
 };
 
+/// A mapped override-redirect X11 window on one output.
+pub struct X11Overlay {
+	pub surface: WlSurface,
+	/// Output-local logical rect; `x`/`y` may be negative for partial
+	/// off-edge windows.
+	pub rect: crate::tiling::Rect,
+	pub frame: Option<(u32, u32, Vec<u8>)>,
+	pub revision: u64,
+}
+
+/// Convert a global X11 geometry to an output-local rect.
+///
+/// Returns `None` for zero-size or fully off-output rects. Keeps the
+/// unclipped origin so partially off-edge surfaces render at true position.
+pub(crate) fn overlay_rect_local(
+	global: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+	output_origin: (i32, i32),
+	output_size: (i32, i32),
+) -> Option<crate::tiling::Rect> {
+	let x = global.loc.x - output_origin.0;
+	let y = global.loc.y - output_origin.1;
+	let w = global.size.w;
+	let h = global.size.h;
+	if w <= 0 || h <= 0 {
+		return None;
+	}
+	if x + w <= 0 || x >= output_size.0 || y + h <= 0 || y >= output_size.1 {
+		return None;
+	}
+	Some(crate::tiling::Rect { x, y, w, h })
+}
+
 /// State for XWayland windows managed by this compositor.
 pub struct XWaylandState {
 	shell: XWaylandShellState,
@@ -246,6 +278,91 @@ impl AsFd for Runtime {
 	}
 }
 
+impl App {
+	pub(crate) fn sync_override_redirect_to_scenes(&mut self) {
+		let candidates: Vec<(
+			WlSurface,
+			smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+		)> = self
+			.xwayland
+			.override_redirect
+			.iter()
+			.filter(|w| w.is_mapped())
+			.filter_map(|w| w.wl_surface().map(|s| (s, w.geometry())))
+			.collect();
+		for scene in &mut self.scenes {
+			let origin = scene.output.current_location();
+			let size = scene.size;
+			let mut next: Vec<X11Overlay> = Vec::new();
+			for (surface, geometry) in &candidates {
+				let Some(rect) = overlay_rect_local(*geometry, (origin.x, origin.y), size) else {
+					continue;
+				};
+				let (frame, revision) = scene
+					.x11_overlays
+					.iter()
+					.find(|o| &o.surface == surface)
+					.map_or((None, 0), |o| (o.frame.clone(), o.revision));
+				next.push(X11Overlay {
+					surface: surface.clone(),
+					rect,
+					frame,
+					revision,
+				});
+			}
+			let changed = scene.x11_overlays.len() != next.len()
+				|| scene
+					.x11_overlays
+					.iter()
+					.zip(&next)
+					.any(|(old, new)| old.surface != new.surface || old.rect != new.rect);
+			scene.x11_overlays = next;
+			if changed {
+				scene.invalidate();
+			}
+		}
+	}
+
+	pub(crate) fn commit_x11_overlay(
+		&mut self,
+		surface: &WlSurface,
+		frame: Option<(u32, u32, Vec<u8>)>,
+	) {
+		if self
+			.xwayland
+			.override_redirect
+			.iter()
+			.any(|w| w.wl_surface().as_ref() == Some(surface))
+		{
+			self.sync_override_redirect_to_scenes();
+		}
+		if frame.is_none() {
+			return;
+		}
+		for scene in &mut self.scenes {
+			if let Some(overlay) = scene
+				.x11_overlays
+				.iter_mut()
+				.find(|o| &o.surface == surface)
+			{
+				overlay.frame = frame.clone();
+				overlay.revision = overlay.revision.wrapping_add(1);
+				scene.invalidate();
+			}
+		}
+	}
+
+	pub(crate) fn remove_x11_overlay(&mut self, surface: &WlSurface) {
+		for scene in &mut self.scenes {
+			let before = scene.x11_overlays.len();
+			scene.x11_overlays.retain(|o| &o.surface != surface);
+			if scene.x11_overlays.len() != before {
+				scene.invalidate();
+			}
+		}
+	}
+}
+
 impl XWaylandShellHandler for App {
 	fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
 		&mut self.xwayland.shell
@@ -277,6 +394,59 @@ mod tests {
 	fn test_xwayland_rect_from_geometry() {
 		let rect = smithay::utils::Rectangle::new((10, 20).into(), (300, 200).into());
 		assert_eq!(XWaylandState::rect_from_geometry(rect), (10, 20, 300, 200));
+	}
+
+	#[test]
+	fn test_xwayland_overlay_rect_local_clips_and_rejects_outside() {
+		let rect = |x: i32, y: i32, w: i32, h: i32| {
+			smithay::utils::Rectangle::new((x, y).into(), (w, h).into())
+		};
+		// Inside, offset by the output origin.
+		assert_eq!(
+			overlay_rect_local(rect(110, 60, 100, 50), (100, 50), (800, 600)),
+			Some(crate::tiling::Rect {
+				x: 10,
+				y: 10,
+				w: 100,
+				h: 50
+			})
+		);
+		// Partially off the negative edge keeps the unclipped origin.
+		assert_eq!(
+			overlay_rect_local(rect(90, 40, 100, 50), (100, 50), (800, 600)),
+			Some(crate::tiling::Rect {
+				x: -10,
+				y: -10,
+				w: 100,
+				h: 50
+			})
+		);
+		// Zero-size is rejected.
+		assert_eq!(
+			overlay_rect_local(rect(110, 60, 0, 50), (100, 50), (800, 600)),
+			None
+		);
+		assert_eq!(
+			overlay_rect_local(rect(110, 60, 100, 0), (100, 50), (800, 600)),
+			None
+		);
+		// Completely outside is rejected on every side.
+		assert_eq!(
+			overlay_rect_local(rect(0, 60, 100, 50), (100, 50), (800, 600)),
+			None
+		);
+		assert_eq!(
+			overlay_rect_local(rect(900, 60, 100, 50), (100, 50), (800, 600)),
+			None
+		);
+		assert_eq!(
+			overlay_rect_local(rect(110, 0, 100, 50), (100, 50), (800, 600)),
+			None
+		);
+		assert_eq!(
+			overlay_rect_local(rect(110, 700, 100, 50), (100, 50), (800, 600)),
+			None
+		);
 	}
 
 	#[test]

@@ -788,6 +788,10 @@ impl App {
 		});
 		let Some(BufferAssignment::NewBuffer(buffer)) = buffer else {
 			if matches!(buffer, Some(BufferAssignment::Removed)) {
+				if self.standalone && self.xwayland.is_override_redirect(surface) {
+					self.remove_x11_overlay(surface);
+					return;
+				}
 				if self.standalone {
 					crate::pointer_image::commit(surface, None);
 				}
@@ -803,10 +807,12 @@ impl App {
 		let mut i = self.scene_index(surface);
 		let top = self.is_window_surface(surface);
 		if self.standalone && self.xwayland.is_override_redirect(surface) {
-			if self.scenes[i].contains(surface) {
-				self.scenes[i].damage_surface(surface);
-			}
+			let frame = copy_shm(&buffer, None).or_else(|| {
+				crate::direct::Frame::attach(&buffer, plain, &None)
+					.and_then(|direct| direct.copy().ok())
+			});
 			buffer.release();
+			self.commit_x11_overlay(surface, frame);
 			return;
 		}
 		if top {

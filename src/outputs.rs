@@ -32,6 +32,7 @@ pub struct Scene {
 	pub changed_tiles: Vec<WlSurface>,
 	pub changed_panels: Vec<WlSurface>,
 	pub pending_damage: Vec<(WlSurface, Vec<crate::damage::Rect>)>,
+	pub x11_overlays: Vec<crate::xwayland::X11Overlay>,
 }
 impl Scene {
 	pub fn new(dh: &DisplayHandle, name: &str) -> Self {
@@ -67,6 +68,7 @@ impl Scene {
 			changed_tiles: Vec::new(),
 			changed_panels: Vec::new(),
 			pending_damage: Vec::new(),
+			x11_overlays: Vec::new(),
 		}
 	}
 	pub fn configure(&mut self, mode: Mode, scale: Scale, x: i32) {
@@ -224,6 +226,9 @@ impl Scene {
 		if let Some(surface) = &self.mapped {
 			callbacks.collect(surface);
 		}
+		for overlay in &self.x11_overlays {
+			callbacks.collect(&overlay.surface);
+		}
 		callbacks
 	}
 }
@@ -299,6 +304,7 @@ impl App {
 			self.dh.remove_global::<App>(removed.global);
 		}
 		self.restore_windows();
+		self.sync_override_redirect_to_scenes();
 		self.configure_windows();
 		self.resize_lock_surfaces();
 		self.refresh_pointer();

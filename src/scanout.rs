@@ -744,6 +744,7 @@ impl Scanout {
 		if scene.floating
 			|| scene.has_window_popups()
 			|| has_panel_popups
+			|| !scene.x11_overlays.is_empty()
 			|| scene.rim_tiles.is_empty()
 		{
 			return false;
@@ -806,6 +807,7 @@ impl Scanout {
 		let panel_only = !rim_only
 			&& !scene.floating
 			&& !scene.has_window_popups()
+			&& scene.x11_overlays.is_empty()
 			&& scene.changed_tiles.is_empty()
 			&& changed_panel_rects.is_some()
 			&& reusable;
@@ -828,6 +830,7 @@ impl Scanout {
 			reusable
 				&& !scene.floating
 				&& !scene.has_window_popups()
+				&& scene.x11_overlays.is_empty()
 				&& !scene.changed_tiles.is_empty()
 				&& scene.changed_tiles.len() < tiles.len()
 				&& (scene.changed_panels.is_empty() || changed_panel_rects.is_some())
@@ -844,7 +847,9 @@ impl Scanout {
 		} else if self.last_rim_boxes.len() != tiles.len() {
 			self.last_rim_boxes.resize(tiles.len(), None);
 		}
-		if tiles.is_empty() && (scene.has_window_popups() || scene.has_panels()) {
+		if tiles.is_empty()
+			&& (scene.has_window_popups() || scene.has_panels() || !scene.x11_overlays.is_empty())
+		{
 			// A lone window has no tile. Draw it as the base for popups or overlay panels.
 			let frame = scene.frame.as_ref();
 			let blit = frame.and_then(|(w, h, _)| scene.blit(*w, *h));
@@ -1186,6 +1191,7 @@ impl Scanout {
 			}
 		}
 		self.paint_window_popups(scene, children);
+		self.paint_x11_overlays(scene);
 		if partial && let Some(panel_rects) = changed_panel_rects.as_deref() {
 			self.repaint_panels_only(scene, panel_rects);
 			// Also repaint any other upper panel touched by a changed tile.
@@ -1765,6 +1771,49 @@ impl Scanout {
 			}
 		}
 		self.queue.submit([encoder.finish()]);
+	}
+	fn paint_x11_overlays(&mut self, scene: &crate::outputs::Scene) {
+		let px = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
+		for overlay in &scene.x11_overlays {
+			let Some(frame) = overlay.frame.as_ref() else {
+				continue;
+			};
+			let (w, h, _) = *frame;
+			let mut blit =
+				scene
+					.surface_blit(&overlay.surface, w, h)
+					.unwrap_or(crate::scale::Blit {
+						opaque: false,
+						src: [0., 0., w as f32, h as f32],
+						dst: [w, h],
+						origin: [0, 0],
+						clip: [w, h],
+					});
+			blit.origin = [px(overlay.rect.x), px(overlay.rect.y)];
+			let scaler = self
+				.overlay
+				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
+			let source = panels::Source {
+				surface: &overlay.surface,
+				frame,
+				revision: overlay.revision,
+			};
+			if let Some(group) =
+				self.panels
+					.texture(source, scaler, &self.device, &self.queue, self.stats)
+			{
+				let mut encoder = self.device.create_command_encoder(&Default::default());
+				scaler.paint(
+					&mut encoder,
+					&self.queue,
+					&self.image_view,
+					(self.image.width(), self.image.height()),
+					&group,
+					blit,
+				);
+				self.queue.submit([encoder.finish()]);
+			}
+		}
 	}
 	/// Toplevel popups draw above every window and below the upper panels.
 	/// They are not clipped to the parent tile.

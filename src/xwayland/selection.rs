@@ -117,6 +117,23 @@ impl App {
 	}
 }
 
+fn map_resize_edge(
+	edge: smithay::xwayland::xwm::ResizeEdge,
+) -> smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge {
+	use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge as Xdg;
+	use smithay::xwayland::xwm::ResizeEdge as X11;
+	match edge {
+		X11::Top => Xdg::Top,
+		X11::Bottom => Xdg::Bottom,
+		X11::Left => Xdg::Left,
+		X11::TopLeft => Xdg::TopLeft,
+		X11::BottomLeft => Xdg::BottomLeft,
+		X11::Right => Xdg::Right,
+		X11::TopRight => Xdg::TopRight,
+		X11::BottomRight => Xdg::BottomRight,
+	}
+}
+
 impl smithay::xwayland::XwmHandler for App {
 	#[expect(
 		clippy::expect_used,
@@ -166,6 +183,7 @@ impl smithay::xwayland::XwmHandler for App {
 		window: smithay::xwayland::X11Surface,
 	) {
 		self.xwayland.track_override_redirect(window);
+		self.sync_override_redirect_to_scenes();
 		self.invalidate_scenes();
 	}
 
@@ -173,6 +191,7 @@ impl smithay::xwayland::XwmHandler for App {
 		let surface = window.wl_surface();
 		self.xwayland.remove_window(window.window_id());
 		if let Some(surface) = surface {
+			self.remove_x11_overlay(&surface);
 			self.unmap_window_surface(&surface);
 		}
 		self.invalidate_scenes();
@@ -182,6 +201,7 @@ impl smithay::xwayland::XwmHandler for App {
 		let surface = window.wl_surface();
 		self.xwayland.remove_window(window.window_id());
 		if let Some(surface) = surface {
+			self.remove_x11_overlay(&surface);
 			self.unmap_window_surface(&surface);
 		}
 		self.invalidate_scenes();
@@ -225,6 +245,7 @@ impl smithay::xwayland::XwmHandler for App {
 		_above: Option<smithay::xwayland::xwm::X11Window>,
 	) {
 		if window.is_override_redirect() {
+			self.sync_override_redirect_to_scenes();
 			self.invalidate_scenes();
 		}
 	}
@@ -274,15 +295,26 @@ impl smithay::xwayland::XwmHandler for App {
 		}
 	}
 
-	fn move_request(&mut self, _xwm: XwmId, _window: smithay::xwayland::X11Surface, _button: u32) {}
+	fn move_request(&mut self, _xwm: XwmId, window: smithay::xwayland::X11Surface, button: u32) {
+		if let Some(surface) = window.wl_surface() {
+			self.begin_x11_drag(
+				&surface,
+				button,
+				smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge::None,
+			);
+		}
+	}
 
 	fn resize_request(
 		&mut self,
 		_xwm: XwmId,
-		_window: smithay::xwayland::X11Surface,
-		_button: u32,
-		_resize_edge: smithay::xwayland::xwm::ResizeEdge,
+		window: smithay::xwayland::X11Surface,
+		button: u32,
+		resize_edge: smithay::xwayland::xwm::ResizeEdge,
 	) {
+		if let Some(surface) = window.wl_surface() {
+			self.begin_x11_drag(&surface, button, map_resize_edge(resize_edge));
+		}
 	}
 
 	fn allow_selection_access(&mut self, _xwm: XwmId, _selection: SelectionTarget) -> bool {
@@ -389,6 +421,20 @@ mod tests {
 		assert!(state.owns(SelectionTarget::Clipboard));
 		state.release(SelectionTarget::Clipboard);
 		assert!(!state.owns(SelectionTarget::Clipboard));
+	}
+
+	#[test]
+	fn test_xwayland_map_resize_edge_all_variants() {
+		use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge as Xdg;
+		use smithay::xwayland::xwm::ResizeEdge as X11;
+		assert_eq!(map_resize_edge(X11::Top), Xdg::Top);
+		assert_eq!(map_resize_edge(X11::Bottom), Xdg::Bottom);
+		assert_eq!(map_resize_edge(X11::Left), Xdg::Left);
+		assert_eq!(map_resize_edge(X11::TopLeft), Xdg::TopLeft);
+		assert_eq!(map_resize_edge(X11::BottomLeft), Xdg::BottomLeft);
+		assert_eq!(map_resize_edge(X11::Right), Xdg::Right);
+		assert_eq!(map_resize_edge(X11::TopRight), Xdg::TopRight);
+		assert_eq!(map_resize_edge(X11::BottomRight), Xdg::BottomRight);
 	}
 
 	#[test]

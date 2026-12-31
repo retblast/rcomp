@@ -385,9 +385,26 @@ impl Scene {
 		children: &WindowChildren,
 	) -> Option<(WlSurface, (f64, f64))> {
 		self.panel_hit(x, y, true)
+			.or_else(|| self.x11_overlay_hit(x, y))
 			.or_else(|| self.window_popup_hit(x, y, children))
 			.or_else(|| self.window_hit(x, y, children))
 			.or_else(|| self.panel_hit(x, y, false))
+	}
+	fn x11_overlay_hit(&self, x: f64, y: f64) -> Option<(WlSurface, (f64, f64))> {
+		let output_x = f64::from(self.output.current_location().x);
+		self.x11_overlays.iter().rev().find_map(|overlay| {
+			let local_x = x - output_x;
+			if !overlay.rect.contains(local_x, y) {
+				return None;
+			}
+			let origin = (
+				output_x + f64::from(overlay.rect.x),
+				f64::from(overlay.rect.y),
+			);
+			let point = ((x - origin.0).floor() as i32, (y - origin.1).floor() as i32);
+			crate::layers::popups::accepts(&overlay.surface, point)
+				.then(|| (overlay.surface.clone(), origin))
+		})
 	}
 	// The root input region does not constrain a child's input region.
 	fn child_hit(

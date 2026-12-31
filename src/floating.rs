@@ -437,6 +437,31 @@ impl App {
 			edge,
 		});
 	}
+	pub(crate) fn begin_x11_drag(&mut self, surface: &WlSurface, button: u32, edge: Edge) {
+		if !self.standalone || self.floating.drag.is_some() {
+			return;
+		}
+		let rect = {
+			let scene = &self.scenes[self.scene_index(surface)];
+			if !scene.floating {
+				return;
+			}
+			let Some((_, rect)) = scene.tiles.iter().find(|(s, _)| s == surface) else {
+				return;
+			};
+			*rect
+		};
+		let start = self.pointer_position();
+		self.begin_drag(Drag {
+			split: None,
+			surface: surface.clone(),
+			rect,
+			button,
+			start,
+			client: true,
+			edge,
+		});
+	}
 	fn resizing(&self, surface: &WlSurface, active: bool) {
 		self.set_window_resizing(surface, active);
 	}
