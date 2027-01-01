@@ -23,6 +23,11 @@ pub(super) const fn to_fixed(value: u32) -> u64 {
 	(value as u64) << 16
 }
 
+/// Encode a floating-point pixel value as 16.16 fixed point.
+pub(super) fn f64_to_fixed(value: f64) -> u64 {
+	(value.max(0.0) * 65536.0).round() as u64
+}
+
 /// Cached property handles for one plane.
 #[derive(Clone, Copy, Debug)]
 struct PlaneProps {
@@ -67,6 +72,69 @@ impl PlaneRect {
 			src: (0, 0, to_fixed(size.0), to_fixed(size.1)),
 			crtc: (0, 0, size.0, size.1),
 		}
+	}
+
+	/// Build a scaled rectangle, clipping the destination to the output and
+	/// trimming the source proportionally. `src` is (x, y, width, height) in
+	/// buffer pixels. Returns `None` for invalid source or empty destination.
+	pub(super) fn clipped_scaled(
+		fb: framebuffer::Handle,
+		src: [f64; 4],
+		buffer: (u32, u32),
+		origin: (i32, i32),
+		dst_size: (u32, u32),
+		output: (u32, u32),
+	) -> Option<Self> {
+		if !src.iter().all(|v| v.is_finite())
+			|| src[0] < 0.0
+			|| src[1] < 0.0
+			|| src[2] <= 0.0
+			|| src[3] <= 0.0
+			|| src[0] + src[2] > f64::from(buffer.0) + 0.01
+			|| src[1] + src[3] > f64::from(buffer.1) + 0.01
+			|| dst_size.0 == 0
+			|| dst_size.1 == 0
+			|| output.0 == 0
+			|| output.1 == 0
+		{
+			return None;
+		}
+		let ox = i64::from(origin.0);
+		let oy = i64::from(origin.1);
+		let x0 = ox.max(0);
+		let y0 = oy.max(0);
+		let x1 = (ox + i64::from(dst_size.0)).min(i64::from(output.0));
+		let y1 = (oy + i64::from(dst_size.1)).min(i64::from(output.1));
+		if x1 <= x0 || y1 <= y0 {
+			return None;
+		}
+		let visible_w = u32::try_from(x1 - x0).ok()?;
+		let visible_h = u32::try_from(y1 - y0).ok()?;
+		let left_frac = (x0 - ox) as f64 / f64::from(dst_size.0);
+		let top_frac = (y0 - oy) as f64 / f64::from(dst_size.1);
+		let width_frac = f64::from(visible_w) / f64::from(dst_size.0);
+		let height_frac = f64::from(visible_h) / f64::from(dst_size.1);
+		let clipped_src = [
+			src[0] + left_frac * src[2],
+			src[1] + top_frac * src[3],
+			src[2] * width_frac,
+			src[3] * height_frac,
+		];
+		let src_w = f64_to_fixed(clipped_src[2]);
+		let src_h = f64_to_fixed(clipped_src[3]);
+		if src_w == 0 || src_h == 0 {
+			return None;
+		}
+		Some(Self {
+			fb,
+			src: (
+				f64_to_fixed(clipped_src[0]),
+				f64_to_fixed(clipped_src[1]),
+				src_w,
+				src_h,
+			),
+			crtc: (x0 as i32, y0 as i32, visible_w, visible_h),
+		})
 	}
 
 	/// Build a rectangle from whole-pixel source and destination coordinates.
@@ -414,6 +482,16 @@ impl AtomicOutput {
 		)
 	}
 
+	/// Validate a primary-plane rectangle without committing it.
+	pub(super) fn test_plane(&self, card: &Card, rect: &PlaneRect) -> std::io::Result<()> {
+		let mut req = AtomicModeReq::new();
+		self.add_plane(&mut req, self.primary, &self.primary_props, Some(rect));
+		card.atomic_commit(
+			AtomicCommitFlags::TEST_ONLY | AtomicCommitFlags::NONBLOCK,
+			req,
+		)
+	}
+
 	/// Commit a decoupled cursor-plane update with `NONBLOCK`. Callers handle
 	/// `is_busy` by deferring the latest cursor state until the next flip event.
 	pub(super) fn set_cursor(
@@ -450,8 +528,10 @@ impl AtomicOutput {
 
 #[cfg(test)]
 mod tests {
-	use super::{is_busy, to_fixed};
+	use super::{PlaneRect, is_busy, to_fixed};
+	use drm::control::framebuffer;
 	use std::io;
+	use std::num::NonZeroU32;
 
 	#[test]
 	fn test_plane_to_fixed_encodes_16_16() {
@@ -459,6 +539,83 @@ mod tests {
 		assert_eq!(to_fixed(1), 1 << 16);
 		assert_eq!(to_fixed(2560), 2560u64 << 16);
 		assert_eq!(to_fixed(1600), 1600u64 << 16);
+	}
+
+	#[test]
+	fn test_plane_clipped_scaled_preserves_full_scaled_rect() {
+		let fb = framebuffer::Handle::from(NonZeroU32::MIN);
+		let rect = PlaneRect::clipped_scaled(
+			fb,
+			[0.0, 0.0, 1200.0, 800.0],
+			(1200, 800),
+			(0, 0),
+			(2560, 1600),
+			(2560, 1600),
+		);
+		assert_eq!(
+			rect.map(|r| r.src),
+			Some((0, 0, to_fixed(1200), to_fixed(800)))
+		);
+		assert_eq!(rect.map(|r| r.crtc), Some((0, 0, 2560, 1600)));
+	}
+
+	#[test]
+	fn test_plane_clipped_scaled_trims_negative_origin_and_overscan() {
+		let fb = framebuffer::Handle::from(NonZeroU32::MIN);
+		let rect = PlaneRect::clipped_scaled(
+			fb,
+			[0.0, 0.0, 2600.0, 1620.0],
+			(2600, 1620),
+			(-20, -20),
+			(2600, 1620),
+			(2560, 1600),
+		);
+		assert_eq!(rect.map(|r| r.crtc), Some((0, 0, 2560, 1600)));
+		let Some(rect) = rect else {
+			panic!("expected clipped rect");
+		};
+		assert_eq!(rect.src.0, (20.0f64 * 65536.0).round() as u64);
+		assert_eq!(rect.src.1, (20.0f64 * 65536.0).round() as u64);
+		assert_eq!(rect.src.2, (2560.0f64 * 65536.0).round() as u64);
+		assert_eq!(rect.src.3, (1600.0f64 * 65536.0).round() as u64);
+	}
+
+	#[test]
+	fn test_plane_clipped_scaled_rejects_out_of_bounds_source() {
+		let fb = framebuffer::Handle::from(NonZeroU32::MIN);
+		assert_eq!(
+			PlaneRect::clipped_scaled(
+				fb,
+				[100.0, 0.0, 1200.0, 800.0],
+				(1200, 800),
+				(0, 0),
+				(2560, 1600),
+				(2560, 1600)
+			),
+			None
+		);
+		assert_eq!(
+			PlaneRect::clipped_scaled(
+				fb,
+				[0.0, 0.0, 0.0, 800.0],
+				(1200, 800),
+				(0, 0),
+				(2560, 1600),
+				(2560, 1600)
+			),
+			None
+		);
+		assert_eq!(
+			PlaneRect::clipped_scaled(
+				fb,
+				[0.0, 0.0, f64::NAN, 800.0],
+				(1200, 800),
+				(0, 0),
+				(2560, 1600),
+				(2560, 1600)
+			),
+			None
+		);
 	}
 
 	#[test]

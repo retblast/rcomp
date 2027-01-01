@@ -270,7 +270,10 @@ impl DisplayHead {
 		{
 			let outcome = crate::gamescope::select(app, children, (u32::from(w), u32::from(h)));
 			let skipped = match outcome.decision {
-				crate::gamescope::Decision::Scanout(_) => {
+				crate::gamescope::Decision::Scaled(_) if outcome.scaled.is_none() => {
+					Some("non_plain")
+				}
+				crate::gamescope::Decision::Scanout(_) | crate::gamescope::Decision::Scaled(_) => {
 					if !scanout_ok {
 						Some("color_transform")
 					} else if self.cursor.overlay.is_some() {
@@ -279,7 +282,6 @@ impl DisplayHead {
 						None
 					}
 				}
-				crate::gamescope::Decision::Scaled(_) => Some("scaled"),
 				crate::gamescope::Decision::Compose(reason) => Some(reason),
 			};
 			if let Some(reason) = skipped {
@@ -290,8 +292,34 @@ impl DisplayHead {
 				&& let Some(direct_format) = scanout_format(frame.dma.format())
 			{
 				let output_size = (u32::from(w), u32::from(h));
+				let scaled_layer = outcome.scaled;
+				let is_scaled = matches!(outcome.decision, crate::gamescope::Decision::Scaled(_));
 				match self.submit_direct(card, &frame, direct_format, |fb| {
-					Some(PlaneRect::full(fb, output_size))
+					let layer = if is_scaled {
+						scaled_layer?
+					} else {
+						return Some(PlaneRect::full(fb, output_size));
+					};
+					let Some(rect) = PlaneRect::clipped_scaled(
+						fb,
+						layer.src,
+						layer.buffer,
+						layer.origin,
+						layer.size,
+						output_size,
+					) else {
+						if stats {
+							eprintln!("KMS gamescope direct skipped reason=scaled_clip");
+						}
+						return None;
+					};
+					if let Err(err) = self.atomic.test_plane(card, &rect) {
+						if stats {
+							eprintln!("KMS gamescope direct skipped reason=scaled_test {err}");
+						}
+						return None;
+					}
+					Some(rect)
 				}) {
 					Ok(Some(next)) => {
 						self.retired = self.front.replace(next);

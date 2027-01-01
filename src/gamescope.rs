@@ -113,11 +113,21 @@ pub fn decide(layers: &[ContentLayer], output: (u32, u32)) -> Decision {
 	}
 }
 
+/// Scaled direct-scanout geometry for a gamescope content layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScaledLayer {
+	pub src: [f64; 4],
+	pub buffer: (u32, u32),
+	pub origin: (i32, i32),
+	pub size: (u32, u32),
+}
+
 /// Outcome of a gamescope content-layer selection.
 pub struct Outcome {
 	pub decision: Decision,
-	/// Present only when [`Decision`] is [`Decision::Scanout`].
+	/// Present only when [`Decision`] is [`Decision::Scanout`] or [`Decision::Scaled`].
 	pub frame: Option<Rc<Frame>>,
+	pub scaled: Option<ScaledLayer>,
 }
 
 /// Build the content-layer list from the mapped gamescope toplevel's children
@@ -127,12 +137,14 @@ pub fn select(scene: &Scene, children: &WindowChildren, output: (u32, u32)) -> O
 		return Outcome {
 			decision: Decision::Compose("no_mapped_surface"),
 			frame: None,
+			scaled: None,
 		};
 	};
 	let Some(subs) = children.get(mapped) else {
 		return Outcome {
 			decision: Decision::Compose("no_children"),
 			frame: None,
+			scaled: None,
 		};
 	};
 	let px = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
@@ -140,12 +152,14 @@ pub fn select(scene: &Scene, children: &WindowChildren, output: (u32, u32)) -> O
 	// `decide` indexes the filtered layer list; keep the original child index so
 	// the selected base can be resolved back to its DMA-BUF frame.
 	let mut indices: Vec<usize> = Vec::with_capacity(subs.len());
+	let mut srcs: Vec<[f64; 4]> = Vec::with_capacity(subs.len());
 	for (index, sub) in subs.iter().enumerate() {
 		let has_buffer = sub.direct.is_some() || sub.frame.is_some();
 		match content_layer(scene, sub, px) {
-			Some(layer) => {
+			Some((layer, src)) => {
 				layers.push(layer);
 				indices.push(index);
+				srcs.push(src);
 			}
 			None if has_buffer => {
 				// A visible layer whose geometry cannot be computed. Dropping it
@@ -153,24 +167,53 @@ pub fn select(scene: &Scene, children: &WindowChildren, output: (u32, u32)) -> O
 				return Outcome {
 					decision: Decision::Compose("layer_geometry_unavailable"),
 					frame: None,
+					scaled: None,
 				};
 			}
 			None => {}
 		}
 	}
 	let decision = decide(&layers, output);
+	let scaled = match decision {
+		Decision::Scaled(index) => srcs.get(index).and_then(|src| {
+			let layer = layers.get(index)?;
+			// Plane commits do not configure DRM rotation or buffer scale.
+			if !layer.plain {
+				return None;
+			}
+			Some(ScaledLayer {
+				src: *src,
+				buffer: layer.buffer,
+				origin: layer.origin,
+				size: layer.size,
+			})
+		}),
+		_ => None,
+	};
 	let frame = match decision {
 		Decision::Scanout(index) => indices
 			.get(index)
 			.and_then(|child| subs.get(*child))
 			.and_then(|sub| sub.direct.clone()),
+		Decision::Scaled(index) if scaled.is_some() => indices
+			.get(index)
+			.and_then(|child| subs.get(*child))
+			.and_then(|sub| sub.direct.clone()),
 		_ => None,
 	};
-	Outcome { decision, frame }
+	Outcome {
+		decision,
+		frame,
+		scaled,
+	}
 }
 
 /// Reduce one subsurface to a [`ContentLayer`], or `None` when it has no buffer.
-fn content_layer(scene: &Scene, sub: &Subsurface, px: impl Fn(i32) -> i32) -> Option<ContentLayer> {
+fn content_layer(
+	scene: &Scene,
+	sub: &Subsurface,
+	px: impl Fn(i32) -> i32,
+) -> Option<(ContentLayer, [f64; 4])> {
 	let (w, h) = if let Some(direct) = &sub.direct {
 		(direct.dma.width(), direct.dma.height())
 	} else if let Some(frame) = &sub.frame {
@@ -179,15 +222,23 @@ fn content_layer(scene: &Scene, sub: &Subsurface, px: impl Fn(i32) -> i32) -> Op
 		return None;
 	};
 	let blit = scene.surface_blit(&sub.surface, w, h)?;
-	Some(ContentLayer {
-		origin: (px(sub.location.0), px(sub.location.1)),
-		size: (blit.dst[0], blit.dst[1]),
-		opaque: blit.opaque,
-		has_content: true,
-		buffer: (w, h),
-		full_source: blit.src == [0., 0., w as f32, h as f32],
-		plain: surface_plain(&sub.surface),
-	})
+	Some((
+		ContentLayer {
+			origin: (px(sub.location.0), px(sub.location.1)),
+			size: (blit.dst[0], blit.dst[1]),
+			opaque: blit.opaque,
+			has_content: true,
+			buffer: (w, h),
+			full_source: blit.src == [0., 0., w as f32, h as f32],
+			plain: surface_plain(&sub.surface),
+		},
+		[
+			f64::from(blit.src[0]),
+			f64::from(blit.src[1]),
+			f64::from(blit.src[2]),
+			f64::from(blit.src[3]),
+		],
+	))
 }
 
 #[test]
