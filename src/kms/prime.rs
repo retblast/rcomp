@@ -34,6 +34,19 @@ fn direct_skip_reason(
 	}
 }
 
+fn lone_fullscreen(scene: &Scene, lone_overlay: bool) -> bool {
+	scene.fullscreen
+		&& scene.tiles.len() == 1
+		&& !scene.floating
+		&& !lone_overlay
+		&& !scene.has_panels()
+		&& !scene.has_window_popups()
+		&& scene.x11_overlays.is_empty()
+		&& scene.mapped.as_ref().is_some_and(|mapped| {
+			let (surface, rect) = &scene.tiles[0];
+			surface == mapped && *rect == scene.full_area()
+		})
+}
 struct Imported<'a> {
 	frame: &'a Frame,
 	handle: buffer::Handle,
@@ -163,11 +176,13 @@ impl DisplayHead {
 			}
 		}
 		let lone_overlay = app.lone_overlay(children).is_some();
-		let composed = app.has_panels()
-			|| !app.tiles.is_empty()
-			|| app.has_window_popups()
-			|| !app.x11_overlays.is_empty()
-			|| lone_overlay;
+		let fullscreen_only = lone_fullscreen(app, lone_overlay);
+		let composed = !fullscreen_only
+			&& (app.has_panels()
+				|| !app.tiles.is_empty()
+				|| app.has_window_popups()
+				|| !app.x11_overlays.is_empty()
+				|| lone_overlay);
 		let refresh = app.dirty;
 		let rim_only = !refresh && app.rim_dirty;
 		let mut fullscreen_direct_uploaded = false;
