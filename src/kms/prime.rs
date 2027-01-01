@@ -276,7 +276,8 @@ impl DisplayHead {
 			}
 			// Keep the DMA-BUF for zero-copy Vulkan import on both composed and
 			// fullscreen paths instead of falling back to synchronous CPU staging.
-			if (!app.tiles.is_empty() || lone_overlay)
+			if composed
+				&& (!app.tiles.is_empty() || lone_overlay)
 				&& self.renderer.can_import_dmabuf(&frame.dma)
 			{
 				// Reused directly in compose_tiles without a CPU staging copy.
