@@ -47,11 +47,11 @@ fn scanout_format(format: Format) -> Option<(DrmFourcc, u32)> {
 		_ => None,
 	}
 }
-fn lone_fullscreen(
-	scene: &Scene,
-	lone_overlay: bool,
-	children: &crate::layers::WindowChildren,
-) -> bool {
+/// True when a lone mapped toplevel owns the whole output with nothing else
+/// competing: no panels, popups, X11 overlays, or floating state, and the single
+/// tile covers the full area. Child subsurfaces are allowed; gamescope relies on
+/// this to scan out its content layer.
+fn fullscreen_owns_output(scene: &Scene, lone_overlay: bool) -> bool {
 	scene.fullscreen
 		&& scene.tiles.len() == 1
 		&& !scene.floating
@@ -61,10 +61,19 @@ fn lone_fullscreen(
 		&& scene.x11_overlays.is_empty()
 		&& scene.mapped.as_ref().is_some_and(|mapped| {
 			let (surface, rect) = &scene.tiles[0];
-			surface == mapped
-				&& *rect == scene.full_area()
-				&& children.get(mapped).is_none_or(|subs| subs.is_empty())
+			surface == mapped && *rect == scene.full_area()
 		})
+}
+fn lone_fullscreen(
+	scene: &Scene,
+	lone_overlay: bool,
+	children: &crate::layers::WindowChildren,
+) -> bool {
+	fullscreen_owns_output(scene, lone_overlay)
+		&& scene
+			.mapped
+			.as_ref()
+			.is_some_and(|mapped| children.get(mapped).is_none_or(|subs| subs.is_empty()))
 }
 struct Imported<'a> {
 	frame: &'a Frame,
@@ -219,35 +228,78 @@ impl DisplayHead {
 		let refresh = app.dirty;
 		let rim_only = !refresh && app.rim_dirty;
 		let mut fullscreen_direct_uploaded = false;
+		let (w, h) = self.output.mode.size();
+		// Color-management decision shared by every direct-scanout path.
+		let source_state = app
+			.mapped
+			.as_ref()
+			.map(crate::color::protocol::surface_color_state)
+			.unwrap_or_else(crate::color::SourceColorState::srgb_default);
+		let target_state = app.color.output.as_target();
+		let flags = crate::color::TransformFlags::for_output(
+			app.color.output.tone_map,
+			app.color.output.night_light_kelvin,
+			app.color.plan.wire_bpc.bits(),
+			app.color.plan.dither_mode,
+			app.color.output.calibration.enabled,
+		);
+		let transform = app
+			.color
+			.cache
+			.get_or_compile(source_state, target_state, flags);
+		let scanout_ok = crate::color::validate_direct_scanout(
+			&source_state,
+			8,
+			&transform,
+			&app.color.plan,
+			&app.color.plane_caps,
+		) == crate::color::DirectScanoutDecision::Allowed;
+		// gamescope content-layer direct scanout. A clean fullscreen gamescope
+		// scene whose base content layer maps 1:1 onto the output bypasses
+		// composition. Everything else falls through to the ordinary path.
+		if !sliding && refresh && flip && app.gamescope && fullscreen_owns_output(app, lone_overlay)
+		{
+			let outcome = crate::gamescope::select(app, children, (u32::from(w), u32::from(h)));
+			let skipped = match outcome.decision {
+				crate::gamescope::Decision::Scanout(_) => {
+					if !scanout_ok {
+						Some("color_transform")
+					} else if self.cursor.overlay.is_some() {
+						Some("software_cursor")
+					} else {
+						None
+					}
+				}
+				crate::gamescope::Decision::Scaled(_) => Some("scaled"),
+				crate::gamescope::Decision::Compose(reason) => Some(reason),
+			};
+			if let Some(reason) = skipped {
+				if stats {
+					eprintln!("KMS gamescope direct skipped reason={reason}");
+				}
+			} else if let Some(frame) = outcome.frame
+				&& let Some(direct_format) = scanout_format(frame.dma.format())
+			{
+				match self.submit_direct(card, &frame, direct_format) {
+					Ok(next) => {
+						self.retired = self.front.replace(next);
+						if stats {
+							eprintln!("KMS gamescope direct upload_bytes=0");
+						}
+						return Ok(None);
+					}
+					Err(error) => {
+						eprintln!("KMS gamescope direct scanout unavailable: {error}");
+					}
+				}
+			} else if stats {
+				eprintln!("KMS gamescope direct skipped reason=format");
+			}
+		}
 		if !sliding
 			&& refresh
 			&& let Some(frame) = &app.direct
 		{
-			let (w, h) = self.output.mode.size();
-			let source_state = app
-				.mapped
-				.as_ref()
-				.map(crate::color::protocol::surface_color_state)
-				.unwrap_or_else(crate::color::SourceColorState::srgb_default);
-			let target_state = app.color.output.as_target();
-			let flags = crate::color::TransformFlags::for_output(
-				app.color.output.tone_map,
-				app.color.output.night_light_kelvin,
-				app.color.plan.wire_bpc.bits(),
-				app.color.plan.dither_mode,
-				app.color.output.calibration.enabled,
-			);
-			let transform = app
-				.color
-				.cache
-				.get_or_compile(source_state, target_state, flags);
-			let scanout_ok = crate::color::validate_direct_scanout(
-				&source_state,
-				8,
-				&transform,
-				&app.color.plan,
-				&app.color.plane_caps,
-			) == crate::color::DirectScanoutDecision::Allowed;
 			let scaled = app.blit(frame.dma.width(), frame.dma.height()).is_some();
 			let size_matches =
 				frame.dma.width() == u32::from(w) && frame.dma.height() == u32::from(h);

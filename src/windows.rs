@@ -18,7 +18,7 @@ use std::{collections::HashMap, rc::Rc};
 pub struct Metadata {
 	pub(crate) id: String,
 	title: String,
-	app_id: String,
+	pub(crate) app_id: String,
 }
 
 struct Entry {

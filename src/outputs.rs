@@ -12,6 +12,9 @@ use smithay::{
 pub struct Scene {
 	pub color: crate::color::SceneColor,
 	pub fullscreen: bool,
+	/// Set while the mapped toplevel is gamescope (app_id "gamescope"), so the
+	/// KMS backend can try direct scanout of its content layer.
+	pub gamescope: bool,
 	pub panels: Vec<crate::layers::Panel>,
 	/// Staged popups of toplevel windows on this output.
 	pub popups: Vec<crate::layers::popups::Frame>,
@@ -54,6 +57,7 @@ impl Scene {
 			panels: Vec::new(),
 			popups: Vec::new(),
 			fullscreen: false,
+			gamescope: false,
 			scale: Scale::ONE,
 			size: (800, 600),
 			floating: false,

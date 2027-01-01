@@ -5,6 +5,7 @@ mod damage;
 mod devices;
 mod direct;
 mod floating;
+mod gamescope;
 mod headless;
 mod idle;
 mod image_capture;
