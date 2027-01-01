@@ -6,6 +6,7 @@ use drm::{
 	control::{Device, PageFlipFlags, framebuffer},
 };
 use smithay::backend::allocator::Buffer as _;
+use smithay::backend::allocator::{Format, Fourcc, Modifier};
 use std::rc::Rc;
 
 fn direct_skip_reason(
@@ -34,6 +35,18 @@ fn direct_skip_reason(
 	}
 }
 
+fn scanout_format(format: Format) -> Option<(DrmFourcc, u32)> {
+	if format.modifier != Modifier::Linear {
+		return None;
+	}
+	match format.code {
+		Fourcc::Xrgb8888 => Some((DrmFourcc::Xrgb8888, 24)),
+		Fourcc::Argb8888 => Some((DrmFourcc::Argb8888, 32)),
+		Fourcc::Xbgr8888 => Some((DrmFourcc::Xbgr8888, 24)),
+		Fourcc::Abgr8888 => Some((DrmFourcc::Abgr8888, 32)),
+		_ => None,
+	}
+}
 fn lone_fullscreen(scene: &Scene, lone_overlay: bool) -> bool {
 	scene.fullscreen
 		&& scene.tiles.len() == 1
@@ -50,13 +63,14 @@ fn lone_fullscreen(scene: &Scene, lone_overlay: bool) -> bool {
 struct Imported<'a> {
 	frame: &'a Frame,
 	handle: buffer::Handle,
+	format: DrmFourcc,
 }
 impl Buffer for Imported<'_> {
 	fn size(&self) -> (u32, u32) {
 		(self.frame.dma.width(), self.frame.dma.height())
 	}
 	fn format(&self) -> DrmFourcc {
-		DrmFourcc::Xrgb8888
+		self.format
 	}
 	fn pitch(&self) -> u32 {
 		self.frame.dma.strides().next().unwrap_or_default()
@@ -72,10 +86,23 @@ pub(super) struct ScanoutBuffer {
 }
 
 impl DisplayHead {
-	fn submit_direct(&self, card: &Card, frame: &Rc<Frame>) -> Result<ScanoutBuffer> {
+	fn submit_direct(
+		&self,
+		card: &Card,
+		frame: &Rc<Frame>,
+		(format, depth): (DrmFourcc, u32),
+	) -> Result<ScanoutBuffer> {
 		let fd = frame.dma.handles().next().ok_or("missing DMA-BUF plane")?;
 		let handle = card.prime_fd_to_buffer(fd)?;
-		let result = card.add_framebuffer(&Imported { frame, handle }, 24, 32);
+		let result = card.add_framebuffer(
+			&Imported {
+				frame,
+				handle,
+				format,
+			},
+			depth,
+			32,
+		);
 		card.close_buffer(handle)?;
 		let fb = result?;
 		if let Err(error) = card.page_flip(self.output.crtc, fb, PageFlipFlags::EVENT, None) {
@@ -218,14 +245,15 @@ impl DisplayHead {
 			let scaled = app.blit(frame.dma.width(), frame.dma.height()).is_some();
 			let size_matches =
 				frame.dma.width() == u32::from(w) && frame.dma.height() == u32::from(h);
+			let direct_format = scanout_format(frame.dma.format());
 			if flip
 				&& scanout_ok
 				&& !composed && self.cursor.overlay.is_none()
 				&& frame.plain
-				&& frame.dma.format() == crate::direct::FORMAT
 				&& !scaled && size_matches
+				&& let Some(direct_format) = direct_format
 			{
-				match self.submit_direct(card, frame) {
+				match self.submit_direct(card, frame, direct_format) {
 					Ok(next) => {
 						self.retired = self.front.replace(next);
 						if stats {
@@ -240,7 +268,7 @@ impl DisplayHead {
 					scanout_ok,
 					self.cursor.overlay.is_some(),
 					frame.plain,
-					frame.dma.format() == crate::direct::FORMAT,
+					scanout_format(frame.dma.format()).is_some(),
 					scaled,
 					size_matches,
 				);
@@ -377,5 +405,36 @@ fn test_prime_direct_skip_reason() {
 	assert_eq!(
 		direct_skip_reason(true, false, true, true, false, false),
 		"size_mismatch"
+	);
+}
+
+#[test]
+fn test_prime_scanout_format_accepts_linear_bgra_orders() {
+	let linear = |code| Format {
+		code,
+		modifier: Modifier::Linear,
+	};
+	assert_eq!(
+		scanout_format(linear(Fourcc::Xrgb8888)),
+		Some((DrmFourcc::Xrgb8888, 24))
+	);
+	assert_eq!(
+		scanout_format(linear(Fourcc::Argb8888)),
+		Some((DrmFourcc::Argb8888, 32))
+	);
+	assert_eq!(
+		scanout_format(linear(Fourcc::Xbgr8888)),
+		Some((DrmFourcc::Xbgr8888, 24))
+	);
+	assert_eq!(
+		scanout_format(linear(Fourcc::Abgr8888)),
+		Some((DrmFourcc::Abgr8888, 32))
+	);
+	assert_eq!(
+		scanout_format(Format {
+			code: Fourcc::Argb8888,
+			modifier: Modifier::Invalid,
+		}),
+		None
 	);
 }
