@@ -47,7 +47,11 @@ fn scanout_format(format: Format) -> Option<(DrmFourcc, u32)> {
 		_ => None,
 	}
 }
-fn lone_fullscreen(scene: &Scene, lone_overlay: bool) -> bool {
+fn lone_fullscreen(
+	scene: &Scene,
+	lone_overlay: bool,
+	children: &crate::layers::WindowChildren,
+) -> bool {
 	scene.fullscreen
 		&& scene.tiles.len() == 1
 		&& !scene.floating
@@ -57,7 +61,9 @@ fn lone_fullscreen(scene: &Scene, lone_overlay: bool) -> bool {
 		&& scene.x11_overlays.is_empty()
 		&& scene.mapped.as_ref().is_some_and(|mapped| {
 			let (surface, rect) = &scene.tiles[0];
-			surface == mapped && *rect == scene.full_area()
+			surface == mapped
+				&& *rect == scene.full_area()
+				&& children.get(mapped).is_none_or(|subs| subs.is_empty())
 		})
 }
 struct Imported<'a> {
@@ -203,7 +209,7 @@ impl DisplayHead {
 			}
 		}
 		let lone_overlay = app.lone_overlay(children).is_some();
-		let fullscreen_only = lone_fullscreen(app, lone_overlay);
+		let fullscreen_only = lone_fullscreen(app, lone_overlay, children);
 		let composed = !fullscreen_only
 			&& (app.has_panels()
 				|| !app.tiles.is_empty()
