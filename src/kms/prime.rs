@@ -1,9 +1,9 @@
 //! Hold the client buffer until the replacement page flip has completed.
-use super::{Card, DisplayHead};
+use super::{Card, DisplayHead, plane::PlaneRect};
 use crate::{Result, direct::Frame, outputs::Scene};
 use drm::{
 	buffer::{self, Buffer, DrmFourcc},
-	control::{Device, PageFlipFlags, framebuffer},
+	control::{Device, framebuffer},
 };
 use smithay::backend::allocator::Buffer as _;
 use smithay::backend::allocator::{Format, Fourcc, Modifier};
@@ -106,7 +106,8 @@ impl DisplayHead {
 		card: &Card,
 		frame: &Rc<Frame>,
 		(format, depth): (DrmFourcc, u32),
-	) -> Result<ScanoutBuffer> {
+		make_rect: impl FnOnce(framebuffer::Handle) -> Option<PlaneRect>,
+	) -> Result<Option<ScanoutBuffer>> {
 		let fd = frame.dma.handles().next().ok_or("missing DMA-BUF plane")?;
 		let handle = card.prime_fd_to_buffer(fd)?;
 		let result = card.add_framebuffer(
@@ -120,14 +121,18 @@ impl DisplayHead {
 		);
 		card.close_buffer(handle)?;
 		let fb = result?;
-		if let Err(error) = card.page_flip(self.output.crtc, fb, PageFlipFlags::EVENT, None) {
+		let Some(rect) = make_rect(fb) else {
+			card.destroy_framebuffer(fb)?;
+			return Ok(None);
+		};
+		if let Err(error) = self.atomic.flip(card, &rect) {
 			card.destroy_framebuffer(fb)?;
 			return Err(error.into());
 		}
-		Ok(ScanoutBuffer {
+		Ok(Some(ScanoutBuffer {
 			fb,
 			_frame: frame.clone(),
-		})
+		}))
 	}
 
 	pub(super) fn submit(
@@ -143,8 +148,8 @@ impl DisplayHead {
 			.map(|_| ())
 	}
 
-	/// Pre-render the next frame into the spare 3rd buffer without calling
-	/// `page_flip` while another flip is still in flight. Returns the
+	/// Pre-render the next frame into the spare 3rd buffer without submitting
+	/// an atomic flip while another flip is still in flight. Returns the
 	/// framebuffer handle to flip once the pending flip completes, or `None`
 	/// when pre-rendering should be skipped (lock screen or direct scanout).
 	pub(super) fn prepare_next(
@@ -165,7 +170,9 @@ impl DisplayHead {
 	/// Flip a previously pre-rendered framebuffer right after the pending flip
 	/// finishes.
 	pub(super) fn flip_ready(&mut self, card: &Card, fb: framebuffer::Handle) -> Result<()> {
-		card.page_flip(self.output.crtc, fb, PageFlipFlags::EVENT, None)?;
+		let (w, h) = self.output.mode.size();
+		let rect = PlaneRect::full(fb, (u32::from(w), u32::from(h)));
+		self.atomic.flip(card, &rect)?;
 		self.retired = self.front.take();
 		Ok(())
 	}
@@ -203,7 +210,9 @@ impl DisplayHead {
 				self.cursor.overlay.as_ref(),
 				true,
 			)?;
-			card.page_flip(self.output.crtc, *fb, PageFlipFlags::EVENT, None)?;
+			let (w, h) = self.output.mode.size();
+			let rect = PlaneRect::full(*fb, (u32::from(w), u32::from(h)));
+			self.atomic.flip(card, &rect)?;
 			self.retired = self.front.take();
 			self.back = (self.back + 1) % super::BUFFER_COUNT;
 			return Ok(None);
@@ -280,14 +289,18 @@ impl DisplayHead {
 			} else if let Some(frame) = outcome.frame
 				&& let Some(direct_format) = scanout_format(frame.dma.format())
 			{
-				match self.submit_direct(card, &frame, direct_format) {
-					Ok(next) => {
+				let output_size = (u32::from(w), u32::from(h));
+				match self.submit_direct(card, &frame, direct_format, |fb| {
+					Some(PlaneRect::full(fb, output_size))
+				}) {
+					Ok(Some(next)) => {
 						self.retired = self.front.replace(next);
 						if stats {
 							eprintln!("KMS gamescope direct upload_bytes=0");
 						}
 						return Ok(None);
 					}
+					Ok(None) => {}
 					Err(error) => {
 						eprintln!("KMS gamescope direct scanout unavailable: {error}");
 					}
@@ -311,14 +324,18 @@ impl DisplayHead {
 				&& !scaled && size_matches
 				&& let Some(direct_format) = direct_format
 			{
-				match self.submit_direct(card, frame, direct_format) {
-					Ok(next) => {
+				let output_size = (u32::from(w), u32::from(h));
+				match self.submit_direct(card, frame, direct_format, |fb| {
+					Some(PlaneRect::full(fb, output_size))
+				}) {
+					Ok(Some(next)) => {
 						self.retired = self.front.replace(next);
 						if stats {
 							eprintln!("KMS direct upload_bytes=0");
 						}
 						return Ok(None);
 					}
+					Ok(None) => {}
 					Err(error) => eprintln!("KMS direct scanout unavailable: {error}"),
 				}
 			} else if stats && flip && !composed {
@@ -396,7 +413,8 @@ impl DisplayHead {
 		}
 		let ready_fb = *fb;
 		if flip {
-			card.page_flip(self.output.crtc, ready_fb, PageFlipFlags::EVENT, None)?;
+			let rect = PlaneRect::full(ready_fb, (u32::from(w), u32::from(h)));
+			self.atomic.flip(card, &rect)?;
 			self.retired = self.front.take();
 		}
 		self.back = (self.back + 1) % super::BUFFER_COUNT;

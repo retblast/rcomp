@@ -2,6 +2,7 @@
 mod atomic;
 mod capture;
 pub(crate) mod cursor;
+mod plane;
 mod power;
 mod presentation;
 mod prime;
@@ -13,9 +14,11 @@ use crate::{
 	server,
 };
 use drm::{
+	ClientCapability,
 	buffer::{Buffer, DrmFourcc},
 	control::{
 		Device, Event, Mode, ModeTypeFlags, connector, crtc, dumbbuffer::DumbBuffer, framebuffer,
+		plane as drm_plane,
 	},
 };
 use rustix::event::{PollFd, PollFlags, poll};
@@ -47,37 +50,25 @@ struct Output {
 	mode: Mode,
 	edid_caps: crate::color::EdidCapabilities,
 	plane_caps: crate::color::KmsPlaneCaps,
-	dpms_prop: Option<drm::control::property::Handle>,
 }
 
 impl Card {
 	fn edid_and_profile(
 		&self,
 		info: &connector::Info,
-	) -> Result<(
-		DisplayProfile,
-		crate::color::EdidCapabilities,
-		Option<drm::control::property::Handle>,
-	)> {
+	) -> Result<(DisplayProfile, crate::color::EdidCapabilities)> {
 		let panel = info.interface() == connector::Interface::EmbeddedDisplayPort
 			&& info.interface_id() == 1;
 		let mut edid_bytes = Vec::new();
-		let mut dpms_prop = None;
 		for (&key, &value) in self.get_properties(info.handle())?.iter() {
 			let prop = self.get_property(key)?;
-			match prop.name().to_bytes() {
-				b"EDID" if value != 0 => {
-					edid_bytes = self.get_property_blob(value).unwrap_or_default();
-				}
-				b"DPMS" => {
-					dpms_prop = Some(key);
-				}
-				_ => {}
+			if prop.name().to_bytes() == b"EDID" && value != 0 {
+				edid_bytes = self.get_property_blob(value).unwrap_or_default();
 			}
 		}
 		let profile = DisplayProfile::detect(panel, &edid_bytes);
 		let edid_caps = crate::color::EdidCapabilities::parse(&edid_bytes);
-		Ok((profile, edid_caps, dpms_prop))
+		Ok((profile, edid_caps))
 	}
 	fn scale(info: &connector::Info, profile: DisplayProfile) -> Result<Scale> {
 		if let Ok(value) = std::env::var("RCOMP_SCALE_120") {
@@ -137,7 +128,7 @@ impl Card {
 					}
 				}
 			}
-			let (profile, edid_caps, dpms_prop) = self.edid_and_profile(&info)?;
+			let (profile, edid_caps) = self.edid_and_profile(&info)?;
 			let scale = Self::scale(&info, profile)?;
 			candidates.push((
 				info.to_string(),
@@ -147,10 +138,9 @@ impl Card {
 				choices,
 				profile,
 				edid_caps,
-				dpms_prop,
 			));
 		}
-		candidates.sort_by_key(|(name, _, _, _, _, profile, _, _)| {
+		candidates.sort_by_key(|(name, _, _, _, _, profile, _)| {
 			(
 				*profile != DisplayProfile::CrtHdmi,
 				name.starts_with("eDP-"),
@@ -163,22 +153,19 @@ impl Card {
 		Ok(candidates
 			.into_iter()
 			.zip(routes::assign(&choices))
-			.filter_map(
-				|((name, scale, connector, mode, _, _, edid_caps, dpms_prop), crtc)| {
-					let crtc = crtc?;
-					let plane_caps = atomic::probe_plane_caps(self, connector, Some(crtc));
-					Some(Output {
-						name,
-						scale,
-						connector,
-						mode,
-						crtc,
-						edid_caps,
-						plane_caps,
-						dpms_prop,
-					})
-				},
-			)
+			.filter_map(|((name, scale, connector, mode, _, _, edid_caps), crtc)| {
+				let crtc = crtc?;
+				let plane_caps = atomic::probe_plane_caps(self, connector, Some(crtc));
+				Some(Output {
+					name,
+					scale,
+					connector,
+					mode,
+					crtc,
+					edid_caps,
+					plane_caps,
+				})
+			})
 			.collect())
 	}
 	fn buffer(&self, size: (u32, u32)) -> Result<(DumbBuffer, framebuffer::Handle)> {
@@ -224,6 +211,7 @@ struct DisplayHead {
 	front: Option<prime::ScanoutBuffer>,
 	retired: Option<prime::ScanoutBuffer>,
 	output: Output,
+	atomic: plane::AtomicOutput,
 	color_props: atomic::ColorProps,
 	renderer: Scanout,
 	buffers: [(DumbBuffer, framebuffer::Handle); BUFFER_COUNT],
@@ -234,10 +222,13 @@ struct DisplayHead {
 impl DisplayHead {
 	fn enable(
 		card: &Card,
+		resources: &drm::control::ResourceHandles,
+		claimed: &mut std::collections::HashSet<drm_plane::Handle>,
 		output: Output,
 		app: &mut crate::outputs::Scene,
 		locked: bool,
 	) -> Result<Self> {
+		let atomic = card.atomic_output(resources, output.crtc, output.connector, claimed)?;
 		let (w, h) = output.mode.size();
 		let size = (u32::from(w), u32::from(h));
 		app.scale = output.scale;
@@ -314,7 +305,7 @@ impl DisplayHead {
 			None,
 			true,
 		)?;
-		let head = Self {
+		let mut head = Self {
 			sequence: Default::default(),
 			refresh: presentation::refresh(output.mode),
 			capture: Default::default(),
@@ -326,6 +317,7 @@ impl DisplayHead {
 			front: None,
 			retired: None,
 			output,
+			atomic,
 			color_props,
 			renderer,
 			buffers,
@@ -338,25 +330,22 @@ impl DisplayHead {
 		Ok(head)
 	}
 
-	fn restore(&self, card: &Card) -> Result<()> {
-		card.set_crtc(
-			self.output.crtc,
-			Some(self.front.as_ref().map_or(
-				self.buffers[(self.back + BUFFER_COUNT - 1) % BUFFER_COUNT].1,
-				|front| front.fb,
-			)),
-			(0, 0),
-			&[self.output.connector],
-			Some(self.output.mode),
-		)?;
+	fn restore(&mut self, card: &Card) -> Result<()> {
+		let (w, h) = self.output.mode.size();
+		let fb = self.front.as_ref().map_or(
+			self.buffers[(self.back + BUFFER_COUNT - 1) % BUFFER_COUNT].1,
+			|front| front.fb,
+		);
+		let rect = plane::PlaneRect::full(fb, (u32::from(w), u32::from(h)));
+		self.atomic.enable(card, &self.output.mode, &rect)?;
 		Ok(())
 	}
 
 	fn disable(mut self, card: &Card) -> Result<()> {
 		self.ready = None;
-		self.cursor.disable(card, self.output.crtc)?;
+		self.cursor.disable(card, &self.atomic)?;
 		self.color_props.destroy_previous_blob(card);
-		card.set_crtc(self.output.crtc, None, (0, 0), &[], None)?;
+		self.atomic.disable(card)?;
 		self.retire(card)?;
 		if let Some(front) = self.front.take() {
 			card.destroy_framebuffer(front.fb)?;
@@ -387,10 +376,14 @@ fn enable(card: &Card, outputs: Vec<Output>, app: &mut server::App) -> Result<Ve
 		eprintln!("KMS waiting for display");
 	}
 	let locked = app.is_locked();
+	let resources = card.resource_handles()?;
+	let mut claimed = std::collections::HashSet::new();
 	outputs
 		.into_iter()
 		.zip(&mut app.scenes)
-		.map(|(output, scene)| DisplayHead::enable(card, output, scene, locked))
+		.map(|(output, scene)| {
+			DisplayHead::enable(card, &resources, &mut claimed, output, scene, locked)
+		})
 		.collect()
 }
 
@@ -417,6 +410,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		path
 	};
 	let card = Card(session.open(path, rustix::fs::OFlags::RDWR)?);
+	drm::Device::set_client_capability(&card, ClientCapability::Atomic, true)
+		.map_err(|err| format!("DRM atomic modesetting is required: {err}"))?;
+	// Expose cursor planes on virtualized KMS drivers (virtio_gpu, qxl, vmwgfx).
+	let _ = drm::Device::set_client_capability(&card, ClientCapability::CursorPlaneHotspot, true);
 	let mut active = true;
 	let dpms = power::delay()?;
 	let monitor = udev::MonitorBuilder::new()?
@@ -666,6 +663,24 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					if stats {
 						eprintln!("KMS flip complete sequence={}", flip.frame);
 					}
+					if head.cursor.deferred {
+						let position = app.pointer_position();
+						let pointer = crate::pointer_image::Pointer::new(
+							&app.cursor,
+							position,
+							app.at_x(position.0).scale,
+						);
+						if head.cursor.update(
+							&card,
+							&head.output,
+							&head.atomic,
+							&app.scenes[index],
+							&pointer,
+							stats,
+						) {
+							head.capture.pointer_moved();
+						}
+					}
 					if let Some(mut next) = head.ready.take() {
 						match head.flip_ready(&card, next.fb) {
 							Ok(()) => {
@@ -816,6 +831,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					&& !head.asleep && head.cursor.update(
 					&card,
 					&head.output,
+					&head.atomic,
 					scene,
 					&pointer,
 					stats,

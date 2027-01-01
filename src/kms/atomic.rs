@@ -7,7 +7,6 @@ use crate::color::{
 	link::{ConnectorColorspace, KmsBackend, LinkError},
 };
 use drm::{
-	ClientCapability,
 	buffer::DrmFourcc,
 	control::{AtomicCommitFlags, Device, atomic::AtomicModeReq, connector, crtc, property},
 };
@@ -118,7 +117,6 @@ pub(super) struct ColorProps {
 	max_bpc_prop: Option<property::Handle>,
 	colorspace_prop: Option<(property::Handle, Option<u64>, Option<u64>)>,
 	hdr_metadata_prop: Option<property::Handle>,
-	atomic_enabled: bool,
 	previous_blob: Option<u64>,
 }
 
@@ -132,8 +130,6 @@ impl ColorProps {
 	}
 
 	pub(super) fn new(card: &Card, connector: connector::Handle) -> Self {
-		let atomic_enabled =
-			drm::Device::set_client_capability(card, ClientCapability::Atomic, true).is_ok();
 		let mut max_bpc_prop = None;
 		let mut colorspace_prop = None;
 		let mut hdr_metadata_prop = None;
@@ -167,7 +163,6 @@ impl ColorProps {
 			max_bpc_prop,
 			colorspace_prop,
 			hdr_metadata_prop,
-			atomic_enabled,
 			previous_blob: None,
 		}
 	}
@@ -246,9 +241,6 @@ impl<'a> DrmColorBackend<'a> {
 
 impl KmsBackend for DrmColorBackend<'_> {
 	fn test_atomic(&self, state: &KmsColorState) -> Result<(), LinkError> {
-		if !self.props.atomic_enabled {
-			return Ok(());
-		}
 		let blob = self.create_blob(state)?;
 		let req = self.build_request(state, blob.unwrap_or(0));
 		let res = self
@@ -269,59 +261,18 @@ impl KmsBackend for DrmColorBackend<'_> {
 	fn commit_atomic(&mut self, state: &KmsColorState) -> Result<(), LinkError> {
 		let blob = self.create_blob(state)?;
 		let blob_id = blob.unwrap_or(0);
-		if self.props.atomic_enabled {
-			let req = self.build_request(state, blob_id);
-			let res = self
-				.card
-				.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)
-				.map_err(|e| LinkError {
-					message: format!("atomic color commit failed: {e}"),
-				});
-			if res.is_err() {
-				if let Some(id) = blob {
-					self.destroy_blob(id);
-				}
-				return res;
+		let req = self.build_request(state, blob_id);
+		let res = self
+			.card
+			.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)
+			.map_err(|e| LinkError {
+				message: format!("atomic color commit failed: {e}"),
+			});
+		if res.is_err() {
+			if let Some(id) = blob {
+				self.destroy_blob(id);
 			}
-		} else {
-			if let Some(prop) = self.props.max_bpc_prop
-				&& let Err(e) =
-					self.card
-						.set_property(self.connector, prop, u64::from(state.max_bpc))
-			{
-				if let Some(id) = blob {
-					self.destroy_blob(id);
-				}
-				return Err(LinkError {
-					message: format!("set max bpc failed: {e}"),
-				});
-			}
-			if let Some((prop, default_val, bt2020_val)) = self.props.colorspace_prop {
-				let value = match state.colorspace {
-					ConnectorColorspace::Bt2020Rgb => bt2020_val.or(default_val),
-					ConnectorColorspace::Default => default_val,
-				};
-				if let Some(v) = value
-					&& let Err(e) = self.card.set_property(self.connector, prop, v)
-				{
-					if let Some(id) = blob {
-						self.destroy_blob(id);
-					}
-					return Err(LinkError {
-						message: format!("set Colorspace failed: {e}"),
-					});
-				}
-			}
-			if let Some(prop) = self.props.hdr_metadata_prop
-				&& let Err(e) = self.card.set_property(self.connector, prop, blob_id)
-			{
-				if let Some(id) = blob {
-					self.destroy_blob(id);
-				}
-				return Err(LinkError {
-					message: format!("set HDR_OUTPUT_METADATA failed: {e}"),
-				});
-			}
+			return res;
 		}
 		if let Some(old) = self.props.previous_blob.replace(blob_id) {
 			self.destroy_blob(old);

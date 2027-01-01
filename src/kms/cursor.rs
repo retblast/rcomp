@@ -1,10 +1,14 @@
-//! Hardware cursor for the legacy KMS backend. Keep moves off the primary plane.
-use super::{Card, Output};
+//! Hardware cursor for the atomic KMS backend. Commit moves on the cursor plane
+//! separately from primary flips, deferring updates on `EBUSY`.
+use super::{
+	Card, Output,
+	plane::{AtomicOutput, PlaneRect, is_busy},
+};
 use crate::pointer_image::{Image, Pointer};
 use crate::{Result, outputs::Scene};
 use drm::{
 	buffer::{Buffer, DrmFourcc},
-	control::{Device, crtc, dumbbuffer::DumbBuffer},
+	control::{Device, dumbbuffer::DumbBuffer, framebuffer},
 };
 
 pub(crate) const SIDE: usize = 64;
@@ -70,23 +74,18 @@ fn draw(data: &mut [u8], pitch: usize, size: usize) {
 
 #[derive(Default)]
 pub(super) struct Cursor {
-	buffer: Option<DumbBuffer>,
-	spare: Option<DumbBuffer>,
+	buffer: Option<(DumbBuffer, framebuffer::Handle)>,
+	spare: Option<(DumbBuffer, framebuffer::Handle)>,
 	image: Option<Image>,
 	position: Option<(i32, i32)>,
 	initialized: bool,
 	failed: bool,
 	forced: bool,
+	pub(super) deferred: bool,
 	pub(super) dirty: bool,
 	pub(super) overlay: Option<crate::scanout::Overlay>,
 }
 
-// The rest of this backend uses legacy modesets and page flips. Mixing atomic
-// plane ownership with those ioctls is not supported by all drivers.
-#[expect(
-	deprecated,
-	reason = "Use the cursor ioctls paired with legacy KMS modesetting"
-)]
 impl Cursor {
 	pub fn new() -> Self {
 		Self {
@@ -112,13 +111,19 @@ impl Cursor {
 	pub fn invalidate(&mut self) {
 		self.initialized = false;
 		self.failed = false;
+		self.deferred = false;
 	}
-	pub fn disable(&mut self, card: &Card, crtc: crtc::Handle) -> Result<()> {
-		if let Some(spare) = self.spare.take() {
+	pub fn disable(&mut self, card: &Card, atomic: &AtomicOutput) -> Result<()> {
+		self.deferred = false;
+		if self.buffer.is_some() {
+			let _ = atomic.set_cursor(card, None, (0, 0));
+		}
+		if let Some((spare, fb)) = self.spare.take() {
+			card.destroy_framebuffer(fb)?;
 			card.destroy_dumb_buffer(spare)?;
 		}
-		if let Some(buffer) = self.buffer.take() {
-			let _ = card.set_cursor::<DumbBuffer>(crtc, None);
+		if let Some((buffer, fb)) = self.buffer.take() {
+			card.destroy_framebuffer(fb)?;
 			card.destroy_dumb_buffer(buffer)?;
 		}
 		Ok(())
@@ -127,6 +132,7 @@ impl Cursor {
 		&mut self,
 		card: &Card,
 		output: &Output,
+		atomic: &AtomicOutput,
 		scene: &Scene,
 		pointer: &Pointer,
 		stats: bool,
@@ -145,6 +151,7 @@ impl Cursor {
 			))
 		});
 		if self.initialized
+			&& !self.deferred
 			&& self.position == pos
 			&& (pos.is_none() || self.image.as_ref() == image)
 		{
@@ -157,13 +164,24 @@ impl Cursor {
 				(i.hotspot.1 * scale).round() as i32,
 			)
 		});
-		if !self.failed
-			&& !self.forced
-			&& let Err(err) = self.apply(card, output, pos, image, hotspot)
-		{
-			eprintln!("{} hardware cursor unavailable: {err}", output.name);
-			self.failed = true;
-			let _ = self.disable(card, output.crtc);
+		let mut busy = false;
+		if !self.failed && !self.forced {
+			match self.apply(card, output, atomic, pos, image, hotspot) {
+				Ok(true) => self.deferred = false,
+				Ok(false) => {
+					self.deferred = true;
+					busy = true;
+				}
+				Err(err) => {
+					eprintln!("{} hardware cursor unavailable: {err}", output.name);
+					self.failed = true;
+					self.deferred = false;
+					let _ = self.disable(card, atomic);
+				}
+			}
+		}
+		if busy {
+			return false;
 		}
 		if self.failed || self.forced {
 			if let Some((x, y)) = pos {
@@ -211,31 +229,49 @@ impl Cursor {
 		&mut self,
 		card: &Card,
 		output: &Output,
+		atomic: &AtomicOutput,
 		pos: Option<(i32, i32)>,
 		image: Option<&Image>,
 		hotspot: (i32, i32),
-	) -> Result<()> {
+	) -> Result<bool> {
+		let side = SIDE as u32;
 		let Some(pos) = pos else {
-			// Park the bound cursor off-screen instead of unbinding it:
-			// toggling set_cursor(None)/Some on every output cross
-			// flickers the hardware plane. The buffer stays bound, so
-			// re-entering only needs a move.
-			if self.buffer.is_some() && self.position.is_some() {
-				card.move_cursor(output.crtc, (-(SIDE as i32), -(SIDE as i32)))?;
+			if let Some((_, fb)) = self.buffer.as_ref()
+				&& self.position.is_some()
+			{
+				// Park the cursor plane off-screen to avoid plane-toggle flicker.
+				let rect = PlaneRect::from_pixels(
+					*fb,
+					(0, 0, side, side),
+					(-(SIDE as i32), -(SIDE as i32), side, side),
+				);
+				if let Err(err) = atomic.set_cursor(card, Some(&rect), (0, 0)) {
+					if is_busy(&err) {
+						return Ok(false);
+					}
+					return atomic
+						.set_cursor(card, None, (0, 0))
+						.map(|()| true)
+						.map_err(Into::into);
+				}
 			}
-			return Ok(());
+			return Ok(true);
 		};
 		let scale = output.scale.factor();
 		let changed = self.buffer.is_none() || self.image.as_ref() != image;
 		if changed {
 			if self.spare.is_none() {
-				self.spare = Some(card.create_dumb_buffer(
-					(SIDE as u32, SIDE as u32),
-					DrmFourcc::Argb8888,
-					32,
-				)?);
+				let buffer = card.create_dumb_buffer((side, side), DrmFourcc::Argb8888, 32)?;
+				let fb = match card.add_framebuffer(&buffer, 32, 32) {
+					Ok(fb) => fb,
+					Err(err) => {
+						let _ = card.destroy_dumb_buffer(buffer);
+						return Err(err.into());
+					}
+				};
+				self.spare = Some((buffer, fb));
 			}
-			let buffer = self.spare.as_mut().ok_or("missing cursor buffer")?;
+			let (buffer, _) = self.spare.as_mut().ok_or("missing cursor buffer")?;
 			let pitch = buffer.pitch() as usize;
 			{
 				let mut mapping = card.map_dumb_buffer(buffer)?;
@@ -252,18 +288,22 @@ impl Cursor {
 			std::mem::swap(&mut self.spare, &mut self.buffer);
 			self.image = image.cloned();
 		}
-		// Re-bind only when the buffer actually changed or on first use.
-		// The buffer stays bound while parked off-screen, so returning
-		// to an output needs no set_cursor call.
-		if changed || !self.initialized {
-			card.set_cursor(output.crtc, self.buffer.as_ref())?;
-		}
-		let pos = (
-			pos.0.saturating_sub(hotspot.0),
-			pos.1.saturating_sub(hotspot.1),
+		let (_, fb) = self.buffer.as_ref().ok_or("missing cursor buffer")?;
+		let rect = PlaneRect::from_pixels(
+			*fb,
+			(0, 0, side, side),
+			(
+				pos.0.saturating_sub(hotspot.0),
+				pos.1.saturating_sub(hotspot.1),
+				side,
+				side,
+			),
 		);
-		card.move_cursor(output.crtc, pos)?;
-		Ok(())
+		match atomic.set_cursor(card, Some(&rect), hotspot) {
+			Ok(()) => Ok(true),
+			Err(err) if is_busy(&err) => Ok(false),
+			Err(err) => Err(err.into()),
+		}
 	}
 }
 
