@@ -24,7 +24,7 @@ let
   lock = "${pkgs.swaylock}/bin/swaylock -f";
   sessionShell = pkgs.writeShellScript "rcomp-start-shell" ''
     if ${pkgs.dbus}/bin/dbus-update-activation-environment --systemd \
-      WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE NIXOS_OZONE_WL; then
+      WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE NIXOS_OZONE_WL DISPLAY; then
       ${pkgs.systemd}/bin/systemctl --user start rcomp-session.target
       # The portal frontend can outlive the previous compositor on fast relogin.
       ${lib.optionalString config.xdg.portal.wlr.enable ''
