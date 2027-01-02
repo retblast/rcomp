@@ -330,15 +330,9 @@ impl Request {
 					return Status::UnknownWindow;
 				};
 				if matches!(self.command, Command::CloseWindow(_)) {
-					let Some(top) = app
-						.xdg_shell_state
-						.toplevel_surfaces()
-						.iter()
-						.find(|t| t.wl_surface() == &surface)
-					else {
+					if !app.send_window_close(&surface) {
 						return Status::UnknownWindow;
-					};
-					top.send_close();
+					}
 				} else if !app.activate_window(surface) {
 					return Status::Unavailable;
 				}

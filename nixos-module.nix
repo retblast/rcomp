@@ -13,6 +13,7 @@ let
     brightnessctl
     swaylock
     nautilus
+    xwayland
   ];
   programs = [
     cfg.package
@@ -22,8 +23,12 @@ let
   ++ helpers;
   lock = "${pkgs.swaylock}/bin/swaylock -f";
   sessionShell = pkgs.writeShellScript "rcomp-start-shell" ''
+    if [ -z "''${DISPLAY:-}" ]; then
+      ${pkgs.systemd}/bin/systemctl --user unset-environment DISPLAY || true
+      ${pkgs.dbus}/bin/dbus-update-activation-environment --systemd DISPLAY= || true
+    fi
     if ${pkgs.dbus}/bin/dbus-update-activation-environment --systemd \
-      WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE NIXOS_OZONE_WL; then
+      WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE NIXOS_OZONE_WL ''${DISPLAY:+DISPLAY}; then
       ${pkgs.systemd}/bin/systemctl --user start rcomp-session.target
       # The portal frontend can outlive the previous compositor on fast relogin.
       ${lib.optionalString config.xdg.portal.wlr.enable ''

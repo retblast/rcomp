@@ -42,6 +42,11 @@ pkgs.rustPlatform.buildRustPackage {
     wayland
   ];
 
+  # Expose dlopen'd libraries during cargo checkPhase inside the Nix sandbox.
+  preCheck = ''
+    export LD_LIBRARY_PATH="${lib.makeLibraryPath [ pkgs.wayland pkgs.libxkbcommon ]}"
+  '';
+
   # Keep dynamically loaded libraries local to the compositor.
   postFixup = ''
     patchelf --add-rpath "${lib.makeLibraryPath [ pkgs.vulkan-loader pkgs.wayland pkgs.libxkbcommon ]}" "$out/bin/rcomp"

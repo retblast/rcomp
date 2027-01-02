@@ -1,6 +1,6 @@
-//! Legacy KMS connector power control. Retain the locked scanout across sleep.
-use super::{Card, DisplayHead};
-use drm::control::Device;
+//! Atomic KMS CRTC power control. Retain mode, connector link, and locked scanout
+//! across sleep by toggling CRTC `ACTIVE`.
+use super::{DisplayHead, thread::CommitHandle};
 use std::time::Duration;
 
 pub(super) fn delay() -> crate::Result<Duration> {
@@ -12,16 +12,11 @@ pub(super) fn delay() -> crate::Result<Duration> {
 }
 
 impl DisplayHead {
-	pub(super) fn set_sleep(&mut self, card: &Card, sleep: bool) -> crate::Result<()> {
-		let Some(key) = self.output.dpms_prop else {
-			return Err("missing connector DPMS property".into());
-		};
-		// DRM_MODE_DPMS_OFF and DRM_MODE_DPMS_ON.
-		let value = if sleep { 3 } else { 0 };
-		card.set_property(self.output.connector, key, value)?;
+	pub(super) fn set_sleep(&mut self, commit: &CommitHandle, sleep: bool) -> crate::Result<()> {
+		commit.set_power(self.output.crtc, !sleep)?;
 		self.asleep = sleep;
 		eprintln!(
-			"KMS DPMS {} {}",
+			"KMS power {} {}",
 			self.output.name,
 			if sleep { "off" } else { "on" }
 		);

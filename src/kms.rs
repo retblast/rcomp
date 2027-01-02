@@ -2,10 +2,12 @@
 mod atomic;
 mod capture;
 pub(crate) mod cursor;
+mod plane;
 mod power;
 mod presentation;
 mod prime;
 mod routes;
+mod thread;
 use crate::{
 	Result,
 	scale::{DisplayProfile, Scale},
@@ -13,12 +15,14 @@ use crate::{
 	server,
 };
 use drm::{
+	ClientCapability,
 	buffer::{Buffer, DrmFourcc},
 	control::{
-		Device, Event, Mode, ModeTypeFlags, connector, crtc, dumbbuffer::DumbBuffer, framebuffer,
+		Device, Mode, ModeTypeFlags, connector, crtc, dumbbuffer::DumbBuffer, framebuffer,
+		plane as drm_plane,
 	},
 };
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::event::{PollFd, PollFlags};
 use smithay::{
 	backend::session::{Event as SessionEvent, Session, libseat::LibSeatSession},
 	reexports::calloop::EventLoop,
@@ -47,37 +51,25 @@ struct Output {
 	mode: Mode,
 	edid_caps: crate::color::EdidCapabilities,
 	plane_caps: crate::color::KmsPlaneCaps,
-	dpms_prop: Option<drm::control::property::Handle>,
 }
 
 impl Card {
 	fn edid_and_profile(
 		&self,
 		info: &connector::Info,
-	) -> Result<(
-		DisplayProfile,
-		crate::color::EdidCapabilities,
-		Option<drm::control::property::Handle>,
-	)> {
+	) -> Result<(DisplayProfile, crate::color::EdidCapabilities)> {
 		let panel = info.interface() == connector::Interface::EmbeddedDisplayPort
 			&& info.interface_id() == 1;
 		let mut edid_bytes = Vec::new();
-		let mut dpms_prop = None;
 		for (&key, &value) in self.get_properties(info.handle())?.iter() {
 			let prop = self.get_property(key)?;
-			match prop.name().to_bytes() {
-				b"EDID" if value != 0 => {
-					edid_bytes = self.get_property_blob(value).unwrap_or_default();
-				}
-				b"DPMS" => {
-					dpms_prop = Some(key);
-				}
-				_ => {}
+			if prop.name().to_bytes() == b"EDID" && value != 0 {
+				edid_bytes = self.get_property_blob(value).unwrap_or_default();
 			}
 		}
 		let profile = DisplayProfile::detect(panel, &edid_bytes);
 		let edid_caps = crate::color::EdidCapabilities::parse(&edid_bytes);
-		Ok((profile, edid_caps, dpms_prop))
+		Ok((profile, edid_caps))
 	}
 	fn scale(info: &connector::Info, profile: DisplayProfile) -> Result<Scale> {
 		if let Ok(value) = std::env::var("RCOMP_SCALE_120") {
@@ -137,7 +129,7 @@ impl Card {
 					}
 				}
 			}
-			let (profile, edid_caps, dpms_prop) = self.edid_and_profile(&info)?;
+			let (profile, edid_caps) = self.edid_and_profile(&info)?;
 			let scale = Self::scale(&info, profile)?;
 			candidates.push((
 				info.to_string(),
@@ -147,10 +139,9 @@ impl Card {
 				choices,
 				profile,
 				edid_caps,
-				dpms_prop,
 			));
 		}
-		candidates.sort_by_key(|(name, _, _, _, _, profile, _, _)| {
+		candidates.sort_by_key(|(name, _, _, _, _, profile, _)| {
 			(
 				*profile != DisplayProfile::CrtHdmi,
 				name.starts_with("eDP-"),
@@ -163,22 +154,19 @@ impl Card {
 		Ok(candidates
 			.into_iter()
 			.zip(routes::assign(&choices))
-			.filter_map(
-				|((name, scale, connector, mode, _, _, edid_caps, dpms_prop), crtc)| {
-					let crtc = crtc?;
-					let plane_caps = atomic::probe_plane_caps(self, connector, Some(crtc));
-					Some(Output {
-						name,
-						scale,
-						connector,
-						mode,
-						crtc,
-						edid_caps,
-						plane_caps,
-						dpms_prop,
-					})
-				},
-			)
+			.filter_map(|((name, scale, connector, mode, _, _, edid_caps), crtc)| {
+				let crtc = crtc?;
+				let plane_caps = atomic::probe_plane_caps(self, connector, Some(crtc));
+				Some(Output {
+					name,
+					scale,
+					connector,
+					mode,
+					crtc,
+					edid_caps,
+					plane_caps,
+				})
+			})
 			.collect())
 	}
 	fn buffer(&self, size: (u32, u32)) -> Result<(DumbBuffer, framebuffer::Handle)> {
@@ -189,17 +177,13 @@ impl Card {
 }
 
 struct PendingFlip {
+	seq: u64,
 	feedback: presentation::Feedback,
 	scene_changed: bool,
 	cursor_changed: bool,
 	callbacks: server::FrameCallbacks,
 	lock_epoch: Option<u64>,
 	started: Instant,
-}
-
-struct ReadyFlip {
-	fb: framebuffer::Handle,
-	pending: PendingFlip,
 }
 
 const BUFFER_COUNT: usize = 3;
@@ -213,16 +197,18 @@ fn flip_stalled(started: Instant, now: Instant) -> bool {
 }
 
 struct DisplayHead {
+	generation: u64,
 	sequence: presentation::Sequence,
 	refresh: smithay::wayland::presentation::Refresh,
 	capture: capture::Revisions,
 	asleep: bool,
 	power_failed: bool,
 	cursor: cursor::Cursor,
+	has_hw_cursor: bool,
+	next_flip_seq: u64,
 	pending: Option<PendingFlip>,
-	ready: Option<ReadyFlip>,
-	front: Option<prime::ScanoutBuffer>,
-	retired: Option<prime::ScanoutBuffer>,
+	queued: Option<PendingFlip>,
+	direct: prime::DirectBuffers,
 	output: Output,
 	color_props: atomic::ColorProps,
 	renderer: Scanout,
@@ -232,12 +218,23 @@ struct DisplayHead {
 }
 
 impl DisplayHead {
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "DisplayHead::enable wires per-output resources, commit thread handle, and generation"
+	)]
 	fn enable(
 		card: &Card,
+		commit: &thread::CommitHandle,
+		resources: &drm::control::ResourceHandles,
+		claimed: &mut std::collections::HashSet<drm_plane::Handle>,
+		generation: u64,
 		output: Output,
 		app: &mut crate::outputs::Scene,
 		locked: bool,
 	) -> Result<Self> {
+		let atomic = card.atomic_output(resources, output.crtc, output.connector, claimed)?;
+		let has_hw_cursor = atomic.has_cursor_plane();
+		commit.register_output(output.crtc, generation, atomic)?;
 		let (w, h) = output.mode.size();
 		let size = (u32::from(w), u32::from(h));
 		app.scale = output.scale;
@@ -273,7 +270,7 @@ impl DisplayHead {
 		);
 		let mut color_props = atomic::ColorProps::new(card, output.connector);
 		let mut backend =
-			atomic::DrmColorBackend::with_props(card, output.connector, &mut color_props);
+			atomic::DrmColorBackend::with_props(card, commit, output.connector, &mut color_props);
 		if let Err(err) = app
 			.color
 			.commit_kms_state(output.name.clone(), 0x3432_5258, &mut backend)
@@ -314,17 +311,19 @@ impl DisplayHead {
 			None,
 			true,
 		)?;
-		let head = Self {
+		let mut head = Self {
+			generation,
 			sequence: Default::default(),
 			refresh: presentation::refresh(output.mode),
 			capture: Default::default(),
 			asleep: false,
 			power_failed: false,
 			cursor: cursor::Cursor::new(),
+			has_hw_cursor,
+			next_flip_seq: 1,
 			pending: None,
-			ready: None,
-			front: None,
-			retired: None,
+			queued: None,
+			direct: prime::DirectBuffers::default(),
 			output,
 			color_props,
 			renderer,
@@ -332,35 +331,30 @@ impl DisplayHead {
 			targets,
 			back: 1,
 		};
-		head.restore(card)?;
+		head.restore(commit)?;
 		app.invalidate();
 		eprintln!("KMS active {w}x{h} at {} Hz", head.output.mode.vrefresh());
 		Ok(head)
 	}
 
-	fn restore(&self, card: &Card) -> Result<()> {
-		card.set_crtc(
-			self.output.crtc,
-			Some(self.front.as_ref().map_or(
-				self.buffers[(self.back + BUFFER_COUNT - 1) % BUFFER_COUNT].1,
-				|front| front.fb,
-			)),
-			(0, 0),
-			&[self.output.connector],
-			Some(self.output.mode),
-		)?;
+	fn restore(&mut self, commit: &thread::CommitHandle) -> Result<()> {
+		let (w, h) = self.output.mode.size();
+		let fb = self
+			.direct
+			.active_fb()
+			.unwrap_or(self.buffers[(self.back + BUFFER_COUNT - 1) % BUFFER_COUNT].1);
+		let rect = plane::PlaneRect::full(fb, (u32::from(w), u32::from(h)));
+		commit.enable_output(self.output.crtc, self.output.mode, rect)?;
 		Ok(())
 	}
 
-	fn disable(mut self, card: &Card) -> Result<()> {
-		self.ready = None;
-		self.cursor.disable(card, self.output.crtc)?;
+	fn disable(mut self, card: &Card, commit: &thread::CommitHandle) -> Result<()> {
+		self.queued = None;
+		commit.clear_cursor(self.output.crtc);
+		commit.disable_output(self.output.crtc)?;
+		self.cursor.disable(card)?;
 		self.color_props.destroy_previous_blob(card);
-		card.set_crtc(self.output.crtc, None, (0, 0), &[], None)?;
-		self.retire(card)?;
-		if let Some(front) = self.front.take() {
-			card.destroy_framebuffer(front.fb)?;
-		}
+		self.direct.clear_all(card)?;
 		for (buffer, fb) in self.buffers {
 			card.destroy_framebuffer(fb)?;
 			card.destroy_dumb_buffer(buffer)?;
@@ -369,7 +363,13 @@ impl DisplayHead {
 	}
 }
 
-fn enable(card: &Card, outputs: Vec<Output>, app: &mut server::App) -> Result<Vec<DisplayHead>> {
+fn enable(
+	card: &Card,
+	commit: &thread::CommitHandle,
+	next_generation: &mut u64,
+	outputs: Vec<Output>,
+	app: &mut server::App,
+) -> Result<Vec<DisplayHead>> {
 	let mut modes = Vec::new();
 	for output in &outputs {
 		let (w, h) = output.mode.size();
@@ -387,11 +387,38 @@ fn enable(card: &Card, outputs: Vec<Output>, app: &mut server::App) -> Result<Ve
 		eprintln!("KMS waiting for display");
 	}
 	let locked = app.is_locked();
-	outputs
-		.into_iter()
-		.zip(&mut app.scenes)
-		.map(|(output, scene)| DisplayHead::enable(card, output, scene, locked))
-		.collect()
+	let resources = card.resource_handles()?;
+	let mut claimed = std::collections::HashSet::new();
+	let mut heads = Vec::with_capacity(outputs.len());
+	for (output, scene) in outputs.into_iter().zip(&mut app.scenes) {
+		let generation = *next_generation;
+		*next_generation = next_generation.wrapping_add(1);
+		if *next_generation == 0 {
+			*next_generation = 1;
+		}
+		match DisplayHead::enable(
+			card,
+			commit,
+			&resources,
+			&mut claimed,
+			generation,
+			output,
+			scene,
+			locked,
+		) {
+			Ok(head) => heads.push(head),
+			Err(err) => {
+				for head in heads {
+					let name = head.output.name.clone();
+					if let Err(disable_err) = head.disable(card, commit) {
+						eprintln!("KMS failed to unwind head {name}: {disable_err}");
+					}
+				}
+				return Err(err);
+			}
+		}
+	}
+	Ok(heads)
 }
 
 pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -> Result<()> {
@@ -417,6 +444,11 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		path
 	};
 	let card = Card(session.open(path, rustix::fs::OFlags::RDWR)?);
+	drm::Device::set_client_capability(&card, ClientCapability::Atomic, true)
+		.map_err(|err| format!("DRM atomic modesetting is required: {err}"))?;
+	// Expose cursor planes on virtualized KMS drivers (virtio_gpu, qxl, vmwgfx).
+	let _ = drm::Device::set_client_capability(&card, ClientCapability::CursorPlaneHotspot, true);
+	let commit = thread::CommitHandle::spawn(&card)?;
 	let mut active = true;
 	let dpms = power::delay()?;
 	let monitor = udev::MonitorBuilder::new()?
@@ -435,6 +467,18 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 	let mut feed = crate::ipc::Feed::bind(listener.socket_name().ok_or("missing socket")?)?;
 	let effects = std::sync::Arc::new(std::sync::atomic::AtomicU8::default());
 	let mut preferences = crate::preferences::start(app.reduced_motion.clone(), effects.clone());
+	let mut xwayland = if std::env::var_os("RCOMP_NO_XWAYLAND").is_some_and(|v| v == "1") {
+		None
+	} else {
+		let dh = app.dh.clone();
+		match crate::xwayland::Runtime::start(&dh, &mut app) {
+			Ok(rt) => Some(rt),
+			Err(error) => {
+				eprintln!("XWayland unavailable: {error}");
+				None
+			}
+		}
+	};
 	smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<server::App>(&app.dh);
 	smithay::wayland::viewporter::ViewporterState::new::<server::App>(&app.dh);
 	crate::material::init(&app.dh);
@@ -449,7 +493,14 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 	app.image_capture.set_dmabuf_device(dmabuf_device);
 	app.dmabuf
 		.create_global_with_default_feedback::<server::App>(&app.dh, &feedback);
-	let mut heads = enable(&card, card.outputs()?, &mut app)?;
+	let mut next_generation: u64 = 1;
+	let mut heads = enable(
+		&card,
+		&commit,
+		&mut next_generation,
+		card.outputs()?,
+		&mut app,
+	)?;
 	let mut size = app.output_size();
 	println!(
 		"WAYLAND_DISPLAY={}",
@@ -466,7 +517,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 	let mut previous_slide = 0.;
 	let mut animation = crate::pointer_image::Animation::default();
 	loop {
-		if start_shell && active && !heads.is_empty() {
+		let x11_ready = app.shortcuts.x11_display().is_some();
+		let x11_failed = xwayland.is_none()
+			|| (!app.xwayland.wm_ready() && start.elapsed() > Duration::from_secs(2));
+		if start_shell && active && !heads.is_empty() && (x11_ready || x11_failed) {
 			app.start_rshell();
 			start_shell = false;
 		}
@@ -475,8 +529,9 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		} else {
 			PollFlags::empty()
 		};
+		let wake_fd = commit.wake_fd();
 		let fds = [
-			PollFd::new(&card, device_events),
+			PollFd::new(&wake_fd, device_events),
 			PollFd::new(&listener, PollFlags::IN),
 			PollFd::new(&display, PollFlags::IN),
 			PollFd::new(&input, device_events),
@@ -485,6 +540,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			preferences.as_ref().map_or_else(
 				|| PollFd::new(&listener, PollFlags::empty()),
 				|stream| PollFd::new(stream, PollFlags::IN),
+			),
+			xwayland.as_ref().map_or_else(
+				|| PollFd::new(&listener, PollFlags::empty()),
+				|rt| PollFd::new(rt, PollFlags::IN),
 			),
 		];
 		let awake = active
@@ -503,25 +562,27 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		} else {
 			None
 		};
+		let x11_wait = if start_shell && !x11_ready && !x11_failed {
+			Some(Duration::from_secs(2).saturating_sub(start.elapsed()))
+		} else {
+			None
+		};
 		let idle_wait = app
 			.idle
 			.timeout(now)
 			.into_iter()
 			.chain(power_wait)
+			.chain(x11_wait)
 			.min()
 			.map(|wait| rustix::event::Timespec {
 				tv_sec: wait.as_secs() as i64,
 				tv_nsec: wait.subsec_nanos().into(),
 			});
-		let timeout = match (animation_wait, idle_wait) {
-			(Some(a), Some(b)) => Some(if (a.tv_sec, a.tv_nsec) <= (b.tv_sec, b.tv_nsec) {
-				a
-			} else {
-				b
-			}),
-			(a, b) => a.or(b),
-		};
-		let (mut ready, incoming) = match feed.wait(&fds, timeout.as_ref()) {
+		let timeout = [animation_wait, idle_wait]
+			.into_iter()
+			.flatten()
+			.min_by_key(|t| (t.tv_sec, t.tv_nsec));
+		let (ready, incoming) = match feed.wait(&fds, timeout.as_ref()) {
 			Err(rustix::io::Errno::INTR) => continue,
 			Err(e) => return Err(e.into()),
 			Ok(incoming) => incoming,
@@ -549,6 +610,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				match change {
 					SessionEvent::PauseSession if active => {
 						active = false;
+						commit.set_active(false)?;
 						app.cancel_drag();
 						app.swipe.cancel();
 						input.suspend();
@@ -583,83 +645,175 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			let next = card.outputs()?;
 			let replace = heads.iter().map(|h| &h.output).ne(next.iter());
 			if replace || resumed {
-				let mut drain = false;
 				for (index, head) in heads.iter_mut().enumerate() {
 					if !replace {
-						head.restore(&card)?;
+						commit.reset_output(head.output.crtc)?;
+						if app.scenes[index].enabled {
+							head.restore(&commit)?;
+						}
 						head.asleep = !app.scenes[index].enabled;
 						head.power_failed = false;
 						head.cursor.invalidate();
-						head.retire(&card)?;
 					}
 					if let Some(flip_data) = head.pending.take() {
 						flip_data
 							.callbacks
 							.complete(start.elapsed().as_millis() as u32);
-						drain = true;
+					}
+					if let Some(flip_data) = head.queued.take() {
+						flip_data
+							.callbacks
+							.complete(start.elapsed().as_millis() as u32);
 					}
 				}
 				if replace {
 					for head in heads.drain(..) {
-						head.disable(&card)?;
+						head.disable(&card, &commit)?;
 					}
-					heads = enable(&card, next, &mut app)?;
+					heads = enable(&card, &commit, &mut next_generation, next, &mut app)?;
 					size = app.output_size();
 					feed.mark_dirty();
 				}
-				if drain {
-					let mut card_fd = [PollFd::new(&card, PollFlags::IN)];
-					poll(&mut card_fd, Some(&rustix::event::Timespec::default()))?;
-					ready[0] = card_fd[0].revents();
-				}
+			}
+			if resumed {
+				commit.set_active(true)?;
 			}
 		}
 		if ready[0].intersects(PollFlags::ERR | PollFlags::HUP) {
+			for event in commit.drain_events() {
+				if let thread::KmsEvent::DeviceLost(msg) = event {
+					return Err(msg.into());
+				}
+			}
 			return Err("DRM device lost".into());
 		}
 		if active && ready[0].contains(PollFlags::IN) {
-			for event in card.receive_events()? {
-				if let Event::PageFlip(flip) = event
-					&& let Some((index, head)) = heads
-						.iter_mut()
-						.enumerate()
-						.find(|(_, h)| h.output.crtc == flip.crtc)
-					&& let Some(flip_data) = head.pending.take()
-				{
-					head.retire(&card)?;
-					head.capture.presented(&flip_data);
-					flip_data.feedback.complete(
-						&app.scenes[index],
-						monotonic.then_some(flip.duration),
-						head.sequence.advance(flip.frame),
-						head.refresh,
-						head.front.is_some(),
-					);
-					flip_data
-						.callbacks
-						.complete(start.elapsed().as_millis() as u32);
-					app.lock.mark_presented(index, flip_data.lock_epoch);
-					app.lock.confirm_if_ready();
-					let tones = head.renderer.drain_tone_samples();
-					if !tones.is_empty() {
-						app.light.publish_tones(tones, Instant::now());
-					}
-					if stats {
-						eprintln!("KMS flip complete sequence={}", flip.frame);
-					}
-					if let Some(mut next) = head.ready.take() {
-						match head.flip_ready(&card, next.fb) {
-							Ok(()) => {
-								next.pending.started = Instant::now();
-								head.pending = Some(next.pending);
+			for event in commit.drain_events() {
+				match event {
+					thread::KmsEvent::DeviceLost(msg) => return Err(msg.into()),
+					thread::KmsEvent::Flipped {
+						crtc,
+						generation,
+						seq,
+						cursor_seq,
+						frame,
+						duration,
+					} => {
+						if let Some((index, head)) = heads
+							.iter_mut()
+							.enumerate()
+							.find(|(_, h)| h.output.crtc == crtc && h.generation == generation)
+						{
+							head.direct.on_flip_complete(&card, seq)?;
+							if let Some(cs) = cursor_seq
+								&& head.cursor.mark_committed(cs)
+							{
+								head.capture.pointer_moved();
+							}
+							let matched_flip =
+								match (head.pending.as_ref(), head.queued.as_ref(), seq) {
+									(Some(p), _, Some(s)) if p.seq == s => head.pending.take(),
+									(_, Some(q), Some(s)) if q.seq == s => {
+										if let Some(stale) = head.pending.take() {
+											stale
+												.callbacks
+												.complete(start.elapsed().as_millis() as u32);
+										}
+										head.queued.take()
+									}
+									_ => None,
+								};
+							if let Some(flip_data) = matched_flip {
+								head.capture.presented(&flip_data);
+								flip_data.feedback.complete(
+									&app.scenes[index],
+									monotonic.then_some(duration),
+									head.sequence.advance(frame),
+									head.refresh,
+									head.direct.has_on_screen(),
+								);
+								flip_data
+									.callbacks
+									.complete(start.elapsed().as_millis() as u32);
+								app.lock.mark_presented(index, flip_data.lock_epoch);
+								app.lock.confirm_if_ready();
+								let tones = head.renderer.drain_tone_samples();
+								if !tones.is_empty() {
+									app.light.publish_tones(tones, Instant::now());
+								}
 								if stats {
-									eprintln!("KMS triple-buffer flip promoted");
+									eprintln!("KMS flip complete sequence={frame}");
+								}
+								if let Some(mut next) = head.queued.take() {
+									next.started = Instant::now();
+									head.pending = Some(next);
+									if stats {
+										eprintln!("KMS triple-buffer flip promoted");
+									}
 								}
 							}
-							Err(error) => {
-								eprintln!("KMS ready flip failed on {}: {error}", head.output.name);
-								app.scenes[index].invalidate();
+						}
+					}
+					thread::KmsEvent::CursorCommitted {
+						crtc,
+						generation,
+						cursor_seq,
+					} => {
+						if let Some(head) = heads
+							.iter_mut()
+							.find(|h| h.output.crtc == crtc && h.generation == generation)
+							&& head.cursor.mark_committed(cursor_seq)
+						{
+							head.capture.pointer_moved();
+						}
+					}
+					thread::KmsEvent::CursorFailed {
+						crtc,
+						generation,
+						cursor_seq,
+						error,
+					} => {
+						if let Some((index, head)) = heads
+							.iter_mut()
+							.enumerate()
+							.find(|(_, h)| h.output.crtc == crtc && h.generation == generation)
+						{
+							head.cursor
+								.mark_failed(&card, &head.output.name, cursor_seq, &error);
+							app.scenes[index].invalidate();
+						}
+					}
+					thread::KmsEvent::PrimaryFailed {
+						crtc,
+						generation,
+						seq,
+						error,
+					} => {
+						if let Some((index, head)) = heads
+							.iter_mut()
+							.enumerate()
+							.find(|(_, h)| h.output.crtc == crtc && h.generation == generation)
+						{
+							eprintln!("KMS primary flip failed on {}: {error}", head.output.name);
+							head.direct.on_primary_failed(&card, seq)?;
+							if head.pending.as_ref().is_some_and(|p| p.seq == seq) {
+								if let Some(flip_data) = head.pending.take() {
+									flip_data
+										.callbacks
+										.complete(start.elapsed().as_millis() as u32);
+								}
+								if let Some(mut next) = head.queued.take() {
+									next.started = Instant::now();
+									head.pending = Some(next);
+								}
+							} else if head.queued.as_ref().is_some_and(|q| q.seq == seq)
+								&& let Some(flip_data) = head.queued.take()
+							{
+								flip_data
+									.callbacks
+									.complete(start.elapsed().as_millis() as u32);
 							}
+							app.scenes[index].invalidate();
 						}
 					}
 				}
@@ -678,12 +832,12 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				let Some(flip_data) = head.pending.take() else {
 					continue;
 				};
-				if let Some(dropped) = head.ready.take() {
+				if let Some(dropped) = head.queued.take() {
 					dropped
-						.pending
 						.callbacks
 						.complete(start.elapsed().as_millis() as u32);
 				}
+				commit.clear_in_flight(head.output.crtc);
 				eprintln!(
 					"KMS page flip stalled on {} after {} ms; releasing pending state",
 					head.output.name,
@@ -706,6 +860,17 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		if display.dispatch_clients(&mut app)? > 0 {
 			app.prune_window_children(None);
 		}
+		if ready[7].contains(PollFlags::IN)
+			&& let Some(rt) = xwayland.as_mut()
+		{
+			if let Err(error) = rt.dispatch(&mut app) {
+				eprintln!("XWayland dispatch failed: {error}");
+				app.teardown_xwayland();
+				xwayland = None;
+			} else {
+				feed.mark_dirty();
+			}
+		}
 		crate::color::protocol::flush_pending_info(&mut app.pending_color_info);
 		if ready[2].contains(PollFlags::IN) {
 			feed.mark_dirty();
@@ -724,7 +889,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				if head.asleep == sleep || head.pending.is_some() || head.power_failed {
 					continue;
 				}
-				if let Err(error) = head.set_sleep(&card, sleep) {
+				if let Err(error) = head.set_sleep(&commit, sleep) {
 					eprintln!("KMS DPMS request failed: {error}");
 					if sleep {
 						if scene.enabled {
@@ -733,7 +898,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 							head.asleep = true;
 						}
 					} else {
-						head.restore(&card)?;
+						head.restore(&commit)?;
 						head.asleep = false;
 					}
 				}
@@ -782,14 +947,15 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			);
 			for (head, scene) in heads.iter_mut().zip(&app.scenes) {
 				if scene.enabled
-					&& !head.asleep && head.cursor.update(
+					&& !head.asleep && let Some((seq, update)) = head.cursor.stage(
 					&card,
 					&head.output,
+					head.has_hw_cursor,
 					scene,
 					&pointer,
 					stats,
 				) {
-					head.capture.pointer_moved();
+					commit.submit_cursor(head.output.crtc, seq, update);
 				}
 			}
 		}
@@ -839,6 +1005,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					);
 					let mut backend = atomic::DrmColorBackend::with_props(
 						&card,
+						&commit,
 						head.output.connector,
 						&mut head.color_props,
 					);
@@ -877,8 +1044,8 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				}
 				let scene = &mut app.scenes[i];
 				let needs_frame = scene.dirty || scene.rim_dirty || head.cursor.dirty;
-				let can_submit = head.pending.is_none();
-				let can_prepare = head.pending.is_some() && head.ready.is_none() && !locked;
+				let can_submit = head.pending.is_none() && head.queued.is_none();
+				let can_prepare = head.pending.is_some() && head.queued.is_none() && !locked;
 				if needs_frame && (can_submit || can_prepare) {
 					let rim_only = !scene.dirty && scene.rim_dirty;
 					if !locked && slide != 0. {
@@ -901,26 +1068,18 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						px - f64::from(origin.x),
 						py - f64::from(origin.y),
 					)));
-					let prepared_fb = if can_submit {
-						head.submit(
-							&card,
-							scene,
-							&mut app.parked,
-							&app.window_children,
-							lock_view,
-							!locked && slide != 0.,
-						)?;
-						None
-					} else {
-						head.prepare_next(
-							&card,
-							scene,
-							&mut app.parked,
-							&app.window_children,
-							lock_view,
-							!locked && slide != 0.,
-						)?
-					};
+					let seq = head.next_flip_seq;
+					head.next_flip_seq = head.next_flip_seq.wrapping_add(1);
+					let prime::SubmitResult::Submitted = head.submit(
+						&card,
+						&commit,
+						seq,
+						scene,
+						&mut app.parked,
+						&app.window_children,
+						lock_view,
+						!locked && slide != 0.,
+					)?;
 					let tones = head.renderer.drain_tone_samples();
 					if !tones.is_empty() {
 						app.light.publish_tones(tones, Instant::now());
@@ -936,6 +1095,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						callbacks.complete(start.elapsed().as_millis() as u32);
 					}
 					let flip_state = PendingFlip {
+						seq,
 						feedback: presentation::Feedback::submitted(
 							scene,
 							lock_view,
@@ -947,13 +1107,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						lock_epoch: app.lock.pending_epoch(),
 						started: Instant::now(),
 					};
-					if can_submit {
+					if head.pending.is_none() {
 						head.pending = Some(flip_state);
-					} else if let Some(fb) = prepared_fb {
-						head.ready = Some(ReadyFlip {
-							fb,
-							pending: flip_state,
-						});
+					} else {
+						head.queued = Some(flip_state);
 					}
 					scene.dirty = false;
 					scene.rim_dirty = false;

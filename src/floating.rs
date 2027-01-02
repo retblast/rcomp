@@ -10,7 +10,7 @@ use smithay::{
 };
 use smithay::{
 	reexports::{
-		wayland_protocols::xdg::shell::server::xdg_toplevel::{ResizeEdge as Edge, State},
+		wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge as Edge,
 		wayland_server::protocol::wl_seat::WlSeat,
 	},
 	utils::Serial,
@@ -437,22 +437,41 @@ impl App {
 			edge,
 		});
 	}
-	fn resizing(&self, surface: &WlSurface, active: bool) {
-		if let Some(top) = self
-			.xdg_shell_state
-			.toplevel_surfaces()
-			.iter()
-			.find(|t| t.wl_surface() == surface)
-		{
-			top.with_pending_state(|s| {
-				if active {
-					s.states.set(State::Resizing);
-				} else {
-					s.states.unset(State::Resizing);
-				}
-			});
-			top.send_pending_configure();
+	pub(crate) fn begin_x11_drag(&mut self, surface: &WlSurface, button: u32, edge: Edge) {
+		let button = match button {
+			1 => 272,
+			2 => 274,
+			3 => 273,
+			8 => 275,
+			9 => 276,
+			_ => return,
+		};
+		if !self.standalone || self.floating.drag.is_some() {
+			return;
 		}
+		let rect = {
+			let scene = &self.scenes[self.scene_index(surface)];
+			if !scene.floating {
+				return;
+			}
+			let Some((_, rect)) = scene.tiles.iter().find(|(s, _)| s == surface) else {
+				return;
+			};
+			*rect
+		};
+		let start = self.pointer_position();
+		self.begin_drag(Drag {
+			split: None,
+			surface: surface.clone(),
+			rect,
+			button,
+			start,
+			client: true,
+			edge,
+		});
+	}
+	fn resizing(&self, surface: &WlSurface, active: bool) {
+		self.set_window_resizing(surface, active);
 	}
 	fn begin_drag(&mut self, mut drag: Drag) {
 		let work = self.scenes[self.scene_index(&drag.surface)].work_area();
@@ -591,7 +610,10 @@ impl App {
 			drag.start.0 += f64::from(target - origin + b.x - a.x);
 			drag.start.1 += f64::from(b.y - a.y);
 		}
-		self.navigate(crate::workspace::Navigation::Move(to as i32 - from as i32));
+		self.navigate(
+			crate::workspace::Navigation::Move(to as i32 - from as i32),
+			true,
+		);
 	}
 	pub fn float_motion(&mut self, position: (f64, f64)) -> bool {
 		let Some(drag) = &self.floating.drag else {

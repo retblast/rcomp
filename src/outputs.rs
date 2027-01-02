@@ -12,6 +12,12 @@ use smithay::{
 pub struct Scene {
 	pub color: crate::color::SceneColor,
 	pub fullscreen: bool,
+	/// Set while the mapped toplevel is gamescope (app_id "gamescope"), so the
+	/// KMS backend can try direct scanout of its content layer.
+	pub gamescope: bool,
+	/// Cached flag indicating a gamescope child subsurface opaquely covers the
+	/// whole output with no backdrop/glass regions.
+	pub gamescope_covers_output: bool,
 	pub panels: Vec<crate::layers::Panel>,
 	/// Staged popups of toplevel windows on this output.
 	pub popups: Vec<crate::layers::popups::Frame>,
@@ -32,6 +38,7 @@ pub struct Scene {
 	pub changed_tiles: Vec<WlSurface>,
 	pub changed_panels: Vec<WlSurface>,
 	pub pending_damage: Vec<(WlSurface, Vec<crate::damage::Rect>)>,
+	pub x11_overlays: Vec<crate::xwayland::X11Overlay>,
 }
 impl Scene {
 	pub fn new(dh: &DisplayHandle, name: &str) -> Self {
@@ -53,6 +60,8 @@ impl Scene {
 			panels: Vec::new(),
 			popups: Vec::new(),
 			fullscreen: false,
+			gamescope: false,
+			gamescope_covers_output: false,
 			scale: Scale::ONE,
 			size: (800, 600),
 			floating: false,
@@ -67,6 +76,7 @@ impl Scene {
 			changed_tiles: Vec::new(),
 			changed_panels: Vec::new(),
 			pending_damage: Vec::new(),
+			x11_overlays: Vec::new(),
 		}
 	}
 	pub fn configure(&mut self, mode: Mode, scale: Scale, x: i32) {
@@ -224,6 +234,9 @@ impl Scene {
 		if let Some(surface) = &self.mapped {
 			callbacks.collect(surface);
 		}
+		for overlay in &self.x11_overlays {
+			callbacks.collect(&overlay.surface);
+		}
 		callbacks
 	}
 }
@@ -299,6 +312,7 @@ impl App {
 			self.dh.remove_global::<App>(removed.global);
 		}
 		self.restore_windows();
+		self.sync_override_redirect_to_scenes();
 		self.configure_windows();
 		self.resize_lock_surfaces();
 		self.refresh_pointer();
@@ -323,6 +337,7 @@ pub struct Parked {
 	pub surface: WlSurface,
 	pub direct: Option<std::rc::Rc<crate::direct::Frame>>,
 	pub frame: Option<(u32, u32, Vec<u8>)>,
+	pub gamescope: bool,
 }
 impl Scene {
 	pub fn park(&mut self, workspace: crate::workspace::Id) -> Option<Parked> {
@@ -333,6 +348,7 @@ impl Scene {
 			surface,
 			direct: self.direct.take(),
 			frame: self.frame.take(),
+			gamescope: std::mem::take(&mut self.gamescope),
 		})
 	}
 }
@@ -398,6 +414,8 @@ impl Scene {
 		self.mapped = Some(window.surface);
 		self.frame = window.frame;
 		self.direct = window.direct;
+		self.gamescope = window.gamescope;
+		self.gamescope_covers_output = false;
 		self.invalidate();
 	}
 }

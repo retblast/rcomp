@@ -1,15 +1,17 @@
 //! Transactional DRM atomic color-property commits (`max bpc`, `Colorspace`,
 //! `HDR_OUTPUT_METADATA`).
 
-use super::Card;
+use super::{
+	Card,
+	thread::{CommitHandle, RawColorOp},
+};
 use crate::color::{
 	KmsColorState, KmsPlaneCaps,
 	link::{ConnectorColorspace, KmsBackend, LinkError},
 };
 use drm::{
-	ClientCapability,
 	buffer::DrmFourcc,
-	control::{AtomicCommitFlags, Device, atomic::AtomicModeReq, connector, crtc, property},
+	control::{AtomicCommitFlags, Device, connector, crtc, property},
 };
 
 /// Known Linux DRM kernel driver families for color capability policy.
@@ -60,8 +62,8 @@ pub(super) fn probe_plane_caps(
 				b"max bpc" => {
 					caps.has_max_bpc_prop = true;
 					if let property::ValueType::UnsignedRange(min, max) = info.value_type() {
-						caps.min_bpc = (min as u8).max(6);
-						caps.max_bpc = (max as u8).max(8);
+						caps.min_bpc = u8::try_from(min).unwrap_or(u8::MAX).max(6);
+						caps.max_bpc = u8::try_from(max).unwrap_or(u8::MAX).max(8);
 					}
 				}
 				b"Colorspace" => {
@@ -98,13 +100,31 @@ pub(super) fn probe_plane_caps(
 		caps.supports_hw_csc = has_ctm;
 		caps.supports_hw_lut = has_lut;
 	}
-	if let Ok(planes) = card.plane_handles() {
+	if let Some(crtc_handle) = crtc
+		&& let Ok(res) = card.resource_handles()
+		&& let Ok(planes) = card.plane_handles()
+	{
 		caps.supports_10bit_buffer = planes.iter().any(|&plane| {
-			card.get_plane(plane).is_ok_and(|info| {
-				info.formats().iter().any(|&fmt| {
+			let Ok(info) = card.get_plane(plane) else {
+				return false;
+			};
+			if !res
+				.filter_crtcs(info.possible_crtcs())
+				.contains(&crtc_handle)
+			{
+				return false;
+			}
+			let is_primary = card.get_properties(plane).is_ok_and(|props| {
+				props.iter().any(|(&prop, &value)| {
+					card.get_property(prop)
+						.is_ok_and(|p| p.name().to_bytes() == b"type")
+						&& value == drm::control::PlaneType::Primary as u64
+				})
+			});
+			is_primary
+				&& info.formats().iter().any(|&fmt| {
 					fmt == DrmFourcc::Xrgb2101010 as u32 || fmt == DrmFourcc::Argb2101010 as u32
 				})
-			})
 		});
 	}
 	// i915/xe, amdgpu, and recent nvidia-drm perform hardware pipe dithering when
@@ -118,7 +138,6 @@ pub(super) struct ColorProps {
 	max_bpc_prop: Option<property::Handle>,
 	colorspace_prop: Option<(property::Handle, Option<u64>, Option<u64>)>,
 	hdr_metadata_prop: Option<property::Handle>,
-	atomic_enabled: bool,
 	previous_blob: Option<u64>,
 }
 
@@ -132,8 +151,6 @@ impl ColorProps {
 	}
 
 	pub(super) fn new(card: &Card, connector: connector::Handle) -> Self {
-		let atomic_enabled =
-			drm::Device::set_client_capability(card, ClientCapability::Atomic, true).is_ok();
 		let mut max_bpc_prop = None;
 		let mut colorspace_prop = None;
 		let mut hdr_metadata_prop = None;
@@ -167,7 +184,6 @@ impl ColorProps {
 			max_bpc_prop,
 			colorspace_prop,
 			hdr_metadata_prop,
-			atomic_enabled,
 			previous_blob: None,
 		}
 	}
@@ -176,6 +192,7 @@ impl ColorProps {
 /// Resolves connector color properties and executes atomic `TEST_ONLY` + commit.
 pub(super) struct DrmColorBackend<'a> {
 	card: &'a Card,
+	commit: &'a CommitHandle,
 	connector: connector::Handle,
 	props: &'a mut ColorProps,
 }
@@ -183,38 +200,46 @@ pub(super) struct DrmColorBackend<'a> {
 impl<'a> DrmColorBackend<'a> {
 	pub(super) fn with_props(
 		card: &'a Card,
+		commit: &'a CommitHandle,
 		connector: connector::Handle,
 		props: &'a mut ColorProps,
 	) -> Self {
 		Self {
 			card,
+			commit,
 			connector,
 			props,
 		}
 	}
 
-	fn build_request(&self, state: &KmsColorState, blob_id: u64) -> AtomicModeReq {
-		let mut req = AtomicModeReq::new();
-		if let Some(prop) = self.props.max_bpc_prop {
-			req.add_property(
-				self.connector,
-				prop,
-				property::Value::UnsignedRange(u64::from(state.max_bpc)),
-			);
+	fn build_commit_op(
+		&self,
+		flags: AtomicCommitFlags,
+		state: &KmsColorState,
+		blob_id: u64,
+	) -> RawColorOp {
+		let max_bpc = self
+			.props
+			.max_bpc_prop
+			.map(|prop| (prop, u64::from(state.max_bpc)));
+		let colorspace = self
+			.props
+			.colorspace_prop
+			.and_then(|(prop, default_val, bt2020_val)| {
+				let value = match state.colorspace {
+					ConnectorColorspace::Bt2020Rgb => bt2020_val,
+					ConnectorColorspace::Default => default_val,
+				};
+				value.map(|v| (prop, v))
+			});
+		let hdr_metadata = self.props.hdr_metadata_prop.map(|prop| (prop, blob_id));
+		RawColorOp::Commit {
+			flags,
+			connector: self.connector,
+			max_bpc,
+			colorspace,
+			hdr_metadata,
 		}
-		if let Some((prop, default_val, bt2020_val)) = self.props.colorspace_prop {
-			let value = match state.colorspace {
-				ConnectorColorspace::Bt2020Rgb => bt2020_val.or(default_val),
-				ConnectorColorspace::Default => default_val,
-			};
-			if let Some(v) = value {
-				req.add_property(self.connector, prop, property::Value::Unknown(v));
-			}
-		}
-		if let Some(prop) = self.props.hdr_metadata_prop {
-			req.add_property(self.connector, prop, property::Value::Blob(blob_id));
-		}
-		req
 	}
 
 	fn create_blob(&self, state: &KmsColorState) -> Result<Option<u64>, LinkError> {
@@ -246,20 +271,15 @@ impl<'a> DrmColorBackend<'a> {
 
 impl KmsBackend for DrmColorBackend<'_> {
 	fn test_atomic(&self, state: &KmsColorState) -> Result<(), LinkError> {
-		if !self.props.atomic_enabled {
-			return Ok(());
-		}
 		let blob = self.create_blob(state)?;
-		let req = self.build_request(state, blob.unwrap_or(0));
-		let res = self
-			.card
-			.atomic_commit(
-				AtomicCommitFlags::TEST_ONLY | AtomicCommitFlags::ALLOW_MODESET,
-				req,
-			)
-			.map_err(|e| LinkError {
-				message: format!("atomic color test failed: {e}"),
-			});
+		let op = self.build_commit_op(
+			AtomicCommitFlags::TEST_ONLY | AtomicCommitFlags::ALLOW_MODESET,
+			state,
+			blob.unwrap_or(0),
+		);
+		let res = self.commit.commit_color(op).map_err(|e| LinkError {
+			message: format!("atomic color test failed: {e}"),
+		});
 		if let Some(id) = blob {
 			self.destroy_blob(id);
 		}
@@ -269,59 +289,15 @@ impl KmsBackend for DrmColorBackend<'_> {
 	fn commit_atomic(&mut self, state: &KmsColorState) -> Result<(), LinkError> {
 		let blob = self.create_blob(state)?;
 		let blob_id = blob.unwrap_or(0);
-		if self.props.atomic_enabled {
-			let req = self.build_request(state, blob_id);
-			let res = self
-				.card
-				.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)
-				.map_err(|e| LinkError {
-					message: format!("atomic color commit failed: {e}"),
-				});
-			if res.is_err() {
-				if let Some(id) = blob {
-					self.destroy_blob(id);
-				}
-				return res;
+		let op = self.build_commit_op(AtomicCommitFlags::ALLOW_MODESET, state, blob_id);
+		let res = self.commit.commit_color(op).map_err(|e| LinkError {
+			message: format!("atomic color commit failed: {e}"),
+		});
+		if res.is_err() {
+			if let Some(id) = blob {
+				self.destroy_blob(id);
 			}
-		} else {
-			if let Some(prop) = self.props.max_bpc_prop
-				&& let Err(e) =
-					self.card
-						.set_property(self.connector, prop, u64::from(state.max_bpc))
-			{
-				if let Some(id) = blob {
-					self.destroy_blob(id);
-				}
-				return Err(LinkError {
-					message: format!("set max bpc failed: {e}"),
-				});
-			}
-			if let Some((prop, default_val, bt2020_val)) = self.props.colorspace_prop {
-				let value = match state.colorspace {
-					ConnectorColorspace::Bt2020Rgb => bt2020_val.or(default_val),
-					ConnectorColorspace::Default => default_val,
-				};
-				if let Some(v) = value
-					&& let Err(e) = self.card.set_property(self.connector, prop, v)
-				{
-					if let Some(id) = blob {
-						self.destroy_blob(id);
-					}
-					return Err(LinkError {
-						message: format!("set Colorspace failed: {e}"),
-					});
-				}
-			}
-			if let Some(prop) = self.props.hdr_metadata_prop
-				&& let Err(e) = self.card.set_property(self.connector, prop, blob_id)
-			{
-				if let Some(id) = blob {
-					self.destroy_blob(id);
-				}
-				return Err(LinkError {
-					message: format!("set HDR_OUTPUT_METADATA failed: {e}"),
-				});
-			}
+			return res;
 		}
 		if let Some(old) = self.props.previous_blob.replace(blob_id) {
 			self.destroy_blob(old);

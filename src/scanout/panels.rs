@@ -40,6 +40,8 @@ impl Cache {
 					})
 			}) || scene.popups.iter().any(|f| {
 				f.surface == *surface && f.frame.is_some() && f.revision == entry.revision
+			}) || scene.x11_overlays.iter().any(|o| {
+				o.surface == *surface && o.frame.is_some() && o.revision == entry.revision
 			}) || children
 				.iter()
 				.any(|(root, subs)| subs.iter().any(matches_child) && scene.contains(root));

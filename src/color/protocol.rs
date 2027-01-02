@@ -760,7 +760,7 @@ mod tests {
 	#[test]
 	fn test_color_protocol_get_information_emits_required_events_without_panic() -> crate::Result<()>
 	{
-		let (mut display, mut app, _listener) = crate::server::init(true)?;
+		let (mut display, mut app) = crate::server::init_without_socket(true, "color-test".into())?;
 		let (client_sock, server_sock) = UnixStream::pair()?;
 		app.connect_client(server_sock)?;
 

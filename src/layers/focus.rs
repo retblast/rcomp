@@ -91,6 +91,9 @@ impl App {
 				self.sync_focus();
 			}
 		} else {
+			if scene.x11_overlays.iter().any(|o| o.surface == surface) {
+				return;
+			}
 			// A popup click focuses the window that owns the popup.
 			let root = self.popup_root_of(&Self::input_root(&surface));
 			self.focus_window(Some(root));

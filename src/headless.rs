@@ -127,6 +127,18 @@ pub fn run(config: HeadlessConfig) -> Result<()> {
 	// Advertise the material manager like the KMS backend.
 	crate::material::init(&app.dh);
 	app.resize(config.width, config.height);
+	let mut xwayland = if std::env::var_os("RCOMP_NO_XWAYLAND").is_some_and(|v| v == "1") {
+		None
+	} else {
+		let dh = app.dh.clone();
+		match crate::xwayland::Runtime::start(&dh, &mut app) {
+			Ok(rt) => Some(rt),
+			Err(error) => {
+				eprintln!("XWayland unavailable: {error}");
+				None
+			}
+		}
+	};
 	install_signal_handlers();
 	eprintln!(
 		"headless {}x{} socket={socket} fake_seat={}",
@@ -144,6 +156,13 @@ pub fn run(config: HeadlessConfig) -> Result<()> {
 			app.connect_client(stream)?;
 		}
 		display.dispatch_clients(&mut app)?;
+		if let Some(rt) = xwayland.as_mut()
+			&& let Err(error) = rt.dispatch(&mut app)
+		{
+			eprintln!("XWayland dispatch failed: {error}");
+			app.teardown_xwayland();
+			xwayland = None;
+		}
 		crate::color::protocol::flush_pending_info(&mut app.pending_color_info);
 		let now = Instant::now();
 		if now >= next_frame {
@@ -158,6 +177,10 @@ pub fn run(config: HeadlessConfig) -> Result<()> {
 		let mut fds = [
 			PollFd::new(&listener, PollFlags::IN),
 			PollFd::new(&display, PollFlags::IN),
+			xwayland.as_ref().map_or_else(
+				|| PollFd::new(&listener, PollFlags::empty()),
+				|rt| PollFd::new(rt, PollFlags::IN),
+			),
 		];
 		let timeout = rustix::event::Timespec {
 			tv_sec: timeout.as_secs() as i64,

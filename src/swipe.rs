@@ -176,7 +176,7 @@ impl crate::server::App {
 			return;
 		}
 		if step != 0 {
-			self.navigate(crate::workspace::Navigation::Step(step));
+			self.navigate(crate::workspace::Navigation::Step(step), false);
 		}
 		// The new base is one workspace closer to the fingers after a commit.
 		// Rebase the preview to keep its physical position continuous.

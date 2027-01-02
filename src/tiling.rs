@@ -17,7 +17,9 @@ impl App {
 	// Check the first reset to the default region too.
 	pub fn refresh_window_input(&mut self, surface: &WlSurface) {
 		let custom = with_states(surface, |s| {
-			if s.role != Some(XDG_TOPLEVEL_ROLE) {
+			if s.role != Some(XDG_TOPLEVEL_ROLE)
+				&& s.role != Some(smithay::wayland::xwayland_shell::XWAYLAND_SHELL_ROLE)
+			{
 				return false;
 			}
 			let explicit = s
@@ -383,9 +385,29 @@ impl Scene {
 		children: &WindowChildren,
 	) -> Option<(WlSurface, (f64, f64))> {
 		self.panel_hit(x, y, true)
+			.or_else(|| self.x11_overlay_hit(x, y))
 			.or_else(|| self.window_popup_hit(x, y, children))
 			.or_else(|| self.window_hit(x, y, children))
 			.or_else(|| self.panel_hit(x, y, false))
+	}
+	fn x11_overlay_hit(&self, x: f64, y: f64) -> Option<(WlSurface, (f64, f64))> {
+		let location = self.output.current_location();
+		let output_x = f64::from(location.x);
+		let output_y = f64::from(location.y);
+		self.x11_overlays.iter().rev().find_map(|overlay| {
+			let local_x = x - output_x;
+			let local_y = y - output_y;
+			if !overlay.rect.contains(local_x, local_y) {
+				return None;
+			}
+			let origin = (
+				output_x + f64::from(overlay.rect.x),
+				output_y + f64::from(overlay.rect.y),
+			);
+			let point = ((x - origin.0).floor() as i32, (y - origin.1).floor() as i32);
+			crate::layers::popups::accepts(&overlay.surface, point)
+				.then(|| (overlay.surface.clone(), origin))
+		})
 	}
 	// The root input region does not constrain a child's input region.
 	fn child_hit(
@@ -477,11 +499,15 @@ impl App {
 			return;
 		}
 		let order: std::collections::HashMap<_, _> = self
-			.xdg_shell_state
-			.toplevel_surfaces()
-			.iter()
+			.window_surfaces()
+			.into_iter()
 			.enumerate()
-			.map(|(idx, t)| (t.wl_surface(), idx))
+			.map(|(idx, s)| (s, idx))
+			.collect();
+		let parents: Vec<_> = self
+			.window_surfaces()
+			.into_iter()
+			.filter_map(|surface| self.window_parent(&surface).map(|parent| (surface, parent)))
 			.collect();
 		let parked_frames: std::collections::HashMap<_, _> = self
 			.parked
@@ -537,10 +563,8 @@ impl App {
 					);
 				}
 				let mut stack = self.floating.ordered(&surfaces, available);
-				for top in self.xdg_shell_state.toplevel_surfaces() {
-					if let Some(parent) = top.parent() {
-						above_parent(&mut stack, top.wl_surface(), &parent);
-					}
+				for (surface, parent) in &parents {
+					above_parent(&mut stack, surface, parent);
 				}
 				stack
 			} else {
@@ -553,7 +577,7 @@ impl App {
 							&& self.focus.window.as_ref() != Some(s)
 					})
 					.collect();
-				let slots = if surfaces.len() == 1 && scene.has_panels() {
+				let slots = if surfaces.len() == 1 && (scene.has_panels() || scene.fullscreen) {
 					vec![Rect {
 						x: 0,
 						y: 0,
