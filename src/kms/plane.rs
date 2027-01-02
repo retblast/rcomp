@@ -28,6 +28,38 @@ pub(super) fn f64_to_fixed(value: f64) -> u64 {
 	(value.max(0.0) * 65536.0).round() as u64
 }
 
+/// DRM plane rotation bitmask for `ROTATE_0` (`linux/drm_mode.h`).
+pub(super) const ROTATE_0: u64 = 1;
+/// DRM plane rotation bitmask for `ROTATE_90`.
+const ROTATE_90: u64 = 2;
+/// DRM plane rotation bitmask for `ROTATE_180`.
+const ROTATE_180: u64 = 4;
+/// DRM plane rotation bitmask for `ROTATE_270`.
+const ROTATE_270: u64 = 8;
+/// DRM plane rotation bitmask for `REFLECT_X`.
+const REFLECT_X: u64 = 16;
+
+/// Map a `wl_output` transform to a DRM plane rotation bitmask.
+///
+/// `wl_output::Transform::Flipped` is a horizontal flip around the vertical
+/// axis, matching `DRM_MODE_REFLECT_X`.
+pub(super) const fn drm_rotation(
+	transform: smithay::reexports::wayland_server::protocol::wl_output::Transform,
+) -> Option<u64> {
+	use smithay::reexports::wayland_server::protocol::wl_output::Transform;
+	match transform {
+		Transform::Normal => Some(ROTATE_0),
+		Transform::_90 => Some(ROTATE_90),
+		Transform::_180 => Some(ROTATE_180),
+		Transform::_270 => Some(ROTATE_270),
+		Transform::Flipped => Some(REFLECT_X | ROTATE_0),
+		Transform::Flipped90 => Some(REFLECT_X | ROTATE_90),
+		Transform::Flipped180 => Some(REFLECT_X | ROTATE_180),
+		Transform::Flipped270 => Some(REFLECT_X | ROTATE_270),
+		_ => None,
+	}
+}
+
 /// Cached property handles for one plane.
 #[derive(Clone, Copy, Debug)]
 struct PlaneProps {
@@ -43,6 +75,7 @@ struct PlaneProps {
 	crtc_h: property::Handle,
 	hotspot_x: Option<property::Handle>,
 	hotspot_y: Option<property::Handle>,
+	rotation: Option<property::Handle>,
 }
 
 /// Cached property handles for the CRTC and connector of one output.
@@ -62,6 +95,8 @@ pub(super) struct PlaneRect {
 	pub src: (u64, u64, u64, u64),
 	/// Destination rectangle as (x, y, width, height) in output pixels.
 	pub crtc: (i32, i32, u32, u32),
+	/// DRM rotation bitmask for the plane.
+	pub rotation: u64,
 }
 
 impl PlaneRect {
@@ -71,6 +106,7 @@ impl PlaneRect {
 			fb,
 			src: (0, 0, to_fixed(size.0), to_fixed(size.1)),
 			crtc: (0, 0, size.0, size.1),
+			rotation: ROTATE_0,
 		}
 	}
 
@@ -84,6 +120,7 @@ impl PlaneRect {
 		origin: (i32, i32),
 		dst_size: (u32, u32),
 		output: (u32, u32),
+		rotation: u64,
 	) -> Option<Self> {
 		if !src.iter().all(|v| v.is_finite())
 			|| src[0] < 0.0
@@ -106,6 +143,13 @@ impl PlaneRect {
 		let x1 = (ox + i64::from(dst_size.0)).min(i64::from(output.0));
 		let y1 = (oy + i64::from(dst_size.1)).min(i64::from(output.1));
 		if x1 <= x0 || y1 <= y0 {
+			return None;
+		}
+		if rotation != ROTATE_0
+			&& (x0 != ox
+				|| y0 != oy || x1 != ox + i64::from(dst_size.0)
+				|| y1 != oy + i64::from(dst_size.1))
+		{
 			return None;
 		}
 		let visible_w = u32::try_from(x1 - x0).ok()?;
@@ -134,6 +178,7 @@ impl PlaneRect {
 				src_h,
 			),
 			crtc: (x0 as i32, y0 as i32, visible_w, visible_h),
+			rotation,
 		})
 	}
 
@@ -152,6 +197,7 @@ impl PlaneRect {
 				to_fixed(src.3),
 			),
 			crtc,
+			rotation: ROTATE_0,
 		}
 	}
 }
@@ -221,6 +267,7 @@ fn plane_props(card: &Card, handle: plane::Handle) -> std::io::Result<PlaneProps
 		crtc_h: require_property(card, handle, b"CRTC_H")?,
 		hotspot_x: property_by_name(card, handle, b"HOTSPOT_X")?,
 		hotspot_y: property_by_name(card, handle, b"HOTSPOT_Y")?,
+		rotation: property_by_name(card, handle, b"rotation")?,
 	})
 }
 
@@ -316,7 +363,7 @@ impl AtomicOutput {
 		handle: plane::Handle,
 		props: &PlaneProps,
 		rect: Option<&PlaneRect>,
-	) {
+	) -> std::io::Result<()> {
 		match rect {
 			Some(rect) => {
 				req.add_property(
@@ -369,12 +416,24 @@ impl AtomicOutput {
 					props.crtc_h,
 					property::Value::UnsignedRange(u64::from(rect.crtc.3)),
 				);
+				if let Some(rot_prop) = props.rotation {
+					req.add_property(handle, rot_prop, property::Value::Bitmask(rect.rotation));
+				} else if rect.rotation != ROTATE_0 {
+					return Err(std::io::Error::new(
+						std::io::ErrorKind::Unsupported,
+						"plane missing rotation property",
+					));
+				}
 			}
 			None => {
 				req.add_property(handle, props.crtc_id, property::Value::CRTC(None));
 				req.add_property(handle, props.fb_id, property::Value::Framebuffer(None));
+				if let Some(rot_prop) = props.rotation {
+					req.add_property(handle, rot_prop, property::Value::Bitmask(ROTATE_0));
+				}
 			}
 		}
+		Ok(())
 	}
 
 	/// Create or reuse the `MODE_ID` property blob for `mode`.
@@ -430,7 +489,7 @@ impl AtomicOutput {
 			self.link.crtc_active,
 			property::Value::Boolean(true),
 		);
-		self.add_plane(&mut req, self.primary, &self.primary_props, Some(rect));
+		self.add_plane(&mut req, self.primary, &self.primary_props, Some(rect))?;
 		card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)
 	}
 
@@ -449,9 +508,9 @@ impl AtomicOutput {
 			self.link.conn_crtc_id,
 			property::Value::CRTC(None),
 		);
-		self.add_plane(&mut req, self.primary, &self.primary_props, None);
+		self.add_plane(&mut req, self.primary, &self.primary_props, None)?;
 		if let Some((cursor, props)) = self.cursor {
-			self.add_plane(&mut req, cursor, &props, None);
+			self.add_plane(&mut req, cursor, &props, None)?;
 		}
 		let result = card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req);
 		if result.is_ok() {
@@ -475,7 +534,7 @@ impl AtomicOutput {
 	/// Commit a primary-plane update with `PAGE_FLIP_EVENT | NONBLOCK`.
 	pub(super) fn flip(&self, card: &Card, rect: &PlaneRect) -> std::io::Result<()> {
 		let mut req = AtomicModeReq::new();
-		self.add_plane(&mut req, self.primary, &self.primary_props, Some(rect));
+		self.add_plane(&mut req, self.primary, &self.primary_props, Some(rect))?;
 		card.atomic_commit(
 			AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK,
 			req,
@@ -485,7 +544,7 @@ impl AtomicOutput {
 	/// Validate a primary-plane rectangle without committing it.
 	pub(super) fn test_plane(&self, card: &Card, rect: &PlaneRect) -> std::io::Result<()> {
 		let mut req = AtomicModeReq::new();
-		self.add_plane(&mut req, self.primary, &self.primary_props, Some(rect));
+		self.add_plane(&mut req, self.primary, &self.primary_props, Some(rect))?;
 		card.atomic_commit(
 			AtomicCommitFlags::TEST_ONLY | AtomicCommitFlags::NONBLOCK,
 			req,
@@ -507,7 +566,7 @@ impl AtomicOutput {
 			));
 		};
 		let mut req = AtomicModeReq::new();
-		self.add_plane(&mut req, cursor, &props, rect);
+		self.add_plane(&mut req, cursor, &props, rect)?;
 		if rect.is_some()
 			&& let (Some(hx), Some(hy)) = (props.hotspot_x, props.hotspot_y)
 		{
@@ -528,8 +587,9 @@ impl AtomicOutput {
 
 #[cfg(test)]
 mod tests {
-	use super::{PlaneRect, is_busy, to_fixed};
+	use super::{PlaneRect, REFLECT_X, ROTATE_0, drm_rotation, is_busy, to_fixed};
 	use drm::control::framebuffer;
+	use smithay::reexports::wayland_server::protocol::wl_output::Transform;
 	use std::io;
 	use std::num::NonZeroU32;
 
@@ -551,6 +611,7 @@ mod tests {
 			(0, 0),
 			(2560, 1600),
 			(2560, 1600),
+			ROTATE_0,
 		);
 		assert_eq!(
 			rect.map(|r| r.src),
@@ -569,6 +630,7 @@ mod tests {
 			(-20, -20),
 			(2600, 1620),
 			(2560, 1600),
+			ROTATE_0,
 		);
 		assert_eq!(rect.map(|r| r.crtc), Some((0, 0, 2560, 1600)));
 		let Some(rect) = rect else {
@@ -590,7 +652,8 @@ mod tests {
 				(1200, 800),
 				(0, 0),
 				(2560, 1600),
-				(2560, 1600)
+				(2560, 1600),
+				ROTATE_0
 			),
 			None
 		);
@@ -601,7 +664,8 @@ mod tests {
 				(1200, 800),
 				(0, 0),
 				(2560, 1600),
-				(2560, 1600)
+				(2560, 1600),
+				ROTATE_0
 			),
 			None
 		);
@@ -612,10 +676,50 @@ mod tests {
 				(1200, 800),
 				(0, 0),
 				(2560, 1600),
-				(2560, 1600)
+				(2560, 1600),
+				ROTATE_0
 			),
 			None
 		);
+	}
+
+	#[test]
+	fn test_plane_drm_rotation_maps_all_transforms() {
+		assert_eq!(drm_rotation(Transform::Normal), Some(ROTATE_0));
+		assert_eq!(drm_rotation(Transform::_90), Some(2));
+		assert_eq!(drm_rotation(Transform::_180), Some(4));
+		assert_eq!(drm_rotation(Transform::_270), Some(8));
+		assert_eq!(drm_rotation(Transform::Flipped), Some(REFLECT_X | ROTATE_0));
+		assert_eq!(drm_rotation(Transform::Flipped90), Some(REFLECT_X | 2));
+		assert_eq!(drm_rotation(Transform::Flipped180), Some(REFLECT_X | 4));
+		assert_eq!(drm_rotation(Transform::Flipped270), Some(REFLECT_X | 8));
+	}
+
+	#[test]
+	fn test_plane_clipped_scaled_rejects_clipped_rotated_rect() {
+		let fb = framebuffer::Handle::from(NonZeroU32::MIN);
+		assert_eq!(
+			PlaneRect::clipped_scaled(
+				fb,
+				[0.0, 0.0, 2600.0, 1620.0],
+				(2600, 1620),
+				(-20, -20),
+				(2600, 1620),
+				(2560, 1600),
+				2,
+			),
+			None
+		);
+		let rect = PlaneRect::clipped_scaled(
+			fb,
+			[0.0, 0.0, 1200.0, 800.0],
+			(1200, 800),
+			(0, 0),
+			(2560, 1600),
+			(2560, 1600),
+			2,
+		);
+		assert_eq!(rect.map(|r| r.rotation), Some(2));
 	}
 
 	#[test]

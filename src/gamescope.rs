@@ -43,6 +43,16 @@ pub fn surface_plain(surface: &WlSurface) -> bool {
 	})
 }
 
+/// Read the surface buffer transform.
+pub fn surface_transform(surface: &WlSurface) -> Transform {
+	with_states(surface, |s| {
+		s.cached_state
+			.get::<SurfaceAttributes>()
+			.current()
+			.buffer_transform
+	})
+}
+
 /// One gamescope content layer reduced to the facts the direct-scanout decision
 /// needs. Layers are listed bottom-to-top in paint order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +71,8 @@ pub struct ContentLayer {
 	pub full_source: bool,
 	/// True when the buffer is plain (scale 1, no transform).
 	pub plain: bool,
+	/// Surface buffer transform.
+	pub transform: Transform,
 }
 
 /// What to do with a gamescope fullscreen scene.
@@ -116,6 +128,7 @@ pub fn decide(layers: &[ContentLayer], output: (u32, u32)) -> Decision {
 /// Scaled direct-scanout geometry for a gamescope content layer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScaledLayer {
+	pub transform: Transform,
 	pub src: [f64; 4],
 	pub buffer: (u32, u32),
 	pub origin: (i32, i32),
@@ -153,13 +166,15 @@ pub fn select(scene: &Scene, children: &WindowChildren, output: (u32, u32)) -> O
 	// the selected base can be resolved back to its DMA-BUF frame.
 	let mut indices: Vec<usize> = Vec::with_capacity(subs.len());
 	let mut srcs: Vec<[f64; 4]> = Vec::with_capacity(subs.len());
+	let mut transforms: Vec<Transform> = Vec::with_capacity(subs.len());
 	for (index, sub) in subs.iter().enumerate() {
 		let has_buffer = sub.direct.is_some() || sub.frame.is_some();
 		match content_layer(scene, sub, px) {
-			Some((layer, src)) => {
+			Some((layer, src, transform)) => {
 				layers.push(layer);
 				indices.push(index);
 				srcs.push(src);
+				transforms.push(transform);
 			}
 			None if has_buffer => {
 				// A visible layer whose geometry cannot be computed. Dropping it
@@ -177,11 +192,9 @@ pub fn select(scene: &Scene, children: &WindowChildren, output: (u32, u32)) -> O
 	let scaled = match decision {
 		Decision::Scaled(index) => srcs.get(index).and_then(|src| {
 			let layer = layers.get(index)?;
-			// Plane commits do not configure DRM rotation or buffer scale.
-			if !layer.plain {
-				return None;
-			}
+			let transform = *transforms.get(index)?;
 			Some(ScaledLayer {
+				transform,
 				src: *src,
 				buffer: layer.buffer,
 				origin: layer.origin,
@@ -213,7 +226,7 @@ fn content_layer(
 	scene: &Scene,
 	sub: &Subsurface,
 	px: impl Fn(i32) -> i32,
-) -> Option<(ContentLayer, [f64; 4])> {
+) -> Option<(ContentLayer, [f64; 4], Transform)> {
 	let (w, h) = if let Some(direct) = &sub.direct {
 		(direct.dma.width(), direct.dma.height())
 	} else if let Some(frame) = &sub.frame {
@@ -231,6 +244,7 @@ fn content_layer(
 			buffer: (w, h),
 			full_source: blit.src == [0., 0., w as f32, h as f32],
 			plain: surface_plain(&sub.surface),
+			transform: surface_transform(&sub.surface),
 		},
 		[
 			f64::from(blit.src[0]),
@@ -238,6 +252,7 @@ fn content_layer(
 			f64::from(blit.src[2]),
 			f64::from(blit.src[3]),
 		],
+		surface_transform(&sub.surface),
 	))
 }
 
@@ -260,6 +275,7 @@ fn layer(origin: (i32, i32), size: (u32, u32), buffer: (u32, u32)) -> ContentLay
 		buffer,
 		full_source: buffer == size,
 		plain: true,
+		transform: Transform::Normal,
 	}
 }
 

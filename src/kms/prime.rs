@@ -271,7 +271,7 @@ impl DisplayHead {
 			let outcome = crate::gamescope::select(app, children, (u32::from(w), u32::from(h)));
 			let skipped = match outcome.decision {
 				crate::gamescope::Decision::Scaled(_) if outcome.scaled.is_none() => {
-					Some("non_plain")
+					Some("scaled_geometry_unavailable")
 				}
 				crate::gamescope::Decision::Scanout(_) | crate::gamescope::Decision::Scaled(_) => {
 					if !scanout_ok {
@@ -300,6 +300,12 @@ impl DisplayHead {
 					} else {
 						return Some(PlaneRect::full(fb, output_size));
 					};
+					let Some(rotation) = super::plane::drm_rotation(layer.transform) else {
+						if stats {
+							eprintln!("KMS gamescope direct skipped reason=unsupported_transform");
+						}
+						return None;
+					};
 					let Some(rect) = PlaneRect::clipped_scaled(
 						fb,
 						layer.src,
@@ -307,6 +313,7 @@ impl DisplayHead {
 						layer.origin,
 						layer.size,
 						output_size,
+						rotation,
 					) else {
 						if stats {
 							eprintln!("KMS gamescope direct skipped reason=scaled_clip");
