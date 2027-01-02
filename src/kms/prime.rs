@@ -1,5 +1,8 @@
 //! Hold the client buffer until the replacement page flip has completed.
-use super::{Card, DisplayHead, plane::PlaneRect};
+use super::{
+	Card, DisplayHead,
+	plane::{PlaneRect, is_busy},
+};
 use crate::{Result, direct::Frame, outputs::Scene};
 use drm::{
 	buffer::{self, Buffer, DrmFourcc},
@@ -100,6 +103,16 @@ pub(super) struct ScanoutBuffer {
 	_frame: Rc<Frame>,
 }
 
+pub(super) enum SubmitResult {
+	Submitted,
+	Prepared(framebuffer::Handle),
+	/// Rendered buffer could not flip yet because another commit on the CRTC
+	/// (such as a decoupled cursor update) is still in flight (`EBUSY`).
+	Busy(framebuffer::Handle),
+	/// Lock screen skipped during pre-render.
+	Skipped,
+}
+
 impl DisplayHead {
 	fn submit_direct(
 		&self,
@@ -143,15 +156,14 @@ impl DisplayHead {
 		children: &crate::layers::WindowChildren,
 		lock: Option<Option<&crate::lock::Entry>>,
 		sliding: bool,
-	) -> Result<()> {
+	) -> Result<SubmitResult> {
 		self.submit_inner(card, app, parked, children, lock, sliding, true)
-			.map(|_| ())
 	}
 
 	/// Pre-render the next frame into the spare 3rd buffer without submitting
 	/// an atomic flip while another flip is still in flight. Returns the
-	/// framebuffer handle to flip once the pending flip completes, or `None`
-	/// when pre-rendering should be skipped (lock screen or direct scanout).
+	/// framebuffer handle to flip once the pending flip completes, or `Skipped`
+	/// when pre-rendering should be skipped (lock screen).
 	pub(super) fn prepare_next(
 		&mut self,
 		card: &Card,
@@ -160,21 +172,27 @@ impl DisplayHead {
 		children: &crate::layers::WindowChildren,
 		lock: Option<Option<&crate::lock::Entry>>,
 		sliding: bool,
-	) -> Result<Option<framebuffer::Handle>> {
+	) -> Result<SubmitResult> {
 		if lock.is_some() {
-			return Ok(None);
+			return Ok(SubmitResult::Skipped);
 		}
 		self.submit_inner(card, app, parked, children, None, sliding, false)
 	}
 
 	/// Flip a previously pre-rendered framebuffer right after the pending flip
-	/// finishes.
-	pub(super) fn flip_ready(&mut self, card: &Card, fb: framebuffer::Handle) -> Result<()> {
+	/// finishes. Returns `Ok(false)` when the CRTC is temporarily busy (`EBUSY`)
+	/// so the caller can keep the framebuffer queued and retry.
+	pub(super) fn flip_ready(&mut self, card: &Card, fb: framebuffer::Handle) -> Result<bool> {
 		let (w, h) = self.output.mode.size();
 		let rect = PlaneRect::full(fb, (u32::from(w), u32::from(h)));
-		self.atomic.flip(card, &rect)?;
-		self.retired = self.front.take();
-		Ok(())
+		match self.atomic.flip(card, &rect) {
+			Ok(()) => {
+				self.retired = self.front.take();
+				Ok(true)
+			}
+			Err(error) if is_busy(&error) => Ok(false),
+			Err(error) => Err(error.into()),
+		}
 	}
 
 	#[expect(
@@ -190,7 +208,7 @@ impl DisplayHead {
 		lock: Option<Option<&crate::lock::Entry>>,
 		sliding: bool,
 		flip: bool,
-	) -> Result<Option<framebuffer::Handle>> {
+	) -> Result<SubmitResult> {
 		let stats = self.renderer.stats;
 		if let Some(entry) = lock {
 			self.renderer.release_blur();
@@ -210,12 +228,19 @@ impl DisplayHead {
 				self.cursor.overlay.as_ref(),
 				true,
 			)?;
+			let ready_fb = *fb;
 			let (w, h) = self.output.mode.size();
-			let rect = PlaneRect::full(*fb, (u32::from(w), u32::from(h)));
-			self.atomic.flip(card, &rect)?;
-			self.retired = self.front.take();
+			let rect = PlaneRect::full(ready_fb, (u32::from(w), u32::from(h)));
+			let outcome = match self.atomic.flip(card, &rect) {
+				Ok(()) => {
+					self.retired = self.front.take();
+					SubmitResult::Submitted
+				}
+				Err(error) if is_busy(&error) => SubmitResult::Busy(ready_fb),
+				Err(error) => return Err(error.into()),
+			};
 			self.back = (self.back + 1) % super::BUFFER_COUNT;
-			return Ok(None);
+			return Ok(outcome);
 		}
 		if !sliding {
 			self.renderer.prune_panels(app, children);
@@ -333,7 +358,7 @@ impl DisplayHead {
 						if stats {
 							eprintln!("KMS gamescope direct upload_bytes=0");
 						}
-						return Ok(None);
+						return Ok(SubmitResult::Submitted);
 					}
 					Ok(None) => {}
 					Err(error) => {
@@ -368,7 +393,7 @@ impl DisplayHead {
 						if stats {
 							eprintln!("KMS direct upload_bytes=0");
 						}
-						return Ok(None);
+						return Ok(SubmitResult::Submitted);
 					}
 					Ok(None) => {}
 					Err(error) => eprintln!("KMS direct scanout unavailable: {error}"),
@@ -447,13 +472,21 @@ impl DisplayHead {
 			)?;
 		}
 		let ready_fb = *fb;
-		if flip {
+		let outcome = if flip {
 			let rect = PlaneRect::full(ready_fb, (u32::from(w), u32::from(h)));
-			self.atomic.flip(card, &rect)?;
-			self.retired = self.front.take();
-		}
+			match self.atomic.flip(card, &rect) {
+				Ok(()) => {
+					self.retired = self.front.take();
+					SubmitResult::Submitted
+				}
+				Err(error) if is_busy(&error) => SubmitResult::Busy(ready_fb),
+				Err(error) => return Err(error.into()),
+			}
+		} else {
+			SubmitResult::Prepared(ready_fb)
+		};
 		self.back = (self.back + 1) % super::BUFFER_COUNT;
-		Ok((!flip).then_some(ready_fb))
+		Ok(outcome)
 	}
 
 	pub(super) fn retire(&mut self, card: &Card) -> Result<()> {

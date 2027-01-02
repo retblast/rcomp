@@ -529,14 +529,24 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				tv_sec: wait.as_secs() as i64,
 				tv_nsec: wait.subsec_nanos().into(),
 			});
-		let timeout = match (animation_wait, idle_wait) {
-			(Some(a), Some(b)) => Some(if (a.tv_sec, a.tv_nsec) <= (b.tv_sec, b.tv_nsec) {
-				a
-			} else {
-				b
-			}),
-			(a, b) => a.or(b),
+		let retry_wait = if active
+			&& heads.iter().zip(&app.scenes).any(|(h, scene)| {
+				!h.asleep
+					&& scene.enabled
+					&& h.pending.is_none()
+					&& (h.ready.is_some() || h.cursor.deferred)
+			}) {
+			Some(rustix::event::Timespec {
+				tv_sec: 0,
+				tv_nsec: 4_000_000,
+			})
+		} else {
+			None
 		};
+		let timeout = [animation_wait, idle_wait, retry_wait]
+			.into_iter()
+			.flatten()
+			.min_by_key(|t| (t.tv_sec, t.tv_nsec));
 		let (mut ready, incoming) = match feed.wait(&fds, timeout.as_ref()) {
 			Err(rustix::io::Errno::INTR) => continue,
 			Err(e) => return Err(e.into()),
@@ -683,12 +693,15 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					}
 					if let Some(mut next) = head.ready.take() {
 						match head.flip_ready(&card, next.fb) {
-							Ok(()) => {
+							Ok(true) => {
 								next.pending.started = Instant::now();
 								head.pending = Some(next.pending);
 								if stats {
 									eprintln!("KMS triple-buffer flip promoted");
 								}
+							}
+							Ok(false) => {
+								head.ready = Some(next);
 							}
 							Err(error) => {
 								eprintln!("KMS ready flip failed on {}: {error}", head.output.name);
@@ -922,9 +935,29 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 				if head.asleep || !app.scenes[i].enabled {
 					continue;
 				}
+				if head.pending.is_none()
+					&& let Some(mut next) = head.ready.take()
+				{
+					match head.flip_ready(&card, next.fb) {
+						Ok(true) => {
+							next.pending.started = Instant::now();
+							head.pending = Some(next.pending);
+							if stats {
+								eprintln!("KMS deferred flip promoted");
+							}
+						}
+						Ok(false) => {
+							head.ready = Some(next);
+						}
+						Err(error) => {
+							eprintln!("KMS deferred flip failed on {}: {error}", head.output.name);
+							app.scenes[i].invalidate();
+						}
+					}
+				}
 				let scene = &mut app.scenes[i];
 				let needs_frame = scene.dirty || scene.rim_dirty || head.cursor.dirty;
-				let can_submit = head.pending.is_none();
+				let can_submit = head.pending.is_none() && head.ready.is_none();
 				let can_prepare = head.pending.is_some() && head.ready.is_none() && !locked;
 				if needs_frame && (can_submit || can_prepare) {
 					let rim_only = !scene.dirty && scene.rim_dirty;
@@ -948,7 +981,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						px - f64::from(origin.x),
 						py - f64::from(origin.y),
 					)));
-					let prepared_fb = if can_submit {
+					let result = if can_submit {
 						head.submit(
 							&card,
 							scene,
@@ -956,8 +989,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 							&app.window_children,
 							lock_view,
 							!locked && slide != 0.,
-						)?;
-						None
+						)?
 					} else {
 						head.prepare_next(
 							&card,
@@ -994,13 +1026,17 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						lock_epoch: app.lock.pending_epoch(),
 						started: Instant::now(),
 					};
-					if can_submit {
-						head.pending = Some(flip_state);
-					} else if let Some(fb) = prepared_fb {
-						head.ready = Some(ReadyFlip {
-							fb,
-							pending: flip_state,
-						});
+					match result {
+						prime::SubmitResult::Submitted => {
+							head.pending = Some(flip_state);
+						}
+						prime::SubmitResult::Prepared(fb) | prime::SubmitResult::Busy(fb) => {
+							head.ready = Some(ReadyFlip {
+								fb,
+								pending: flip_state,
+							});
+						}
+						prime::SubmitResult::Skipped => {}
 					}
 					scene.dirty = false;
 					scene.rim_dirty = false;
