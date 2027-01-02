@@ -11,7 +11,7 @@ use drm::control::{
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, read, write};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -115,6 +115,9 @@ enum Command {
 	ClearCursor {
 		crtc: crtc::Handle,
 	},
+	ClearInFlight {
+		crtc: crtc::Handle,
+	},
 	Shutdown,
 }
 
@@ -132,21 +135,22 @@ enum FlushAction {
 
 /// Per-CRTC commit mailbox state machine.
 ///
-/// Tracks whether a page flip is currently in flight and holds at most one
-/// pending primary commit and one latest-wins pending cursor update.
+/// Tracks whether a page flip is currently in flight, preserves submitted
+/// primary commits in FIFO order so an EBUSY retry never drops an earlier
+/// sequence number, and holds one latest-wins pending cursor update.
 #[derive(Clone, Debug, Default)]
 struct CrtcMailbox {
 	in_flight: bool,
 	in_flight_seq: Option<u64>,
 	in_flight_cursor_seq: Option<u64>,
-	pending_primary: Option<PrimaryCommit>,
+	pending_primary: VecDeque<PrimaryCommit>,
 	pending_cursor: Option<(u64, CursorPlaneUpdate)>,
 	retry_pending: bool,
 }
 
 impl CrtcMailbox {
 	fn submit_primary(&mut self, commit: PrimaryCommit) {
-		self.pending_primary = Some(commit);
+		self.pending_primary.push_back(commit);
 	}
 
 	fn submit_cursor(&mut self, cursor_seq: u64, update: CursorPlaneUpdate) {
@@ -161,7 +165,7 @@ impl CrtcMailbox {
 		if self.in_flight {
 			return None;
 		}
-		if let Some(commit) = self.pending_primary {
+		if let Some(commit) = self.pending_primary.front().copied() {
 			return Some(FlushAction::Primary {
 				commit,
 				cursor: self.pending_cursor,
@@ -174,7 +178,9 @@ impl CrtcMailbox {
 	}
 
 	fn mark_primary_submitted(&mut self, seq: u64, cursor_seq: Option<u64>) {
-		self.pending_primary = None;
+		if self.pending_primary.front().is_some_and(|c| c.seq == seq) {
+			self.pending_primary.pop_front();
+		}
 		if cursor_seq.is_some() {
 			self.pending_cursor = None;
 		}
@@ -194,7 +200,7 @@ impl CrtcMailbox {
 	}
 
 	fn on_primary_failed(&mut self) {
-		self.pending_primary = None;
+		self.pending_primary.pop_front();
 		self.retry_pending = false;
 	}
 
@@ -346,6 +352,12 @@ impl CommitHandle {
 
 	pub(super) fn clear_cursor(&self, crtc: crtc::Handle) {
 		if self.cmd_tx.send(Command::ClearCursor { crtc }).is_ok() {
+			signal_pipe(&self.cmd_wake_wr);
+		}
+	}
+
+	pub(super) fn clear_in_flight(&self, crtc: crtc::Handle) {
+		if self.cmd_tx.send(Command::ClearInFlight { crtc }).is_ok() {
 			signal_pipe(&self.cmd_wake_wr);
 		}
 	}
@@ -537,6 +549,11 @@ fn run_kms_thread(
 					Command::ClearCursor { crtc } => {
 						if let Some(slot) = outputs.get_mut(&crtc) {
 							slot.mailbox.clear_cursor();
+						}
+					}
+					Command::ClearInFlight { crtc } => {
+						if let Some(slot) = outputs.get_mut(&crtc) {
+							slot.mailbox.clear_in_flight();
 						}
 					}
 					Command::Shutdown => {
@@ -734,8 +751,43 @@ mod tests {
 		assert!(mailbox.in_flight);
 		assert_eq!(mailbox.in_flight_seq, Some(7));
 		assert_eq!(mailbox.in_flight_cursor_seq, Some(3));
-		assert_eq!(mailbox.pending_primary, None);
+		assert!(mailbox.pending_primary.is_empty());
 		assert_eq!(mailbox.pending_cursor, None);
+	}
+
+	#[test]
+	fn test_kms_thread_mailbox_preserves_fifo_primaries_on_ebusy() {
+		let mut mailbox = CrtcMailbox::default();
+		let first = PrimaryCommit {
+			seq: 1,
+			rect: sample_rect(),
+		};
+		let second = PrimaryCommit {
+			seq: 2,
+			rect: sample_rect(),
+		};
+		mailbox.submit_primary(first);
+		mailbox.on_ebusy();
+		mailbox.submit_primary(second);
+
+		assert!(mailbox.retry_pending);
+		assert_eq!(
+			mailbox.next_action(),
+			Some(FlushAction::Primary {
+				commit: first,
+				cursor: None,
+			})
+		);
+		mailbox.mark_primary_submitted(1, None);
+		assert_eq!(mailbox.next_action(), None);
+		assert_eq!(mailbox.on_page_flip(), (Some(1), None));
+		assert_eq!(
+			mailbox.next_action(),
+			Some(FlushAction::Primary {
+				commit: second,
+				cursor: None,
+			})
+		);
 	}
 
 	#[test]

@@ -669,12 +669,21 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 							{
 								head.capture.pointer_moved();
 							}
-							let matched = match (head.pending.as_ref(), seq) {
-								(Some(p), Some(s)) => p.seq == s,
-								(Some(_), None) => true,
-								(None, _) => false,
-							};
-							if matched && let Some(flip_data) = head.pending.take() {
+							let matched_flip =
+								match (head.pending.as_ref(), head.queued.as_ref(), seq) {
+									(Some(p), _, Some(s)) if p.seq == s => head.pending.take(),
+									(_, Some(q), Some(s)) if q.seq == s => {
+										if let Some(stale) = head.pending.take() {
+											stale
+												.callbacks
+												.complete(start.elapsed().as_millis() as u32);
+										}
+										head.queued.take()
+									}
+									(Some(_), _, None) => head.pending.take(),
+									_ => None,
+								};
+							if let Some(flip_data) = matched_flip {
 								head.capture.presented(&flip_data);
 								flip_data.feedback.complete(
 									&app.scenes[index],
@@ -775,6 +784,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						.callbacks
 						.complete(start.elapsed().as_millis() as u32);
 				}
+				commit.clear_in_flight(head.output.crtc);
 				eprintln!(
 					"KMS page flip stalled on {} after {} ms; releasing pending state",
 					head.output.name,
