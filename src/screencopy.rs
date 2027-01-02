@@ -15,7 +15,7 @@ use std::sync::{
 	Arc, Mutex,
 	atomic::{AtomicBool, Ordering},
 };
-pub use target::copy_region;
+pub use target::{CopyError, copy_region};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Region {
@@ -111,7 +111,8 @@ impl Pending {
 		{
 			return true;
 		}
-		if copy().is_err() {
+		if let Err(err) = copy() {
+			eprintln!("screencopy failed: {err}");
 			self.frame.failed();
 		} else {
 			if let Ok(mut last) = self.history.0.lock() {

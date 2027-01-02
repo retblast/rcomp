@@ -473,15 +473,23 @@ fn source_cursor_overlay(state: &App, source: &SourceKind) -> Option<crate::scan
 	})
 }
 
+fn copy_failure_reason(err: &crate::screencopy::CopyError) -> FailureReason {
+	if err.is_buffer_constraint() {
+		FailureReason::BufferConstraints
+	} else {
+		FailureReason::Unknown
+	}
+}
+
 fn copy_to_buffer(
 	dst: &WlBuffer,
 	w: u32,
 	h: u32,
 	pixels: &[u8],
 	cursor: Option<&crate::scanout::Overlay>,
-) -> bool {
+) -> Result<(), crate::screencopy::CopyError> {
 	let region = crate::screencopy::Region { x: 0, y: 0, w, h };
-	crate::screencopy::copy_region(pixels, w as usize * 4, region, dst, cursor).is_ok()
+	crate::screencopy::copy_region(pixels, w as usize * 4, region, dst, cursor)
 }
 
 impl GlobalDispatch<ExtOutputImageCaptureSourceManagerV1, ()> for App {
@@ -754,8 +762,9 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameData> for App {
 					} => source_cursor_overlay(state, &data.session.source),
 					_ => None,
 				};
-				if !copy_to_buffer(&buffer, w, h, &pixels, cursor.as_ref()) {
-					resource.failed(FailureReason::BufferConstraints);
+				if let Err(err) = copy_to_buffer(&buffer, w, h, &pixels, cursor.as_ref()) {
+					eprintln!("image capture copy failed: {err}");
+					resource.failed(copy_failure_reason(&err));
 					return;
 				}
 				resource.transform(WlTransform::Normal);
@@ -869,5 +878,39 @@ mod tests {
 			(24, 24),
 			(100, 100)
 		));
+	}
+
+	#[test]
+	fn test_image_capture_copy_failure_reason_matches_typed_error() {
+		use crate::screencopy::CopyError;
+		assert_eq!(
+			copy_failure_reason(&CopyError::MissingDmabufStride),
+			FailureReason::BufferConstraints
+		);
+		assert_eq!(
+			copy_failure_reason(&CopyError::SizeMismatch {
+				expected_w: 100,
+				expected_h: 100,
+				got_w: 80,
+				got_h: 60,
+			}),
+			FailureReason::BufferConstraints
+		);
+		assert_eq!(
+			copy_failure_reason(&CopyError::DmabufMapFailed),
+			FailureReason::Unknown
+		);
+		assert_eq!(
+			copy_failure_reason(&CopyError::DmabufSyncStartFailed),
+			FailureReason::Unknown
+		);
+		assert_eq!(
+			copy_failure_reason(&CopyError::DmabufSyncEndFailed),
+			FailureReason::Unknown
+		);
+		assert_eq!(
+			copy_failure_reason(&CopyError::BufferAccessFailed),
+			FailureReason::Unknown
+		);
 	}
 }

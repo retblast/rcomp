@@ -10,7 +10,135 @@ use smithay::{
 	wayland::{dmabuf::get_dmabuf, shm::with_buffer_contents_mut},
 };
 
-type CopyResult = Result<(), &'static str>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopyError {
+	InvalidDmabufLayout {
+		expected_w: u32,
+		expected_h: u32,
+		got_w: u32,
+		got_h: u32,
+		linear: bool,
+		fourcc: u32,
+		modifier: u64,
+	},
+	MissingDmabufStride,
+	UnsupportedFormat {
+		format: Format,
+	},
+	SizeMismatch {
+		expected_w: u32,
+		expected_h: u32,
+		got_w: i32,
+		got_h: i32,
+	},
+	InvalidExtentOrStride {
+		w: u32,
+		h: u32,
+		pitch: usize,
+		min_pitch: usize,
+		src_pitch: usize,
+	},
+	SourceOverflow {
+		x: u32,
+		y: u32,
+		src_pitch: usize,
+	},
+	BufferOutOfBounds {
+		offset: usize,
+		pitch: usize,
+		rows: u32,
+		row_bytes: usize,
+		len: usize,
+		is_src: bool,
+	},
+	DmabufMapFailed,
+	DmabufSyncStartFailed,
+	DmabufSyncEndFailed,
+	BufferAccessFailed,
+}
+
+impl CopyError {
+	pub fn is_buffer_constraint(&self) -> bool {
+		matches!(
+			self,
+			Self::InvalidDmabufLayout { .. }
+				| Self::MissingDmabufStride
+				| Self::UnsupportedFormat { .. }
+				| Self::SizeMismatch { .. }
+				| Self::InvalidExtentOrStride { .. }
+				| Self::SourceOverflow { .. }
+				| Self::BufferOutOfBounds { .. }
+		)
+	}
+}
+
+impl std::fmt::Display for CopyError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::InvalidDmabufLayout {
+				expected_w,
+				expected_h,
+				got_w,
+				got_h,
+				linear,
+				fourcc,
+				modifier,
+			} => write!(
+				f,
+				"invalid DMA-BUF layout: expected {expected_w}x{expected_h} linear, got {got_w}x{got_h} (linear={linear}, fourcc=0x{fourcc:08x}, modifier=0x{modifier:016x})"
+			),
+			Self::MissingDmabufStride => f.write_str("missing DMA-BUF stride"),
+			Self::UnsupportedFormat { format } => {
+				write!(f, "unsupported screencopy format: {format:?}")
+			}
+			Self::SizeMismatch {
+				expected_w,
+				expected_h,
+				got_w,
+				got_h,
+			} => write!(
+				f,
+				"screencopy buffer size mismatch: expected {expected_w}x{expected_h}, got {got_w}x{got_h}"
+			),
+			Self::InvalidExtentOrStride {
+				w,
+				h,
+				pitch,
+				min_pitch,
+				src_pitch,
+			} => write!(
+				f,
+				"invalid screencopy extent or stride: {w}x{h}, pitch={pitch}, min_pitch={min_pitch}, src_pitch={src_pitch}"
+			),
+			Self::SourceOverflow { x, y, src_pitch } => write!(
+				f,
+				"screencopy source offset overflow at ({x}, {y}) with src_pitch={src_pitch}"
+			),
+			Self::BufferOutOfBounds {
+				offset,
+				pitch,
+				rows,
+				row_bytes,
+				len,
+				is_src,
+			} => {
+				let side = if *is_src { "source" } else { "destination" };
+				write!(
+					f,
+					"screencopy {side} buffer out of bounds: offset={offset}, pitch={pitch}, rows={rows}, row_bytes={row_bytes}, len={len}"
+				)
+			}
+			Self::DmabufMapFailed => f.write_str("cannot map capture DMA-BUF"),
+			Self::DmabufSyncStartFailed => f.write_str("cannot start DMA-BUF write"),
+			Self::DmabufSyncEndFailed => f.write_str("cannot end DMA-BUF write"),
+			Self::BufferAccessFailed => f.write_str("screencopy buffer access failed"),
+		}
+	}
+}
+
+impl std::error::Error for CopyError {}
+
+type CopyResult = Result<(), CopyError>;
 
 pub fn copy_region(
 	src: &[u8],
@@ -26,29 +154,45 @@ pub fn copy_region(
 		cursor,
 	};
 	if let Ok(dma) = get_dmabuf(buffer) {
-		if !direct::linear_layout(dma) || (dma.width(), dma.height()) != (region.w, region.h) {
-			return Err("invalid screencopy DMA-BUF layout");
+		let linear = direct::linear_layout(dma);
+		let (got_w, got_h) = (dma.width(), dma.height());
+		if !linear || (got_w, got_h) != (region.w, region.h) {
+			let format = dma.format();
+			return Err(CopyError::InvalidDmabufLayout {
+				expected_w: region.w,
+				expected_h: region.h,
+				got_w,
+				got_h,
+				linear,
+				fourcc: format.code as u32,
+				modifier: u64::from(format.modifier),
+			});
 		}
-		let pitch = dma.strides().next().ok_or("missing DMA-BUF stride")? as usize;
+		let pitch = dma.strides().next().ok_or(CopyError::MissingDmabufStride)? as usize;
 		let map = dma
 			.map_plane(0, DmabufMappingMode::WRITE)
-			.map_err(|_| "cannot map capture DMA-BUF")?;
+			.map_err(|_| CopyError::DmabufMapFailed)?;
 		dma.sync_plane(0, Sync::START | Sync::WRITE)
-			.map_err(|_| "cannot start DMA-BUF write")?;
+			.map_err(|_| CopyError::DmabufSyncStartFailed)?;
 		// SAFETY: The writable mapping is live and synchronized throughout the copy.
 		let result = unsafe { copy.write(map.ptr().cast(), map.length(), 0, pitch, false) };
 		dma.sync_plane(0, Sync::END | Sync::WRITE)
-			.map_err(|_| "cannot end DMA-BUF write")?;
+			.map_err(|_| CopyError::DmabufSyncEndFailed)?;
 		return result;
 	}
 	with_buffer_contents_mut(buffer, |ptr, len, spec| {
 		let pack_10bit = match spec.format {
 			Format::Xrgb8888 | Format::Argb8888 => false,
 			Format::Xrgb2101010 | Format::Argb2101010 => true,
-			_ => return Err("unsupported screencopy format"),
+			format => return Err(CopyError::UnsupportedFormat { format }),
 		};
 		if spec.width != region.w as i32 || spec.height != region.h as i32 {
-			return Err("screencopy buffer size mismatch");
+			return Err(CopyError::SizeMismatch {
+				expected_w: region.w,
+				expected_h: region.h,
+				got_w: spec.width,
+				got_h: spec.height,
+			});
 		}
 		// SAFETY: Smithay keeps the writable SHM mapping live for this callback.
 		unsafe {
@@ -61,7 +205,7 @@ pub fn copy_region(
 			)
 		}
 	})
-	.map_err(|_| "screencopy buffer access failed")?
+	.map_err(|_| CopyError::BufferAccessFailed)?
 }
 
 struct Copy<'a> {
@@ -98,7 +242,13 @@ impl Copy<'_> {
 		let Region { x, y, w, h } = self.region;
 		let width = w as usize * 4;
 		if w == 0 || h == 0 || pitch < width || (x as usize * 4 + width) > self.src_pitch {
-			return Err("invalid screencopy extent or stride");
+			return Err(CopyError::InvalidExtentOrStride {
+				w,
+				h,
+				pitch,
+				min_pitch: width,
+				src_pitch: self.src_pitch,
+			});
 		}
 		let fits = |start: usize, stride: usize, length: usize| {
 			stride
@@ -110,9 +260,30 @@ impl Copy<'_> {
 		let first = (y as usize)
 			.checked_mul(self.src_pitch)
 			.and_then(|n| n.checked_add(x as usize * 4))
-			.ok_or("screencopy source overflow")?;
-		if !fits(first, self.src_pitch, self.src.len()) || !fits(offset, pitch, len) {
-			return Err("screencopy buffer out of bounds");
+			.ok_or(CopyError::SourceOverflow {
+				x,
+				y,
+				src_pitch: self.src_pitch,
+			})?;
+		if !fits(first, self.src_pitch, self.src.len()) {
+			return Err(CopyError::BufferOutOfBounds {
+				offset: first,
+				pitch: self.src_pitch,
+				rows: h,
+				row_bytes: width,
+				len: self.src.len(),
+				is_src: true,
+			});
+		}
+		if !fits(offset, pitch, len) {
+			return Err(CopyError::BufferOutOfBounds {
+				offset,
+				pitch,
+				rows: h,
+				row_bytes: width,
+				len,
+				is_src: false,
+			});
 		}
 		let mut scratch = Vec::new();
 		let mut packed = Vec::new();
@@ -193,4 +364,75 @@ fn test_screencopy_target_packs_xrgb2101010() {
 	assert_eq!(word(2), (3u32 << 30) | (1023 << 20));
 	assert_eq!(word(3), (3u32 << 30) | (1023 << 10));
 	assert_eq!(word(4), (3u32 << 30) | 1023);
+}
+
+#[test]
+fn test_screencopy_target_copy_error_display_and_classification() {
+	let layout = CopyError::InvalidDmabufLayout {
+		expected_w: 1920,
+		expected_h: 1080,
+		got_w: 1280,
+		got_h: 720,
+		linear: false,
+		fourcc: 0x3432_5258,
+		modifier: 0x0100_0000_0000_0001,
+	};
+	assert!(layout.is_buffer_constraint());
+	let msg = layout.to_string();
+	assert!(msg.contains("1920x1080"));
+	assert!(msg.contains("1280x720"));
+	assert!(msg.contains("linear=false"));
+
+	let size = CopyError::SizeMismatch {
+		expected_w: 800,
+		expected_h: 600,
+		got_w: 640,
+		got_h: 480,
+	};
+	assert!(size.is_buffer_constraint());
+	assert!(size.to_string().contains("800x600"));
+	assert!(size.to_string().contains("640x480"));
+
+	let oob = CopyError::BufferOutOfBounds {
+		offset: 4,
+		pitch: 12,
+		rows: 2,
+		row_bytes: 8,
+		len: 20,
+		is_src: false,
+	};
+	assert!(oob.is_buffer_constraint());
+	assert!(oob.to_string().contains("destination"));
+	assert!(oob.to_string().contains("len=20"));
+
+	assert!(CopyError::MissingDmabufStride.is_buffer_constraint());
+	assert!(
+		CopyError::UnsupportedFormat {
+			format: Format::Rgb565
+		}
+		.is_buffer_constraint()
+	);
+	assert!(
+		CopyError::InvalidExtentOrStride {
+			w: 2,
+			h: 2,
+			pitch: 4,
+			min_pitch: 8,
+			src_pitch: 16,
+		}
+		.is_buffer_constraint()
+	);
+	assert!(
+		CopyError::SourceOverflow {
+			x: 1,
+			y: 2,
+			src_pitch: usize::MAX,
+		}
+		.is_buffer_constraint()
+	);
+
+	assert!(!CopyError::DmabufMapFailed.is_buffer_constraint());
+	assert!(!CopyError::DmabufSyncStartFailed.is_buffer_constraint());
+	assert!(!CopyError::DmabufSyncEndFailed.is_buffer_constraint());
+	assert!(!CopyError::BufferAccessFailed.is_buffer_constraint());
 }
