@@ -143,6 +143,30 @@ pub struct Outcome {
 	pub scaled: Option<ScaledLayer>,
 }
 
+/// True when the mapped gamescope toplevel has a child subsurface that
+/// opaquely covers the whole output and has no backdrop/glass regions.
+pub fn has_opaque_covering_child(
+	scene: &Scene,
+	children: &WindowChildren,
+	output: (u32, u32),
+) -> bool {
+	let Some(mapped) = scene.mapped.as_ref() else {
+		return false;
+	};
+	let Some(subs) = children.get(mapped) else {
+		return false;
+	};
+	if crate::material::has_hint_tree(mapped) {
+		return false;
+	}
+	let px = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
+	subs.iter().any(|sub| {
+		content_layer(scene, sub, px).is_some_and(|(layer, _, _)| {
+			layer.has_content && layer.opaque && covers(&layer, output)
+		})
+	})
+}
+
 /// Build the content-layer list from the mapped gamescope toplevel's children
 /// and decide whether the base layer can be scanned out 1:1.
 pub fn select(scene: &Scene, children: &WindowChildren, output: (u32, u32)) -> Outcome {

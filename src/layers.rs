@@ -180,6 +180,9 @@ impl Scene {
 	/// whole output opaquely and has no backdrop/glass regions.
 	/// Translucent or blurred fullscreen surfaces keep lower panels.
 	pub fn fullscreen_covers_lower(&self) -> bool {
+		if self.fullscreen && self.gamescope && self.gamescope_covers_output {
+			return true;
+		}
 		let Some(surface) = &self.mapped else {
 			return false;
 		};
@@ -201,6 +204,17 @@ impl Scene {
 			&& blit.origin[1] <= 0
 			&& blit.origin[1] as f32 + blit.dst[1] as f32 >= full_h;
 		blit.opaque && covers && !crate::material::has_hint_tree(surface)
+	}
+	pub fn update_gamescope_coverage(&mut self, children: &WindowChildren) {
+		self.gamescope_covers_output = if self.fullscreen && self.gamescope {
+			let full = (
+				(self.size.0 as f64 * self.scale.factor()).round() as u32,
+				(self.size.1 as f64 * self.scale.factor()).round() as u32,
+			);
+			crate::gamescope::has_opaque_covering_child(self, children, full)
+		} else {
+			false
+		};
 	}
 	pub fn work_area(&self) -> Rect {
 		let mut area = self.full_area();
@@ -541,6 +555,7 @@ impl App {
 			}
 		} else if let Some(scene) = self.scenes.iter_mut().find(|s| s.contains(&root)) {
 			scene.damage_surface(&root);
+			scene.update_gamescope_coverage(&self.window_children);
 		}
 		true
 	}
@@ -728,4 +743,23 @@ fn test_layers_panel_visible_fullscreen_covers_lower() {
 	for layer in [Layer::Background, Layer::Bottom, Layer::Top, Layer::Overlay] {
 		assert!(panel_visible(true, false, layer, true));
 	}
+}
+
+#[test]
+fn test_layers_panel_visible_gamescope_covers_output() -> crate::Result<()> {
+	use smithay::reexports::wayland_server::Display;
+	let display = Display::<App>::new()?;
+	let mut scene = Scene::new(&display.handle(), "test");
+	scene.fullscreen = true;
+	scene.gamescope = true;
+	scene.gamescope_covers_output = true;
+	assert!(scene.fullscreen_covers_lower());
+	// Turning off coverage falls back to the mapped anchor surface check (none here).
+	scene.gamescope_covers_output = false;
+	assert!(!scene.fullscreen_covers_lower());
+	// Non-gamescope ignores the cached gamescope flag.
+	scene.gamescope = false;
+	scene.gamescope_covers_output = true;
+	assert!(!scene.fullscreen_covers_lower());
+	Ok(())
 }

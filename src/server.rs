@@ -719,6 +719,7 @@ impl App {
 		self.scenes[i].output.leave(surface);
 		self.scenes[i].mapped = None;
 		self.scenes[i].gamescope = false;
+		self.scenes[i].gamescope_covers_output = false;
 		self.scenes[i].direct = None;
 		self.scenes[i].frame = None;
 		self.scenes[i].invalidate();
@@ -889,6 +890,7 @@ impl App {
 					.windows
 					.get(surface)
 					.is_some_and(|w| crate::gamescope::is_gamescope(&w.app_id));
+				self.scenes[i].update_gamescope_coverage(&self.window_children);
 				self.scenes[i].scale.notify(surface);
 				if self.scenes[i].floating {
 					let size = smithay::wayland::shm::with_buffer_contents(&buffer, |_, _, d| {
@@ -1586,6 +1588,7 @@ impl App {
 				.windows
 				.get(surface)
 				.is_some_and(|w| crate::gamescope::is_gamescope(&w.app_id));
+			self.scenes[i].update_gamescope_coverage(&self.window_children);
 			self.scenes[i].scale.notify(surface);
 		}
 		self.configure_windows();

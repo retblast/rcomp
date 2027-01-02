@@ -15,6 +15,9 @@ pub struct Scene {
 	/// Set while the mapped toplevel is gamescope (app_id "gamescope"), so the
 	/// KMS backend can try direct scanout of its content layer.
 	pub gamescope: bool,
+	/// Cached flag indicating a gamescope child subsurface opaquely covers the
+	/// whole output with no backdrop/glass regions.
+	pub gamescope_covers_output: bool,
 	pub panels: Vec<crate::layers::Panel>,
 	/// Staged popups of toplevel windows on this output.
 	pub popups: Vec<crate::layers::popups::Frame>,
@@ -58,6 +61,7 @@ impl Scene {
 			popups: Vec::new(),
 			fullscreen: false,
 			gamescope: false,
+			gamescope_covers_output: false,
 			scale: Scale::ONE,
 			size: (800, 600),
 			floating: false,
@@ -411,6 +415,7 @@ impl Scene {
 		self.frame = window.frame;
 		self.direct = window.direct;
 		self.gamescope = window.gamescope;
+		self.gamescope_covers_output = false;
 		self.invalidate();
 	}
 }
