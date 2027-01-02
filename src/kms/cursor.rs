@@ -1,8 +1,8 @@
-//! Hardware cursor for the atomic KMS backend. Commit moves on the cursor plane
-//! separately from primary flips, deferring updates on `EBUSY`.
+//! Hardware cursor for the atomic KMS backend. Stage cursor buffers and plane
+//! updates here while the KMS thread owns all atomic commits.
 use super::{
 	Card, Output,
-	plane::{AtomicOutput, PlaneRect, is_busy},
+	plane::{CursorPlaneUpdate, PlaneRect},
 };
 use crate::pointer_image::{Image, Pointer};
 use crate::{Result, outputs::Scene};
@@ -81,7 +81,9 @@ pub(super) struct Cursor {
 	initialized: bool,
 	failed: bool,
 	forced: bool,
-	pub(super) deferred: bool,
+	next_seq: u64,
+	pending_seq: Option<u64>,
+	hw_ready: bool,
 	pub(super) dirty: bool,
 	pub(super) overlay: Option<crate::scanout::Overlay>,
 }
@@ -111,13 +113,12 @@ impl Cursor {
 	pub fn invalidate(&mut self) {
 		self.initialized = false;
 		self.failed = false;
-		self.deferred = false;
+		self.pending_seq = None;
+		self.hw_ready = false;
 	}
-	pub fn disable(&mut self, card: &Card, atomic: &AtomicOutput) -> Result<()> {
-		self.deferred = false;
-		if self.buffer.is_some() {
-			let _ = atomic.set_cursor(card, None, (0, 0));
-		}
+	pub fn disable(&mut self, card: &Card) -> Result<()> {
+		self.pending_seq = None;
+		self.hw_ready = false;
 		if let Some((spare, fb)) = self.spare.take() {
 			card.destroy_framebuffer(fb)?;
 			card.destroy_dumb_buffer(spare)?;
@@ -128,15 +129,34 @@ impl Cursor {
 		}
 		Ok(())
 	}
-	pub fn update(
+	pub fn mark_committed(&mut self, cursor_seq: u64) -> bool {
+		if self.pending_seq == Some(cursor_seq) {
+			self.pending_seq = None;
+		}
+		self.hw_ready = true;
+		!self.failed && !self.forced
+	}
+	pub fn mark_failed(&mut self, card: &Card, output_name: &str, cursor_seq: u64, error: &str) {
+		if self
+			.pending_seq
+			.is_some_and(|pending| pending != cursor_seq)
+		{
+			return;
+		}
+		eprintln!("{output_name} hardware cursor unavailable: {error}");
+		self.failed = true;
+		self.pending_seq = None;
+		let _ = self.disable(card);
+	}
+	pub fn stage(
 		&mut self,
 		card: &Card,
 		output: &Output,
-		atomic: &AtomicOutput,
+		has_hw_plane: bool,
 		scene: &Scene,
 		pointer: &Pointer,
 		stats: bool,
-	) -> bool {
+	) -> Option<(u64, CursorPlaneUpdate)> {
 		let scale = output.scale.factor();
 		let image = pointer.image.as_ref();
 		let pos = pointer.position.and_then(|(x, y)| {
@@ -151,11 +171,11 @@ impl Cursor {
 			))
 		});
 		if self.initialized
-			&& !self.deferred
+			&& self.pending_seq.is_none()
 			&& self.position == pos
 			&& (pos.is_none() || self.image.as_ref() == image)
 		{
-			return false;
+			return None;
 		}
 		let changed = self.image.as_ref() != image;
 		let hotspot = image.map_or((0, 0), |i| {
@@ -164,24 +184,34 @@ impl Cursor {
 				(i.hotspot.1 * scale).round() as i32,
 			)
 		});
-		let mut busy = false;
+		if !has_hw_plane && !self.failed && !self.forced {
+			eprintln!(
+				"{} hardware cursor unavailable: no hardware cursor plane available",
+				output.name
+			);
+			self.failed = true;
+			let _ = self.disable(card);
+		}
+		let mut staged = None;
 		if !self.failed && !self.forced {
-			match self.apply(card, output, atomic, pos, image, hotspot) {
-				Ok(true) => self.deferred = false,
-				Ok(false) => {
-					self.deferred = true;
-					busy = true;
+			match self.prepare_plane_update(card, output, pos, image, hotspot) {
+				Ok(update) => {
+					if let Some(update) = update {
+						self.next_seq = self.next_seq.wrapping_add(1);
+						if self.next_seq == 0 {
+							self.next_seq = 1;
+						}
+						let seq = self.next_seq;
+						self.pending_seq = Some(seq);
+						staged = Some((seq, update));
+					}
 				}
 				Err(err) => {
 					eprintln!("{} hardware cursor unavailable: {err}", output.name);
 					self.failed = true;
-					self.deferred = false;
-					let _ = self.disable(card, atomic);
+					let _ = self.disable(card);
 				}
 			}
-		}
-		if busy {
-			return false;
 		}
 		if self.failed || self.forced {
 			if let Some((x, y)) = pos {
@@ -222,18 +252,16 @@ impl Cursor {
 		}
 		self.position = pos;
 		self.initialized = true;
-		// A software cursor becomes visible only on its next page flip.
-		!self.failed && !self.forced
+		staged
 	}
-	fn apply(
+	fn prepare_plane_update(
 		&mut self,
 		card: &Card,
 		output: &Output,
-		atomic: &AtomicOutput,
 		pos: Option<(i32, i32)>,
 		image: Option<&Image>,
 		hotspot: (i32, i32),
-	) -> Result<bool> {
+	) -> Result<Option<CursorPlaneUpdate>> {
 		let side = SIDE as u32;
 		let Some(pos) = pos else {
 			if let Some((_, fb)) = self.buffer.as_ref()
@@ -245,17 +273,12 @@ impl Cursor {
 					(0, 0, side, side),
 					(-(SIDE as i32), -(SIDE as i32), side, side),
 				);
-				if let Err(err) = atomic.set_cursor(card, Some(&rect), (0, 0)) {
-					if is_busy(&err) {
-						return Ok(false);
-					}
-					return atomic
-						.set_cursor(card, None, (0, 0))
-						.map(|()| true)
-						.map_err(Into::into);
-				}
+				return Ok(Some(CursorPlaneUpdate {
+					rect: Some(rect),
+					hotspot: (0, 0),
+				}));
 			}
-			return Ok(true);
+			return Ok(None);
 		};
 		let scale = output.scale.factor();
 		let changed = self.buffer.is_none() || self.image.as_ref() != image;
@@ -299,11 +322,10 @@ impl Cursor {
 				side,
 			),
 		);
-		match atomic.set_cursor(card, Some(&rect), hotspot) {
-			Ok(()) => Ok(true),
-			Err(err) if is_busy(&err) => Ok(false),
-			Err(err) => Err(err.into()),
-		}
+		Ok(Some(CursorPlaneUpdate {
+			rect: Some(rect),
+			hotspot,
+		}))
 	}
 }
 

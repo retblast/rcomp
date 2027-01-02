@@ -1,14 +1,17 @@
 //! Transactional DRM atomic color-property commits (`max bpc`, `Colorspace`,
 //! `HDR_OUTPUT_METADATA`).
 
-use super::Card;
+use super::{
+	Card,
+	thread::{CommitHandle, RawColorOp},
+};
 use crate::color::{
 	KmsColorState, KmsPlaneCaps,
 	link::{ConnectorColorspace, KmsBackend, LinkError},
 };
 use drm::{
 	buffer::DrmFourcc,
-	control::{AtomicCommitFlags, Device, atomic::AtomicModeReq, connector, crtc, property},
+	control::{AtomicCommitFlags, Device, connector, crtc, property},
 };
 
 /// Known Linux DRM kernel driver families for color capability policy.
@@ -171,6 +174,7 @@ impl ColorProps {
 /// Resolves connector color properties and executes atomic `TEST_ONLY` + commit.
 pub(super) struct DrmColorBackend<'a> {
 	card: &'a Card,
+	commit: &'a CommitHandle,
 	connector: connector::Handle,
 	props: &'a mut ColorProps,
 }
@@ -178,38 +182,46 @@ pub(super) struct DrmColorBackend<'a> {
 impl<'a> DrmColorBackend<'a> {
 	pub(super) fn with_props(
 		card: &'a Card,
+		commit: &'a CommitHandle,
 		connector: connector::Handle,
 		props: &'a mut ColorProps,
 	) -> Self {
 		Self {
 			card,
+			commit,
 			connector,
 			props,
 		}
 	}
 
-	fn build_request(&self, state: &KmsColorState, blob_id: u64) -> AtomicModeReq {
-		let mut req = AtomicModeReq::new();
-		if let Some(prop) = self.props.max_bpc_prop {
-			req.add_property(
-				self.connector,
-				prop,
-				property::Value::UnsignedRange(u64::from(state.max_bpc)),
-			);
+	fn build_commit_op(
+		&self,
+		flags: AtomicCommitFlags,
+		state: &KmsColorState,
+		blob_id: u64,
+	) -> RawColorOp {
+		let max_bpc = self
+			.props
+			.max_bpc_prop
+			.map(|prop| (prop, u64::from(state.max_bpc)));
+		let colorspace = self
+			.props
+			.colorspace_prop
+			.and_then(|(prop, default_val, bt2020_val)| {
+				let value = match state.colorspace {
+					ConnectorColorspace::Bt2020Rgb => bt2020_val.or(default_val),
+					ConnectorColorspace::Default => default_val,
+				};
+				value.map(|v| (prop, v))
+			});
+		let hdr_metadata = self.props.hdr_metadata_prop.map(|prop| (prop, blob_id));
+		RawColorOp::Commit {
+			flags,
+			connector: self.connector,
+			max_bpc,
+			colorspace,
+			hdr_metadata,
 		}
-		if let Some((prop, default_val, bt2020_val)) = self.props.colorspace_prop {
-			let value = match state.colorspace {
-				ConnectorColorspace::Bt2020Rgb => bt2020_val.or(default_val),
-				ConnectorColorspace::Default => default_val,
-			};
-			if let Some(v) = value {
-				req.add_property(self.connector, prop, property::Value::Unknown(v));
-			}
-		}
-		if let Some(prop) = self.props.hdr_metadata_prop {
-			req.add_property(self.connector, prop, property::Value::Blob(blob_id));
-		}
-		req
 	}
 
 	fn create_blob(&self, state: &KmsColorState) -> Result<Option<u64>, LinkError> {
@@ -242,16 +254,14 @@ impl<'a> DrmColorBackend<'a> {
 impl KmsBackend for DrmColorBackend<'_> {
 	fn test_atomic(&self, state: &KmsColorState) -> Result<(), LinkError> {
 		let blob = self.create_blob(state)?;
-		let req = self.build_request(state, blob.unwrap_or(0));
-		let res = self
-			.card
-			.atomic_commit(
-				AtomicCommitFlags::TEST_ONLY | AtomicCommitFlags::ALLOW_MODESET,
-				req,
-			)
-			.map_err(|e| LinkError {
-				message: format!("atomic color test failed: {e}"),
-			});
+		let op = self.build_commit_op(
+			AtomicCommitFlags::TEST_ONLY | AtomicCommitFlags::ALLOW_MODESET,
+			state,
+			blob.unwrap_or(0),
+		);
+		let res = self.commit.commit_color(op).map_err(|e| LinkError {
+			message: format!("atomic color test failed: {e}"),
+		});
 		if let Some(id) = blob {
 			self.destroy_blob(id);
 		}
@@ -261,13 +271,10 @@ impl KmsBackend for DrmColorBackend<'_> {
 	fn commit_atomic(&mut self, state: &KmsColorState) -> Result<(), LinkError> {
 		let blob = self.create_blob(state)?;
 		let blob_id = blob.unwrap_or(0);
-		let req = self.build_request(state, blob_id);
-		let res = self
-			.card
-			.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)
-			.map_err(|e| LinkError {
-				message: format!("atomic color commit failed: {e}"),
-			});
+		let op = self.build_commit_op(AtomicCommitFlags::ALLOW_MODESET, state, blob_id);
+		let res = self.commit.commit_color(op).map_err(|e| LinkError {
+			message: format!("atomic color commit failed: {e}"),
+		});
 		if res.is_err() {
 			if let Some(id) = blob {
 				self.destroy_blob(id);

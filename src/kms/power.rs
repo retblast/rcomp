@@ -1,6 +1,6 @@
 //! Atomic KMS CRTC power control. Retain mode, connector link, and locked scanout
 //! across sleep by toggling CRTC `ACTIVE`.
-use super::{Card, DisplayHead};
+use super::{DisplayHead, thread::CommitHandle};
 use std::time::Duration;
 
 pub(super) fn delay() -> crate::Result<Duration> {
@@ -12,8 +12,8 @@ pub(super) fn delay() -> crate::Result<Duration> {
 }
 
 impl DisplayHead {
-	pub(super) fn set_sleep(&mut self, card: &Card, sleep: bool) -> crate::Result<()> {
-		self.atomic.set_active(card, !sleep)?;
+	pub(super) fn set_sleep(&mut self, commit: &CommitHandle, sleep: bool) -> crate::Result<()> {
+		commit.set_power(self.output.crtc, !sleep)?;
 		self.asleep = sleep;
 		eprintln!(
 			"KMS power {} {}",

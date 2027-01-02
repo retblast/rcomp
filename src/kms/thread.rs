@@ -1,0 +1,808 @@
+//! Dedicated DRM atomic commit thread and wake-pipe handle.
+//!
+//! All `atomic_commit` ioctls and `Event::PageFlip` reads run on the
+//! `"rcomp-kms"` thread so the main compositor loop never blocks on the kernel
+//! modesetting lock.
+
+use super::Card;
+use super::plane::{AtomicOutput, CursorPlaneUpdate, PlaneRect, is_busy};
+use drm::control::{
+	AtomicCommitFlags, Device, Event, Mode, atomic::AtomicModeReq, connector, crtc, property,
+};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::{Errno, read, write};
+use std::collections::HashMap;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const EBUSY_RETRY_TIMEOUT: Timespec = Timespec {
+	tv_sec: 0,
+	tv_nsec: 4_000_000,
+};
+
+/// A queued primary-plane page-flip request for one CRTC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PrimaryCommit {
+	pub seq: u64,
+	pub rect: PlaneRect,
+}
+
+/// A raw connector color-property commit executed on the KMS thread.
+pub(super) enum RawColorOp {
+	Commit {
+		flags: AtomicCommitFlags,
+		connector: connector::Handle,
+		max_bpc: Option<(property::Handle, u64)>,
+		colorspace: Option<(property::Handle, u64)>,
+		hdr_metadata: Option<(property::Handle, u64)>,
+	},
+}
+
+/// Events emitted by the KMS commit thread back to the main loop.
+#[derive(Debug)]
+pub(super) enum KmsEvent {
+	Flipped {
+		crtc: crtc::Handle,
+		seq: Option<u64>,
+		cursor_seq: Option<u64>,
+		frame: u32,
+		duration: Duration,
+	},
+	CursorCommitted {
+		crtc: crtc::Handle,
+		cursor_seq: u64,
+	},
+	PrimaryFailed {
+		crtc: crtc::Handle,
+		seq: u64,
+		error: String,
+	},
+	CursorFailed {
+		crtc: crtc::Handle,
+		cursor_seq: u64,
+		error: String,
+	},
+	DeviceLost(String),
+}
+
+enum Command {
+	SetActive {
+		active: bool,
+		ack: SyncSender<io::Result<()>>,
+	},
+	RegisterOutput {
+		crtc: crtc::Handle,
+		atomic: Box<AtomicOutput>,
+		ack: SyncSender<io::Result<()>>,
+	},
+	EnableOutput {
+		crtc: crtc::Handle,
+		mode: Mode,
+		rect: PlaneRect,
+		ack: SyncSender<io::Result<()>>,
+	},
+	DisableOutput {
+		crtc: crtc::Handle,
+		ack: SyncSender<io::Result<()>>,
+	},
+	SetPower {
+		crtc: crtc::Handle,
+		active: bool,
+		ack: SyncSender<io::Result<()>>,
+	},
+	CommitColor {
+		op: RawColorOp,
+		ack: SyncSender<io::Result<()>>,
+	},
+	TestPlane {
+		crtc: crtc::Handle,
+		rect: PlaneRect,
+		ack: SyncSender<io::Result<()>>,
+	},
+	SubmitPrimary {
+		crtc: crtc::Handle,
+		commit: PrimaryCommit,
+	},
+	SubmitCursor {
+		crtc: crtc::Handle,
+		cursor_seq: u64,
+		update: CursorPlaneUpdate,
+	},
+	ClearCursor {
+		crtc: crtc::Handle,
+	},
+	Shutdown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlushAction {
+	Primary {
+		commit: PrimaryCommit,
+		cursor: Option<(u64, CursorPlaneUpdate)>,
+	},
+	Cursor {
+		cursor_seq: u64,
+		update: CursorPlaneUpdate,
+	},
+}
+
+/// Per-CRTC commit mailbox state machine.
+///
+/// Tracks whether a page flip is currently in flight and holds at most one
+/// pending primary commit and one latest-wins pending cursor update.
+#[derive(Clone, Debug, Default)]
+struct CrtcMailbox {
+	in_flight: bool,
+	in_flight_seq: Option<u64>,
+	in_flight_cursor_seq: Option<u64>,
+	pending_primary: Option<PrimaryCommit>,
+	pending_cursor: Option<(u64, CursorPlaneUpdate)>,
+	retry_pending: bool,
+}
+
+impl CrtcMailbox {
+	fn submit_primary(&mut self, commit: PrimaryCommit) {
+		self.pending_primary = Some(commit);
+	}
+
+	fn submit_cursor(&mut self, cursor_seq: u64, update: CursorPlaneUpdate) {
+		self.pending_cursor = Some((cursor_seq, update));
+	}
+
+	fn clear_cursor(&mut self) {
+		self.pending_cursor = None;
+	}
+
+	fn next_action(&self) -> Option<FlushAction> {
+		if self.in_flight {
+			return None;
+		}
+		if let Some(commit) = self.pending_primary {
+			return Some(FlushAction::Primary {
+				commit,
+				cursor: self.pending_cursor,
+			});
+		}
+		if let Some((cursor_seq, update)) = self.pending_cursor {
+			return Some(FlushAction::Cursor { cursor_seq, update });
+		}
+		None
+	}
+
+	fn mark_primary_submitted(&mut self, seq: u64, cursor_seq: Option<u64>) {
+		self.pending_primary = None;
+		if cursor_seq.is_some() {
+			self.pending_cursor = None;
+		}
+		self.in_flight = true;
+		self.in_flight_seq = Some(seq);
+		self.in_flight_cursor_seq = cursor_seq;
+		self.retry_pending = false;
+	}
+
+	fn mark_cursor_submitted(&mut self) {
+		self.pending_cursor = None;
+		self.retry_pending = false;
+	}
+
+	fn on_ebusy(&mut self) {
+		self.retry_pending = true;
+	}
+
+	fn on_primary_failed(&mut self) {
+		self.pending_primary = None;
+		self.retry_pending = false;
+	}
+
+	fn on_cursor_failed(&mut self) {
+		self.pending_cursor = None;
+		self.retry_pending = false;
+	}
+
+	fn on_page_flip(&mut self) -> (Option<u64>, Option<u64>) {
+		self.in_flight = false;
+		(self.in_flight_seq.take(), self.in_flight_cursor_seq.take())
+	}
+
+	fn clear_in_flight(&mut self) {
+		self.in_flight = false;
+		self.in_flight_seq = None;
+		self.in_flight_cursor_seq = None;
+		self.retry_pending = false;
+	}
+}
+
+struct OutputSlot {
+	atomic: AtomicOutput,
+	mailbox: CrtcMailbox,
+}
+
+/// Handle owned by the main thread to talk to the `"rcomp-kms"` thread.
+pub(super) struct CommitHandle {
+	cmd_tx: Sender<Command>,
+	cmd_wake_wr: OwnedFd,
+	evt_rx: Receiver<KmsEvent>,
+	evt_wake_rd: OwnedFd,
+	join: Option<JoinHandle<()>>,
+}
+
+impl CommitHandle {
+	/// Spawn the dedicated `"rcomp-kms"` commit thread using a cloned card fd.
+	pub(super) fn spawn(card: &Card) -> io::Result<Self> {
+		let cloned_card = Card(card.0.try_clone()?);
+		let (cmd_wake_rd, cmd_wake_wr) = wake_pair()?;
+		let (evt_wake_rd, evt_wake_wr) = wake_pair()?;
+		let (cmd_tx, cmd_rx) = mpsc::channel();
+		let (evt_tx, evt_rx) = mpsc::channel();
+
+		let join = thread::Builder::new()
+			.name("rcomp-kms".into())
+			.spawn(move || {
+				run_kms_thread(cloned_card, cmd_rx, cmd_wake_rd, evt_tx, evt_wake_wr);
+			})?;
+
+		Ok(Self {
+			cmd_tx,
+			cmd_wake_wr,
+			evt_rx,
+			evt_wake_rd,
+			join: Some(join),
+		})
+	}
+
+	/// Readable fd that signals when `drain_events()` has pending events.
+	pub(super) fn wake_fd(&self) -> BorrowedFd<'_> {
+		self.evt_wake_rd.as_fd()
+	}
+
+	/// Drain the event wake pipe and return all queued `KmsEvent`s.
+	pub(super) fn drain_events(&self) -> Vec<KmsEvent> {
+		drain_pipe(&self.evt_wake_rd);
+		let mut events = Vec::new();
+		while let Ok(evt) = self.evt_rx.try_recv() {
+			events.push(evt);
+		}
+		events
+	}
+
+	pub(super) fn set_active(&self, active: bool) -> io::Result<()> {
+		self.send_sync(|ack| Command::SetActive { active, ack })
+	}
+
+	pub(super) fn register_output(
+		&self,
+		crtc: crtc::Handle,
+		atomic: AtomicOutput,
+	) -> io::Result<()> {
+		self.send_sync(|ack| Command::RegisterOutput {
+			crtc,
+			atomic: Box::new(atomic),
+			ack,
+		})
+	}
+
+	pub(super) fn enable_output(
+		&self,
+		crtc: crtc::Handle,
+		mode: Mode,
+		rect: PlaneRect,
+	) -> io::Result<()> {
+		self.send_sync(|ack| Command::EnableOutput {
+			crtc,
+			mode,
+			rect,
+			ack,
+		})
+	}
+
+	pub(super) fn disable_output(&self, crtc: crtc::Handle) -> io::Result<()> {
+		self.send_sync(|ack| Command::DisableOutput { crtc, ack })
+	}
+
+	pub(super) fn set_power(&self, crtc: crtc::Handle, active: bool) -> io::Result<()> {
+		self.send_sync(|ack| Command::SetPower { crtc, active, ack })
+	}
+
+	pub(super) fn commit_color(&self, op: RawColorOp) -> io::Result<()> {
+		self.send_sync(|ack| Command::CommitColor { op, ack })
+	}
+
+	pub(super) fn test_plane(&self, crtc: crtc::Handle, rect: PlaneRect) -> io::Result<()> {
+		self.send_sync(|ack| Command::TestPlane { crtc, rect, ack })
+	}
+
+	pub(super) fn submit_primary(&self, crtc: crtc::Handle, commit: PrimaryCommit) {
+		if self
+			.cmd_tx
+			.send(Command::SubmitPrimary { crtc, commit })
+			.is_ok()
+		{
+			signal_pipe(&self.cmd_wake_wr);
+		}
+	}
+
+	pub(super) fn submit_cursor(
+		&self,
+		crtc: crtc::Handle,
+		cursor_seq: u64,
+		update: CursorPlaneUpdate,
+	) {
+		if self
+			.cmd_tx
+			.send(Command::SubmitCursor {
+				crtc,
+				cursor_seq,
+				update,
+			})
+			.is_ok()
+		{
+			signal_pipe(&self.cmd_wake_wr);
+		}
+	}
+
+	pub(super) fn clear_cursor(&self, crtc: crtc::Handle) {
+		if self.cmd_tx.send(Command::ClearCursor { crtc }).is_ok() {
+			signal_pipe(&self.cmd_wake_wr);
+		}
+	}
+
+	fn send_sync(
+		&self,
+		make_cmd: impl FnOnce(SyncSender<io::Result<()>>) -> Command,
+	) -> io::Result<()> {
+		let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+		self.cmd_tx
+			.send(make_cmd(ack_tx))
+			.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "KMS thread stopped"))?;
+		signal_pipe(&self.cmd_wake_wr);
+		ack_rx
+			.recv()
+			.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "KMS thread stopped"))?
+	}
+}
+
+impl Drop for CommitHandle {
+	fn drop(&mut self) {
+		let _ = self.cmd_tx.send(Command::Shutdown);
+		signal_pipe(&self.cmd_wake_wr);
+		if let Some(join) = self.join.take() {
+			let _ = join.join();
+		}
+	}
+}
+
+fn wake_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+	let (rd, wr) = UnixStream::pair()?;
+	rd.set_nonblocking(true)?;
+	wr.set_nonblocking(true)?;
+	Ok((OwnedFd::from(rd), OwnedFd::from(wr)))
+}
+
+fn signal_pipe(fd: &OwnedFd) {
+	let byte = [1u8; 1];
+	let _ = write(fd, &byte);
+}
+
+fn drain_pipe(fd: &OwnedFd) {
+	let mut buf = [0u8; 64];
+	loop {
+		match read(fd, &mut buf) {
+			Ok(0) => break,
+			Ok(_) => continue,
+			Err(Errno::AGAIN | Errno::INTR) => break,
+			Err(_) => break,
+		}
+	}
+}
+
+fn emit_event(evt_tx: &Sender<KmsEvent>, evt_wake_wr: &OwnedFd, event: KmsEvent) {
+	if evt_tx.send(event).is_ok() {
+		signal_pipe(evt_wake_wr);
+	}
+}
+
+fn run_kms_thread(
+	card: Card,
+	cmd_rx: Receiver<Command>,
+	cmd_wake_rd: OwnedFd,
+	evt_tx: Sender<KmsEvent>,
+	evt_wake_wr: OwnedFd,
+) {
+	let mut outputs: HashMap<crtc::Handle, OutputSlot> = HashMap::new();
+	let mut active = true;
+	let mut running = true;
+
+	while running {
+		let needs_retry = active && outputs.values().any(|slot| slot.mailbox.retry_pending);
+		let timeout = if needs_retry {
+			Some(&EBUSY_RETRY_TIMEOUT)
+		} else {
+			None
+		};
+
+		let mut poll_fds = [
+			PollFd::new(&cmd_wake_rd, PollFlags::IN),
+			PollFd::new(&card, PollFlags::IN),
+		];
+		match poll(&mut poll_fds, timeout) {
+			Ok(_) => {}
+			Err(Errno::INTR) => continue,
+			Err(err) => {
+				emit_event(
+					&evt_tx,
+					&evt_wake_wr,
+					KmsEvent::DeviceLost(format!("KMS poll failed: {err}")),
+				);
+				break;
+			}
+		}
+
+		let cmd_ready = poll_fds[0].revents().contains(PollFlags::IN);
+		let drm_ready = poll_fds[1].revents().contains(PollFlags::IN);
+
+		if cmd_ready {
+			drain_pipe(&cmd_wake_rd);
+			while let Ok(cmd) = cmd_rx.try_recv() {
+				match cmd {
+					Command::SetActive {
+						active: new_active,
+						ack,
+					} => {
+						active = new_active;
+						let _ = ack.send(Ok(()));
+					}
+					Command::RegisterOutput { crtc, atomic, ack } => {
+						outputs.insert(
+							crtc,
+							OutputSlot {
+								atomic: *atomic,
+								mailbox: CrtcMailbox::default(),
+							},
+						);
+						let _ = ack.send(Ok(()));
+					}
+					Command::EnableOutput {
+						crtc,
+						mode,
+						rect,
+						ack,
+					} => {
+						let res = if let Some(slot) = outputs.get_mut(&crtc) {
+							slot.atomic.enable(&card, &mode, &rect)
+						} else {
+							Err(io::Error::new(
+								io::ErrorKind::NotFound,
+								"unknown CRTC for enable_output",
+							))
+						};
+						let _ = ack.send(res);
+					}
+					Command::DisableOutput { crtc, ack } => {
+						let res = if let Some(mut slot) = outputs.remove(&crtc) {
+							slot.mailbox.clear_in_flight();
+							slot.atomic.disable(&card)
+						} else {
+							Ok(())
+						};
+						let _ = ack.send(res);
+					}
+					Command::SetPower {
+						crtc,
+						active: power_on,
+						ack,
+					} => {
+						let res = if let Some(slot) = outputs.get(&crtc) {
+							slot.atomic.set_active(&card, power_on)
+						} else {
+							Err(io::Error::new(
+								io::ErrorKind::NotFound,
+								"unknown CRTC for set_power",
+							))
+						};
+						let _ = ack.send(res);
+					}
+					Command::CommitColor { op, ack } => {
+						let res = apply_color_op(&card, op);
+						let _ = ack.send(res);
+					}
+					Command::TestPlane { crtc, rect, ack } => {
+						let res = if let Some(slot) = outputs.get(&crtc) {
+							slot.atomic.test_plane(&card, &rect)
+						} else {
+							Err(io::Error::new(
+								io::ErrorKind::NotFound,
+								"unknown CRTC for test_plane",
+							))
+						};
+						let _ = ack.send(res);
+					}
+					Command::SubmitPrimary { crtc, commit } => {
+						if let Some(slot) = outputs.get_mut(&crtc) {
+							slot.mailbox.submit_primary(commit);
+						}
+					}
+					Command::SubmitCursor {
+						crtc,
+						cursor_seq,
+						update,
+					} => {
+						if let Some(slot) = outputs.get_mut(&crtc) {
+							slot.mailbox.submit_cursor(cursor_seq, update);
+						}
+					}
+					Command::ClearCursor { crtc } => {
+						if let Some(slot) = outputs.get_mut(&crtc) {
+							slot.mailbox.clear_cursor();
+						}
+					}
+					Command::Shutdown => {
+						running = false;
+						break;
+					}
+				}
+			}
+		}
+
+		if !running {
+			break;
+		}
+
+		if drm_ready {
+			match card.receive_events() {
+				Ok(events) => {
+					for event in events {
+						if let Event::PageFlip(flip) = event {
+							let crtc = flip.crtc;
+							if let Some(slot) = outputs.get_mut(&crtc) {
+								let (seq, cursor_seq) = slot.mailbox.on_page_flip();
+								emit_event(
+									&evt_tx,
+									&evt_wake_wr,
+									KmsEvent::Flipped {
+										crtc,
+										seq,
+										cursor_seq,
+										frame: flip.frame,
+										duration: flip.duration,
+									},
+								);
+								if active {
+									flush_slot(&card, crtc, slot, &evt_tx, &evt_wake_wr);
+								}
+							}
+						}
+					}
+				}
+				Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+				Err(err) => {
+					emit_event(
+						&evt_tx,
+						&evt_wake_wr,
+						KmsEvent::DeviceLost(format!("DRM receive_events failed: {err}")),
+					);
+					break;
+				}
+			}
+		}
+
+		if active {
+			for (&crtc, slot) in &mut outputs {
+				flush_slot(&card, crtc, slot, &evt_tx, &evt_wake_wr);
+			}
+		}
+	}
+}
+
+fn apply_color_op(card: &Card, op: RawColorOp) -> io::Result<()> {
+	match op {
+		RawColorOp::Commit {
+			flags,
+			connector,
+			max_bpc,
+			colorspace,
+			hdr_metadata,
+		} => {
+			let mut req = AtomicModeReq::new();
+			if let Some((prop, value)) = max_bpc {
+				req.add_property(connector, prop, property::Value::UnsignedRange(value));
+			}
+			if let Some((prop, value)) = colorspace {
+				req.add_property(connector, prop, property::Value::Unknown(value));
+			}
+			if let Some((prop, blob_id)) = hdr_metadata {
+				req.add_property(connector, prop, property::Value::Blob(blob_id));
+			}
+			card.atomic_commit(flags, req)
+		}
+	}
+}
+
+fn flush_slot(
+	card: &Card,
+	crtc: crtc::Handle,
+	slot: &mut OutputSlot,
+	evt_tx: &Sender<KmsEvent>,
+	evt_wake_wr: &OwnedFd,
+) {
+	let Some(action) = slot.mailbox.next_action() else {
+		return;
+	};
+	match action {
+		FlushAction::Primary { commit, cursor } => {
+			let cursor_seq = cursor.map(|(seq, _)| seq);
+			let cursor_update = cursor.as_ref().map(|(_, update)| update);
+			match slot
+				.atomic
+				.flip_with_cursor(card, &commit.rect, cursor_update)
+			{
+				Ok(()) => {
+					slot.mailbox.mark_primary_submitted(commit.seq, cursor_seq);
+				}
+				Err(err) if is_busy(&err) => {
+					slot.mailbox.on_ebusy();
+				}
+				Err(err) => {
+					slot.mailbox.on_primary_failed();
+					emit_event(
+						evt_tx,
+						evt_wake_wr,
+						KmsEvent::PrimaryFailed {
+							crtc,
+							seq: commit.seq,
+							error: err.to_string(),
+						},
+					);
+				}
+			}
+		}
+		FlushAction::Cursor { cursor_seq, update } => {
+			match slot
+				.atomic
+				.set_cursor(card, update.rect.as_ref(), update.hotspot)
+			{
+				Ok(()) => {
+					slot.mailbox.mark_cursor_submitted();
+					emit_event(
+						evt_tx,
+						evt_wake_wr,
+						KmsEvent::CursorCommitted { crtc, cursor_seq },
+					);
+				}
+				Err(err) if is_busy(&err) => {
+					slot.mailbox.on_ebusy();
+				}
+				Err(err) => {
+					slot.mailbox.on_cursor_failed();
+					emit_event(
+						evt_tx,
+						evt_wake_wr,
+						KmsEvent::CursorFailed {
+							crtc,
+							cursor_seq,
+							error: err.to_string(),
+						},
+					);
+				}
+			}
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{CrtcMailbox, FlushAction, PrimaryCommit};
+	use crate::kms::plane::{CursorPlaneUpdate, PlaneRect};
+	use drm::control::framebuffer;
+	use std::num::NonZeroU32;
+
+	fn sample_rect() -> PlaneRect {
+		let fb = framebuffer::Handle::from(NonZeroU32::MIN);
+		PlaneRect::full(fb, (1920, 1080))
+	}
+
+	fn sample_cursor(hotspot: (i32, i32)) -> CursorPlaneUpdate {
+		CursorPlaneUpdate {
+			rect: Some(sample_rect()),
+			hotspot,
+		}
+	}
+
+	#[test]
+	fn test_kms_thread_mailbox_bundles_cursor_with_primary() {
+		let mut mailbox = CrtcMailbox::default();
+		let commit = PrimaryCommit {
+			seq: 7,
+			rect: sample_rect(),
+		};
+		let cursor = sample_cursor((4, 8));
+		mailbox.submit_primary(commit);
+		mailbox.submit_cursor(3, cursor);
+
+		assert_eq!(
+			mailbox.next_action(),
+			Some(FlushAction::Primary {
+				commit,
+				cursor: Some((3, cursor)),
+			})
+		);
+
+		mailbox.mark_primary_submitted(7, Some(3));
+		assert!(mailbox.in_flight);
+		assert_eq!(mailbox.in_flight_seq, Some(7));
+		assert_eq!(mailbox.in_flight_cursor_seq, Some(3));
+		assert_eq!(mailbox.pending_primary, None);
+		assert_eq!(mailbox.pending_cursor, None);
+	}
+
+	#[test]
+	fn test_kms_thread_mailbox_coalesces_cursor_latest_wins() {
+		let mut mailbox = CrtcMailbox::default();
+		let first = sample_cursor((1, 2));
+		let second = sample_cursor((9, 10));
+		mailbox.submit_cursor(1, first);
+		mailbox.submit_cursor(2, second);
+
+		assert_eq!(
+			mailbox.next_action(),
+			Some(FlushAction::Cursor {
+				cursor_seq: 2,
+				update: second,
+			})
+		);
+
+		mailbox.mark_cursor_submitted();
+		assert_eq!(mailbox.next_action(), None);
+	}
+
+	#[test]
+	fn test_kms_thread_mailbox_waits_for_flip_while_in_flight() {
+		let mut mailbox = CrtcMailbox::default();
+		let first = PrimaryCommit {
+			seq: 1,
+			rect: sample_rect(),
+		};
+		let second = PrimaryCommit {
+			seq: 2,
+			rect: sample_rect(),
+		};
+		mailbox.submit_primary(first);
+		mailbox.mark_primary_submitted(1, None);
+		mailbox.submit_primary(second);
+		mailbox.submit_cursor(5, sample_cursor((0, 0)));
+
+		assert_eq!(mailbox.next_action(), None);
+
+		let (seq, cursor_seq) = mailbox.on_page_flip();
+		assert_eq!(seq, Some(1));
+		assert_eq!(cursor_seq, None);
+		assert!(!mailbox.in_flight);
+		assert!(matches!(
+			mailbox.next_action(),
+			Some(FlushAction::Primary { commit, cursor: Some((5, _)) }) if commit == second
+		));
+	}
+
+	#[test]
+	fn test_kms_thread_mailbox_keeps_pending_on_ebusy() {
+		let mut mailbox = CrtcMailbox::default();
+		let commit = PrimaryCommit {
+			seq: 4,
+			rect: sample_rect(),
+		};
+		mailbox.submit_primary(commit);
+		mailbox.on_ebusy();
+
+		assert!(mailbox.retry_pending);
+		assert_eq!(
+			mailbox.next_action(),
+			Some(FlushAction::Primary {
+				commit,
+				cursor: None,
+			})
+		);
+	}
+}

@@ -1,7 +1,8 @@
 //! Hold the client buffer until the replacement page flip has completed.
 use super::{
 	Card, DisplayHead,
-	plane::{PlaneRect, is_busy},
+	plane::PlaneRect,
+	thread::{CommitHandle, PrimaryCommit},
 };
 use crate::{Result, direct::Frame, outputs::Scene};
 use drm::{
@@ -105,18 +106,14 @@ pub(super) struct ScanoutBuffer {
 
 pub(super) enum SubmitResult {
 	Submitted,
-	Prepared(framebuffer::Handle),
-	/// Rendered buffer could not flip yet because another commit on the CRTC
-	/// (such as a decoupled cursor update) is still in flight (`EBUSY`).
-	Busy(framebuffer::Handle),
-	/// Lock screen skipped during pre-render.
-	Skipped,
 }
 
 impl DisplayHead {
 	fn submit_direct(
 		&self,
 		card: &Card,
+		commit: &CommitHandle,
+		seq: u64,
 		frame: &Rc<Frame>,
 		(format, depth): (DrmFourcc, u32),
 		make_rect: impl FnOnce(framebuffer::Handle) -> Option<PlaneRect>,
@@ -138,76 +135,52 @@ impl DisplayHead {
 			card.destroy_framebuffer(fb)?;
 			return Ok(None);
 		};
-		if let Err(error) = self.atomic.flip(card, &rect) {
+		if let Err(err) = commit.test_plane(self.output.crtc, rect)
+			&& !super::plane::is_busy(&err)
+		{
+			eprintln!("KMS direct scanout unavailable: {err}");
 			card.destroy_framebuffer(fb)?;
-			return Err(error.into());
+			return Ok(None);
 		}
+		commit.submit_primary(self.output.crtc, PrimaryCommit { seq, rect });
 		Ok(Some(ScanoutBuffer {
 			fb,
 			_frame: frame.clone(),
 		}))
 	}
 
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "single rendering and submission path for primary plane flips"
+	)]
 	pub(super) fn submit(
 		&mut self,
 		card: &Card,
+		commit: &CommitHandle,
+		seq: u64,
 		app: &mut Scene,
 		parked: &mut [crate::outputs::Parked],
 		children: &crate::layers::WindowChildren,
 		lock: Option<Option<&crate::lock::Entry>>,
 		sliding: bool,
 	) -> Result<SubmitResult> {
-		self.submit_inner(card, app, parked, children, lock, sliding, true)
-	}
-
-	/// Pre-render the next frame into the spare 3rd buffer without submitting
-	/// an atomic flip while another flip is still in flight. Returns the
-	/// framebuffer handle to flip once the pending flip completes, or `Skipped`
-	/// when pre-rendering should be skipped (lock screen).
-	pub(super) fn prepare_next(
-		&mut self,
-		card: &Card,
-		app: &mut Scene,
-		parked: &mut [crate::outputs::Parked],
-		children: &crate::layers::WindowChildren,
-		lock: Option<Option<&crate::lock::Entry>>,
-		sliding: bool,
-	) -> Result<SubmitResult> {
-		if lock.is_some() {
-			return Ok(SubmitResult::Skipped);
-		}
-		self.submit_inner(card, app, parked, children, None, sliding, false)
-	}
-
-	/// Flip a previously pre-rendered framebuffer right after the pending flip
-	/// finishes. Returns `Ok(false)` when the CRTC is temporarily busy (`EBUSY`)
-	/// so the caller can keep the framebuffer queued and retry.
-	pub(super) fn flip_ready(&mut self, card: &Card, fb: framebuffer::Handle) -> Result<bool> {
-		let (w, h) = self.output.mode.size();
-		let rect = PlaneRect::full(fb, (u32::from(w), u32::from(h)));
-		match self.atomic.flip(card, &rect) {
-			Ok(()) => {
-				self.retired = self.front.take();
-				Ok(true)
-			}
-			Err(error) if is_busy(&error) => Ok(false),
-			Err(error) => Err(error.into()),
-		}
+		self.submit_inner(card, commit, seq, app, parked, children, lock, sliding)
 	}
 
 	#[expect(
 		clippy::too_many_arguments,
-		reason = "keeps submit and prepare_next on one rendering path"
+		reason = "keeps lock, direct, and composed rendering on one path"
 	)]
 	fn submit_inner(
 		&mut self,
 		card: &Card,
+		commit: &CommitHandle,
+		seq: u64,
 		app: &mut Scene,
 		parked: &mut [crate::outputs::Parked],
 		children: &crate::layers::WindowChildren,
 		lock: Option<Option<&crate::lock::Entry>>,
 		sliding: bool,
-		flip: bool,
 	) -> Result<SubmitResult> {
 		let stats = self.renderer.stats;
 		if let Some(entry) = lock {
@@ -231,16 +204,10 @@ impl DisplayHead {
 			let ready_fb = *fb;
 			let (w, h) = self.output.mode.size();
 			let rect = PlaneRect::full(ready_fb, (u32::from(w), u32::from(h)));
-			let outcome = match self.atomic.flip(card, &rect) {
-				Ok(()) => {
-					self.retired = self.front.take();
-					SubmitResult::Submitted
-				}
-				Err(error) if is_busy(&error) => SubmitResult::Busy(ready_fb),
-				Err(error) => return Err(error.into()),
-			};
+			commit.submit_primary(self.output.crtc, PrimaryCommit { seq, rect });
+			self.retired = self.front.take();
 			self.back = (self.back + 1) % super::BUFFER_COUNT;
-			return Ok(outcome);
+			return Ok(SubmitResult::Submitted);
 		}
 		if !sliding {
 			self.renderer.prune_panels(app, children);
@@ -291,8 +258,7 @@ impl DisplayHead {
 		// gamescope content-layer direct scanout. A clean fullscreen gamescope
 		// scene whose base content layer maps 1:1 onto the output bypasses
 		// composition. Everything else falls through to the ordinary path.
-		if !sliding && refresh && flip && app.gamescope && fullscreen_owns_output(app, lone_overlay)
-		{
+		if !sliding && refresh && app.gamescope && fullscreen_owns_output(app, lone_overlay) {
 			let outcome = crate::gamescope::select(app, children, (u32::from(w), u32::from(h)));
 			let skipped = match outcome.decision {
 				crate::gamescope::Decision::Scaled(_) if outcome.scaled.is_none() => {
@@ -319,7 +285,7 @@ impl DisplayHead {
 				let output_size = (u32::from(w), u32::from(h));
 				let scaled_layer = outcome.scaled;
 				let is_scaled = matches!(outcome.decision, crate::gamescope::Decision::Scaled(_));
-				match self.submit_direct(card, &frame, direct_format, |fb| {
+				match self.submit_direct(card, commit, seq, &frame, direct_format, |fb| {
 					let layer = if is_scaled {
 						scaled_layer?
 					} else {
@@ -345,7 +311,7 @@ impl DisplayHead {
 						}
 						return None;
 					};
-					if let Err(err) = self.atomic.test_plane(card, &rect) {
+					if let Err(err) = commit.test_plane(self.output.crtc, rect) {
 						if stats {
 							eprintln!("KMS gamescope direct skipped reason=scaled_test {err}");
 						}
@@ -377,15 +343,14 @@ impl DisplayHead {
 			let size_matches =
 				frame.dma.width() == u32::from(w) && frame.dma.height() == u32::from(h);
 			let direct_format = scanout_format(frame.dma.format());
-			if flip
-				&& scanout_ok
+			if scanout_ok
 				&& !composed && self.cursor.overlay.is_none()
 				&& frame.plain
 				&& !scaled && size_matches
 				&& let Some(direct_format) = direct_format
 			{
 				let output_size = (u32::from(w), u32::from(h));
-				match self.submit_direct(card, frame, direct_format, |fb| {
+				match self.submit_direct(card, commit, seq, frame, direct_format, |fb| {
 					Some(PlaneRect::full(fb, output_size))
 				}) {
 					Ok(Some(next)) => {
@@ -398,7 +363,7 @@ impl DisplayHead {
 					Ok(None) => {}
 					Err(error) => eprintln!("KMS direct scanout unavailable: {error}"),
 				}
-			} else if stats && flip && !composed {
+			} else if stats && !composed {
 				let reason = direct_skip_reason(
 					scanout_ok,
 					self.cursor.overlay.is_some(),
@@ -472,21 +437,11 @@ impl DisplayHead {
 			)?;
 		}
 		let ready_fb = *fb;
-		let outcome = if flip {
-			let rect = PlaneRect::full(ready_fb, (u32::from(w), u32::from(h)));
-			match self.atomic.flip(card, &rect) {
-				Ok(()) => {
-					self.retired = self.front.take();
-					SubmitResult::Submitted
-				}
-				Err(error) if is_busy(&error) => SubmitResult::Busy(ready_fb),
-				Err(error) => return Err(error.into()),
-			}
-		} else {
-			SubmitResult::Prepared(ready_fb)
-		};
+		let rect = PlaneRect::full(ready_fb, (u32::from(w), u32::from(h)));
+		commit.submit_primary(self.output.crtc, PrimaryCommit { seq, rect });
+		self.retired = self.front.take();
 		self.back = (self.back + 1) % super::BUFFER_COUNT;
-		Ok(outcome)
+		Ok(SubmitResult::Submitted)
 	}
 
 	pub(super) fn retire(&mut self, card: &Card) -> Result<()> {

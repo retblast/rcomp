@@ -202,6 +202,13 @@ impl PlaneRect {
 	}
 }
 
+/// Pending hardware cursor plane state for an atomic commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CursorPlaneUpdate {
+	pub rect: Option<PlaneRect>,
+	pub hotspot: (i32, i32),
+}
+
 /// Discover and cache everything needed to drive one output atomically.
 pub(super) struct AtomicOutput {
 	crtc: crtc::Handle,
@@ -531,10 +538,57 @@ impl AtomicOutput {
 		card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)
 	}
 
-	/// Commit a primary-plane update with `PAGE_FLIP_EVENT | NONBLOCK`.
-	pub(super) fn flip(&self, card: &Card, rect: &PlaneRect) -> std::io::Result<()> {
+	/// Report whether a dedicated hardware cursor plane is available.
+	pub(super) fn has_cursor_plane(&self) -> bool {
+		self.cursor.is_some()
+	}
+
+	/// Add a cursor plane update (or detach it) to `req`.
+	fn add_cursor_plane(
+		&self,
+		req: &mut AtomicModeReq,
+		update: &CursorPlaneUpdate,
+	) -> std::io::Result<()> {
+		let Some((cursor, props)) = self.cursor else {
+			if update.rect.is_some() {
+				return Err(std::io::Error::new(
+					std::io::ErrorKind::Unsupported,
+					"no hardware cursor plane available",
+				));
+			}
+			return Ok(());
+		};
+		self.add_plane(req, cursor, &props, update.rect.as_ref())?;
+		if update.rect.is_some()
+			&& let (Some(hx), Some(hy)) = (props.hotspot_x, props.hotspot_y)
+		{
+			req.add_property(
+				cursor,
+				hx,
+				property::Value::SignedRange(i64::from(update.hotspot.0)),
+			);
+			req.add_property(
+				cursor,
+				hy,
+				property::Value::SignedRange(i64::from(update.hotspot.1)),
+			);
+		}
+		Ok(())
+	}
+
+	/// Commit a primary-plane update and an optional cursor-plane update in
+	/// one atomic request with `PAGE_FLIP_EVENT | NONBLOCK`.
+	pub(super) fn flip_with_cursor(
+		&self,
+		card: &Card,
+		rect: &PlaneRect,
+		cursor: Option<&CursorPlaneUpdate>,
+	) -> std::io::Result<()> {
 		let mut req = AtomicModeReq::new();
 		self.add_plane(&mut req, self.primary, &self.primary_props, Some(rect))?;
+		if let Some(update) = cursor {
+			self.add_cursor_plane(&mut req, update)?;
+		}
 		card.atomic_commit(
 			AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK,
 			req,
@@ -559,28 +613,18 @@ impl AtomicOutput {
 		rect: Option<&PlaneRect>,
 		hotspot: (i32, i32),
 	) -> std::io::Result<()> {
-		let Some((cursor, props)) = self.cursor else {
+		if self.cursor.is_none() {
 			return Err(std::io::Error::new(
 				std::io::ErrorKind::Unsupported,
 				"no hardware cursor plane available",
 			));
-		};
-		let mut req = AtomicModeReq::new();
-		self.add_plane(&mut req, cursor, &props, rect)?;
-		if rect.is_some()
-			&& let (Some(hx), Some(hy)) = (props.hotspot_x, props.hotspot_y)
-		{
-			req.add_property(
-				cursor,
-				hx,
-				property::Value::SignedRange(i64::from(hotspot.0)),
-			);
-			req.add_property(
-				cursor,
-				hy,
-				property::Value::SignedRange(i64::from(hotspot.1)),
-			);
 		}
+		let mut req = AtomicModeReq::new();
+		let update = CursorPlaneUpdate {
+			rect: rect.copied(),
+			hotspot,
+		};
+		self.add_cursor_plane(&mut req, &update)?;
 		card.atomic_commit(AtomicCommitFlags::NONBLOCK, req)
 	}
 }
