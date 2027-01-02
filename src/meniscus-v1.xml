@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  meniscus_material_manager_v1, version 7.
+  meniscus_material_manager_v1, version 8.
 
   Single source of truth for the Meniscus materials protocol. GPUI and
   rcomp generate bindings from this file. See materials-v5.md in this
@@ -18,9 +18,12 @@
        (preserving v5 add_managed_region wire compatibility).
     7: region_backdrop_tone event (quantized backdrop luma/spread/hue/
        chroma with hysteresis), v1-v6 clients do not receive it.
+    8: on-demand per-element ink hints (request_element_ink_hint,
+       element_ink_hint, element_ink_coverage, preserving all v1-v7
+       requests and events intact).
 -->
 <protocol name="meniscus_v1">
-  <interface name="meniscus_material_manager_v1" version="7">
+  <interface name="meniscus_material_manager_v1" version="8">
     <description summary="optional backdrop material and region hints for a surface">
       Version 1 sets one surface-local material rectangle on a layer
       surface, xdg_popup or xdg_toplevel. Version 2 adds cursor_light
@@ -360,6 +363,77 @@
       <arg name="spread" type="uint"/>
       <arg name="hue" type="uint"/>
       <arg name="chroma" type="uint"/>
+    </event>
+
+    <!-- Version 8: on-demand per-element ink hints. -->
+
+    <enum name="element_ink_hint_kind" since="8">
+      <description summary="payload kind for a per-element ink hint"/>
+      <entry name="backdrop_range" value="0"/>
+      <entry name="safe_ink" value="1"/>
+      <entry name="insufficient" value="2"/>
+    </enum>
+
+    <request name="request_element_ink_hint" since="8">
+      <description summary="on-demand per-element ink hint request">
+        On-demand request for a per-element backdrop sample when coarse
+        v7 region_backdrop_tone cannot guarantee contrast. Never use for
+        global per-element sampling. region_id is the stable element or
+        region id. revision is a monotonic client revision echoed in
+        element_ink_hint so clients drop stale replies. Coordinates x,
+        y, width, height are surface-local logical pixels; nonpositive
+        width or height cancels the request for region_id. min_ratio_x100
+        is the required contrast ratio scaled by 100 (for example 450
+        for 4.5:1 text, 300 for 3.0:1 marks). Requests are double-buffered
+        with wl_surface.commit and capped by the compositor (64 active
+        requests per surface recommended).
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="region_id" type="uint"/>
+      <arg name="revision" type="uint"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+      <arg name="width" type="fixed"/>
+      <arg name="height" type="fixed"/>
+      <arg name="min_ratio_x100" type="uint"/>
+    </request>
+
+    <event name="element_ink_hint" since="8">
+      <description summary="effective opaque backdrop evidence or guaranteed safe ink for one element">
+        Effective opaque sRGB backdrop evidence or guaranteed safe ink
+        for one requested element after blur and stacked translucent
+        layers. revision echoes the client request revision that produced
+        this sample. When kind is backdrop_range, darkest_rgb and
+        lightest_rgb hold packed opaque sRGB 0x00RRGGBB values and
+        safe_rgb/min_ratio_x100 are 0. When kind is safe_ink, safe_rgb
+        holds packed opaque sRGB 0x00RRGGBB, min_ratio_x100 holds the
+        guaranteed contrast ratio scaled by 100, and
+        darkest_rgb/lightest_rgb are 0. When kind is insufficient, all
+        RGB and ratio fields are 0; this is an explicit error state,
+        not an opaque fallback.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="region_id" type="uint"/>
+      <arg name="revision" type="uint"/>
+      <arg name="kind" type="uint" enum="element_ink_hint_kind"/>
+      <arg name="darkest_rgb" type="uint"/>
+      <arg name="lightest_rgb" type="uint"/>
+      <arg name="safe_rgb" type="uint"/>
+      <arg name="min_ratio_x100" type="uint"/>
+    </event>
+
+    <event name="element_ink_coverage" since="8">
+      <description summary="partial-coverage summary for a surface after a sampling pass">
+        Optional partial-coverage summary for a surface after a sampling
+        pass. sampled_count is the number of active fine-sample requests
+        covered; requested_count is the total active requests for
+        surface. Any difference is uncovered or deferred and uses
+        designed token ink without falling back to an opaque material.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="revision" type="uint"/>
+      <arg name="sampled_count" type="uint"/>
+      <arg name="requested_count" type="uint"/>
     </event>
   </interface>
 </protocol>

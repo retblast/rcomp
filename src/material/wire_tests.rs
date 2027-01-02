@@ -131,6 +131,8 @@ impl Dispatch<ClientManager, ()> for TestClient {
 					.tones
 					.push((surface.id(), region_id, luma, spread, hue, chroma));
 			}
+			meniscus_material_manager_v1::Event::ElementInkHint { .. }
+			| meniscus_material_manager_v1::Event::ElementInkCoverage { .. } => {}
 		}
 	}
 }
@@ -177,11 +179,13 @@ fn resolve_server_surface(
 #[test]
 fn test_material_wire_v7_emits_region_backdrop_tone_opcode_3() -> crate::Result<()> {
 	let events = wire::__interfaces::MENISCUS_MATERIAL_MANAGER_V1_INTERFACE.events;
-	assert_eq!(events.len(), 4);
+	assert_eq!(events.len(), 6);
 	assert_eq!(events[0].name, "cursor_light");
 	assert_eq!(events[1].name, "surface_local_cursor_light");
 	assert_eq!(events[2].name, "cursor_light_leave");
 	assert_eq!(events[3].name, "region_backdrop_tone");
+	assert_eq!(events[4].name, "element_ink_hint");
+	assert_eq!(events[5].name, "element_ink_coverage");
 
 	let (mut display, mut app) =
 		crate::server::init_without_socket(true, "material-v7-wire-test".into())?;

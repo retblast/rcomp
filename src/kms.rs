@@ -741,6 +741,13 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 								if !tones.is_empty() {
 									app.light.publish_tones(tones, Instant::now());
 								}
+								let (ink_hints, ink_coverage) = head.renderer.drain_ink_hints();
+								if !ink_hints.is_empty() {
+									app.light.publish_ink_hints(ink_hints);
+								}
+								if !ink_coverage.is_empty() {
+									app.light.publish_ink_coverage(ink_coverage);
+								}
 								if stats {
 									eprintln!("KMS flip complete sequence={frame}");
 								}
@@ -1083,6 +1090,13 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					let tones = head.renderer.drain_tone_samples();
 					if !tones.is_empty() {
 						app.light.publish_tones(tones, Instant::now());
+					}
+					let (ink_hints, ink_coverage) = head.renderer.drain_ink_hints();
+					if !ink_hints.is_empty() {
+						app.light.publish_ink_hints(ink_hints);
+					}
+					if !ink_coverage.is_empty() {
+						app.light.publish_ink_coverage(ink_coverage);
 					}
 					// Only release frame callbacks when the scene actually
 					// changed; compositor-only rim/cursor redraws must not

@@ -16,10 +16,17 @@ use smithay::{
 };
 
 mod background;
+mod ink_hint;
 mod profiles;
 mod tone;
 #[cfg(test)]
 mod wire_tests;
+pub use ink_hint::{
+	InkHintKind, InkHintRequest, InkHintSample, MAX_INK_HINT_REQUESTS, encode_backdrop_range,
+	encode_insufficient, pack_rgb,
+};
+pub type InkHintEvent = (WlSurface, u32, InkHintSample);
+pub type InkCoverageEvent = (WlSurface, u32, u32, u32);
 pub use profiles::{FxProfile, MotionProfile, ProfileTable, ShadowProfile};
 pub use tone::{ToneSample, quantize_summary};
 mod wire {
@@ -31,7 +38,9 @@ mod wire {
 	use self::__interfaces::*;
 	wayland_scanner::generate_server_code!("src/meniscus-v1.xml");
 }
-use wire::meniscus_material_manager_v1::{MeniscusMaterialManagerV1 as Manager, Request};
+use wire::meniscus_material_manager_v1::{
+	ElementInkHintKind, MeniscusMaterialManagerV1 as Manager, Request,
+};
 
 const MAX_REGIONS: usize = 64;
 
@@ -41,6 +50,7 @@ pub struct Light {
 	last: Option<(ObjectId, f64, f64)>,
 	last_surface: Option<WlSurface>,
 	tone: tone::ToneTracker,
+	ink_hints: ink_hint::InkHintTracker,
 }
 impl Light {
 	/// Publish the cursor light position.
@@ -131,11 +141,71 @@ impl Light {
 		self.tone
 			.retain_surfaces(|id| self.managers.values().any(|m| m.id().same_client_as(id)));
 	}
+
+	pub fn publish_ink_hints(&mut self, samples: Vec<(WlSurface, u32, InkHintSample)>) {
+		for (surface, region_id, sample) in samples {
+			if !surface.is_alive() {
+				continue;
+			}
+			if !self.ink_hints.should_emit(surface.id(), region_id, sample) {
+				continue;
+			}
+			let kind = match sample.kind {
+				InkHintKind::BackdropRange => ElementInkHintKind::BackdropRange,
+				InkHintKind::SafeInk => ElementInkHintKind::SafeInk,
+				InkHintKind::Insufficient => ElementInkHintKind::Insufficient,
+			};
+			for manager in self.managers.values() {
+				if manager.version() >= 8 && manager.id().same_client_as(&surface.id()) {
+					manager.element_ink_hint(
+						&surface,
+						region_id,
+						sample.revision,
+						kind,
+						sample.darkest_rgb,
+						sample.lightest_rgb,
+						sample.safe_rgb,
+						sample.min_ratio_x100,
+					);
+				}
+			}
+		}
+		self.ink_hints
+			.retain_surfaces(|id| self.managers.values().any(|m| m.id().same_client_as(id)));
+	}
+
+	pub fn publish_ink_coverage(&mut self, coverage: Vec<(WlSurface, u32, u32, u32)>) {
+		for (surface, revision, sampled_count, requested_count) in coverage {
+			if !surface.is_alive() {
+				continue;
+			}
+			if !self.ink_hints.should_emit_coverage(
+				surface.id(),
+				revision,
+				sampled_count,
+				requested_count,
+			) {
+				continue;
+			}
+			for manager in self.managers.values() {
+				if manager.version() >= 8 && manager.id().same_client_as(&surface.id()) {
+					manager.element_ink_coverage(
+						&surface,
+						revision,
+						sampled_count,
+						requested_count,
+					);
+				}
+			}
+		}
+		self.ink_hints
+			.retain_surfaces(|id| self.managers.values().any(|m| m.id().same_client_as(id)));
+	}
 }
 
 pub fn init(dh: &DisplayHandle) {
 	background::init(dh);
-	dh.create_global::<App, Manager, _>(7, ());
+	dh.create_global::<App, Manager, _>(8, ());
 }
 impl GlobalDispatch<Manager, ()> for App {
 	fn bind(
@@ -202,6 +272,7 @@ struct Hint {
 	regions: Vec<RegionHint>,
 	managed: Vec<ManagedRegionHint>,
 	intents: Vec<RegionIntent>,
+	ink_requests: Vec<InkHintRequest>,
 }
 #[derive(Clone, Copy)]
 struct RegionHint {
@@ -251,14 +322,18 @@ impl Cacheable for Hint {
 impl Hint {
 	/// Replace the pending hint with one legacy rectangle, clearing the region list.
 	fn set_material(&mut self, tag: Option<SurfaceTag>, rect: [i32; 4], optics: bool) {
+		let ink_requests = std::mem::take(&mut self.ink_requests);
 		*self = Hint::default();
+		self.ink_requests = ink_requests;
 		if let Some(tag) = tag.filter(|_| rect[2] > 0 && rect[3] > 0) {
 			self.material = Some(Material { tag, rect, optics });
 		}
 	}
 	/// Replace the pending hint with an empty region list.
 	fn clear_regions(&mut self) {
+		let ink_requests = std::mem::take(&mut self.ink_requests);
 		*self = Hint::default();
+		self.ink_requests = ink_requests;
 	}
 	/// Append one rounded tagged region, clearing the legacy single-rectangle hint.
 	fn add_region(&mut self, tag: &str, rect: [f64; 4], radius: f64) {
@@ -378,6 +453,38 @@ impl Hint {
 			self.intents.push(entry);
 		}
 	}
+	/// Add, replace, or cancel (when width <= 0 or height <= 0) one v8 element ink hint request.
+	fn set_ink_hint_request(
+		&mut self,
+		region_id: u32,
+		revision: u32,
+		rect: [f64; 4],
+		min_ratio_x100: u32,
+	) {
+		let [x, y, width, height] = rect;
+		if width <= 0. || height <= 0. {
+			self.ink_requests.retain(|r| r.region_id != region_id);
+			return;
+		}
+		if !(x.is_finite() && y.is_finite() && width.is_finite() && height.is_finite()) {
+			return;
+		}
+		let entry = InkHintRequest {
+			region_id,
+			revision,
+			rect,
+			min_ratio_x100,
+		};
+		if let Some(existing) = self
+			.ink_requests
+			.iter_mut()
+			.find(|r| r.region_id == region_id)
+		{
+			*existing = entry;
+		} else if self.ink_requests.len() < MAX_INK_HINT_REQUESTS {
+			self.ink_requests.push(entry);
+		}
+	}
 }
 
 fn parse_tag(role: &str) -> Option<SurfaceTag> {
@@ -416,6 +523,12 @@ impl Dispatch<Manager, ()> for App {
 		{
 			app.material_profiles.remove(&client);
 			app.light.tone.retain_surfaces(|id| {
+				app.light
+					.managers
+					.values()
+					.any(|m| m.id().same_client_as(id))
+			});
+			app.light.ink_hints.retain_surfaces(|id| {
 				app.light
 					.managers
 					.values()
@@ -686,6 +799,25 @@ impl Dispatch<Manager, ()> for App {
 					);
 				});
 			}
+			Request::RequestElementInkHint {
+				surface,
+				region_id,
+				revision,
+				x,
+				y,
+				width,
+				height,
+				min_ratio_x100,
+			} => {
+				with_states(&surface, |s| {
+					s.cached_state.get::<Hint>().pending().set_ink_hint_request(
+						region_id,
+						revision,
+						[x, y, width, height],
+						min_ratio_x100,
+					);
+				});
+			}
 			Request::Destroy => {}
 		}
 	}
@@ -730,6 +862,49 @@ pub fn has_hint(surface: &WlSurface) -> bool {
 		let current = state.current();
 		current.material.is_some() || !current.regions.is_empty() || !current.managed.is_empty()
 	})
+}
+
+/// One resolved v8 element ink hint request in output pixels.
+#[derive(Clone, Debug)]
+pub struct ResolvedInkRequest {
+	pub surface: WlSurface,
+	pub region_id: u32,
+	pub revision: u32,
+	pub rect: [i32; 4],
+}
+
+/// Resolve all committed v8 element ink hint requests for `surface` into
+/// output pixel rectangles. Returns `(resolved, total_requested_count)`.
+pub fn ink_hint_requests(
+	surface: &WlSurface,
+	blit: Blit,
+	scale: f64,
+) -> (Vec<ResolvedInkRequest>, u32) {
+	let requests = with_states(surface, |s| {
+		s.cached_state.get::<Hint>().current().ink_requests.clone()
+	});
+	if requests.is_empty() {
+		return (Vec::new(), 0);
+	}
+	let requested_count = requests.len() as u32;
+	let origin = if get_role(surface) == Some(XDG_TOPLEVEL_ROLE) {
+		crate::scale::window_geometry_origin(surface)
+	} else {
+		(0, 0)
+	};
+	let resolved = requests
+		.into_iter()
+		.filter_map(|req| {
+			let rect = clip_f64(req.rect, blit, scale, origin)?;
+			Some(ResolvedInkRequest {
+				surface: surface.clone(),
+				region_id: req.region_id,
+				revision: req.revision,
+				rect,
+			})
+		})
+		.collect();
+	(resolved, requested_count)
 }
 
 /// Resolve all pending hint regions into output-pixel placements, bottom-to-top.
@@ -1265,4 +1440,40 @@ fn test_managed_regions_sort_by_z_order_and_clip_rect() {
 	let list = resolve_managed(&partial.managed, blit, 2., normal, (0, 0));
 	assert_eq!(list[0].rect, [0, 0, 80, 40]);
 	assert_eq!(list[0].clip_rect, Some([60, 0, 80, 40]));
+}
+
+#[test]
+fn test_material_set_ink_hint_request_add_replace_cancel_cap() {
+	let mut hint = Hint::default();
+	hint.set_material(Some(SurfaceTag::Glass), [0, 0, 100, 100], true);
+	hint.set_ink_hint_request(1, 10, [1.0, 2.0, 20.0, 12.0], 450);
+	assert_eq!(hint.ink_requests.len(), 1);
+	assert!(hint.material.is_some());
+
+	// Replace existing region_id.
+	hint.set_ink_hint_request(1, 11, [3.0, 4.0, 24.0, 14.0], 300);
+	assert_eq!(hint.ink_requests.len(), 1);
+	assert_eq!(hint.ink_requests[0].revision, 11);
+	assert_eq!(hint.ink_requests[0].min_ratio_x100, 300);
+
+	// Non-finite coordinates are ignored.
+	hint.set_ink_hint_request(2, 12, [f64::NAN, 0.0, 10.0, 10.0], 450);
+	assert_eq!(hint.ink_requests.len(), 1);
+
+	// Non-positive width or height cancels region_id.
+	hint.set_ink_hint_request(1, 13, [0.0, 0.0, 0.0, 10.0], 450);
+	assert!(hint.ink_requests.is_empty());
+
+	// Legacy clear_regions / set_material preserve ink_requests.
+	hint.set_ink_hint_request(5, 1, [0.0, 0.0, 10.0, 10.0], 450);
+	hint.clear_regions();
+	assert_eq!(hint.ink_requests.len(), 1);
+	hint.set_material(Some(SurfaceTag::Frost), [0, 0, 50, 50], false);
+	assert_eq!(hint.ink_requests.len(), 1);
+
+	// Cap at MAX_INK_HINT_REQUESTS (64).
+	for id in 0..(MAX_INK_HINT_REQUESTS as u32 + 10) {
+		hint.set_ink_hint_request(id + 100, 1, [0.0, 0.0, 10.0, 10.0], 450);
+	}
+	assert_eq!(hint.ink_requests.len(), MAX_INK_HINT_REQUESTS);
 }

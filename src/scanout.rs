@@ -2,6 +2,7 @@
 mod blit;
 mod color_pass;
 pub(crate) mod dmabuf;
+mod ink_hint;
 mod kawase;
 mod panels;
 mod region;
@@ -76,6 +77,7 @@ pub struct Scanout {
 	rim_pass: rim::RimPass,
 	shadow_pass: shadow::ShadowPass,
 	tone_sampler: tone::ToneSampler,
+	ink_hint_sampler: ink_hint::InkHintSampler,
 	color_pass: color_pass::ColorPass,
 	color_source: crate::color::SourceColorState,
 	color_output: crate::color::OutputColorState,
@@ -157,6 +159,7 @@ impl Scanout {
 		let rim_pass = rim::RimPass::new(&device, gpu::TextureFormat::Bgra8Unorm);
 		let shadow_pass = shadow::ShadowPass::new(&device, gpu::TextureFormat::Bgra8Unorm);
 		let tone_sampler = tone::ToneSampler::new(&device);
+		let ink_hint_sampler = ink_hint::InkHintSampler::new(&device);
 		Ok(Self {
 			scaler: None,
 			previews: Default::default(),
@@ -166,6 +169,7 @@ impl Scanout {
 			rim_pass,
 			shadow_pass,
 			tone_sampler,
+			ink_hint_sampler,
 			color_pass,
 			color_source: crate::color::SourceColorState::srgb_default(),
 			color_output: crate::color::OutputColorState::sdr_default(),
@@ -773,6 +777,84 @@ impl Scanout {
 		self.tone_sampler.after_submit();
 	}
 
+	pub fn drain_ink_hints(
+		&mut self,
+	) -> (
+		Vec<crate::material::InkHintEvent>,
+		Vec<crate::material::InkCoverageEvent>,
+	) {
+		let (hints, coverage) = self.ink_hint_sampler.drain(&self.device);
+		let hints = hints
+			.into_iter()
+			.map(|p| (p.surface, p.region_id, p.sample))
+			.collect();
+		let coverage = coverage
+			.into_iter()
+			.map(|c| (c.surface, c.revision, c.sampled_count, c.requested_count))
+			.collect();
+		(hints, coverage)
+	}
+
+	fn finish_ink_hint_frame(&mut self) {
+		let mut encoder = self.device.create_command_encoder(&Default::default());
+		if self.ink_hint_sampler.finish_encode(&mut encoder) {
+			self.queue.submit([encoder.finish()]);
+			self.ink_hint_sampler.after_submit();
+		}
+	}
+
+	/// Encode on-demand v8 ink hint samples for `surface` directly from the
+	/// effective backdrop on `self.image_view` *before* the surface paints its
+	/// own text/glyphs, preventing ink feedback loops.
+	fn record_ink_hints_for_surface(
+		&mut self,
+		encoder: &mut gpu::CommandEncoder,
+		surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+		blit: crate::scale::Blit,
+		scale: f64,
+	) {
+		let (resolved, requested_count) = crate::material::ink_hint_requests(surface, blit, scale);
+		if requested_count == 0 {
+			return;
+		}
+		let (img_w, img_h) = (self.image.width(), self.image.height());
+		if img_w == 0 || img_h == 0 {
+			return;
+		}
+		let max_rev = resolved.iter().map(|r| r.revision).max().unwrap_or(0);
+		let mut sampled_count = 0u32;
+		let wf = img_w as f32;
+		let hf = img_h as f32;
+		for req in resolved {
+			let [l, t, r, b] = req.rect;
+			let uv = [
+				(l as f32 / wf).clamp(0.0, 1.0),
+				(t as f32 / hf).clamp(0.0, 1.0),
+				(r as f32 / wf).clamp(0.0, 1.0),
+				(b as f32 / hf).clamp(0.0, 1.0),
+			];
+			if self.ink_hint_sampler.encode_region(
+				(&self.device, &self.queue),
+				encoder,
+				&self.image_view,
+				uv,
+				ink_hint::SlotKey {
+					surface: req.surface,
+					region_id: req.region_id,
+					revision: req.revision,
+				},
+			) {
+				sampled_count += 1;
+			}
+		}
+		self.ink_hint_sampler.record_coverage(
+			surface.clone(),
+			max_rev,
+			sampled_count,
+			requested_count,
+		);
+	}
+
 	fn compose_tiles_inner(
 		&mut self,
 		scene: &crate::outputs::Scene,
@@ -804,6 +886,7 @@ impl Scanout {
 			self.scoped_panel_rects(scene)
 		};
 		let _ = self.tone_sampler.begin_frame();
+		let _ = self.ink_hint_sampler.begin_frame();
 		let panel_only = !rim_only
 			&& !scene.floating
 			&& !scene.has_window_popups()
@@ -817,6 +900,7 @@ impl Scanout {
 				eprintln!("KMS panels_only={} app_upload_bytes=0", panel_rects.len());
 			}
 			self.finish_tone_frame();
+			self.finish_ink_hint_frame();
 			return true;
 		}
 		let target_tiles = if rim_only {
@@ -1065,6 +1149,8 @@ impl Scanout {
 					}
 				}
 			}
+			// Sample the effective post-blur backdrop before the tile paints its own text.
+			self.record_ink_hints_for_surface(&mut encoder, surface, blit, scene.scale.factor());
 			// Invariant: drop shadows are drawn only for floating windows.
 			// Floating repaints are full and back-to-front, so a shadow
 			// never accumulates over an unrestored neighbor and never
@@ -1217,6 +1303,7 @@ impl Scanout {
 			}
 		}
 		self.finish_tone_frame();
+		self.finish_ink_hint_frame();
 		true
 	}
 	fn scoped_panel_rects(&self, scene: &crate::outputs::Scene) -> Option<Vec<region::Region>> {
@@ -1511,6 +1598,13 @@ impl Scanout {
 					(!panel_clips.is_empty()).then_some(panel_clips.as_slice()),
 				),
 			);
+			// Sample the effective post-blur backdrop before the panel paints its own text.
+			self.record_ink_hints_for_surface(
+				&mut encoder,
+				panel.surface(),
+				blit,
+				scene.scale.factor(),
+			);
 			let scaler = self
 				.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
@@ -1726,6 +1820,8 @@ impl Scanout {
 			(false, None, clips),
 			|placement| subsurface_backdrop_tag(tile, placement.tag),
 		);
+		// Sample the effective post-blur backdrop before the subsurface paints its own text.
+		self.record_ink_hints_for_surface(&mut encoder, &sub.surface, blit, scene.scale.factor());
 		let scaler = self
 			.overlay
 			.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
