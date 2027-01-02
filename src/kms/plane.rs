@@ -225,7 +225,7 @@ pub(super) struct AtomicOutput {
 	cursor: Option<(plane::Handle, PlaneProps)>,
 	link: LinkProps,
 	/// Mode blob for the active mode. Kept alive while the CRTC references it.
-	mode_blob: Option<u64>,
+	mode_blob: Option<(Mode, u64)>,
 }
 
 /// True when an atomic `NONBLOCK` commit failed because another commit on the
@@ -330,7 +330,9 @@ impl Card {
 			}
 			match plane_type(self, handle)? {
 				PlaneType::Primary if primary.is_none() => {
-					primary = Some((handle, plane_props(self, handle)?));
+					if let Ok(props) = plane_props(self, handle) {
+						primary = Some((handle, props));
+					}
 				}
 				PlaneType::Cursor if cursor.is_none() => {
 					if let Ok(props) = plane_props(self, handle) {
@@ -451,9 +453,12 @@ impl AtomicOutput {
 	}
 
 	/// Create or reuse the `MODE_ID` property blob for `mode`.
-	fn mode_blob(&mut self, card: &Card, mode: &Mode) -> std::io::Result<u64> {
-		if let Some(blob) = self.mode_blob {
-			return Ok(blob);
+	/// Returns `(blob_id, created_new)`.
+	fn create_or_reuse_mode_blob(&self, card: &Card, mode: &Mode) -> std::io::Result<(u64, bool)> {
+		if let Some((cached, blob)) = self.mode_blob
+			&& cached == *mode
+		{
+			return Ok((blob, false));
 		}
 		let value = card.create_property_blob(mode)?;
 		let blob = match value {
@@ -465,13 +470,12 @@ impl AtomicOutput {
 				));
 			}
 		};
-		self.mode_blob = Some(blob);
-		Ok(blob)
+		Ok((blob, true))
 	}
 
 	/// Destroy the cached `MODE_ID` blob after the CRTC no longer references it.
-	fn destroy_mode_blob(&mut self, card: &Card) {
-		if let Some(blob) = self.mode_blob.take()
+	pub(super) fn destroy_mode_blob(&mut self, card: &Card) {
+		if let Some((_, blob)) = self.mode_blob.take()
 			&& blob != 0
 		{
 			let _ = card.destroy_property_blob(blob);
@@ -486,7 +490,7 @@ impl AtomicOutput {
 		mode: &Mode,
 		rect: &PlaneRect,
 	) -> std::io::Result<()> {
-		let blob = self.mode_blob(card, mode)?;
+		let (blob, created) = self.create_or_reuse_mode_blob(card, mode)?;
 		let mut req = AtomicModeReq::new();
 		req.add_property(
 			self.connector,
@@ -503,8 +507,26 @@ impl AtomicOutput {
 			self.link.crtc_active,
 			property::Value::Boolean(true),
 		);
-		self.add_plane(&mut req, self.primary, &self.primary_props, Some(rect))?;
-		card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)
+		if let Err(err) = self.add_plane(&mut req, self.primary, &self.primary_props, Some(rect)) {
+			if created && blob != 0 {
+				let _ = card.destroy_property_blob(blob);
+			}
+			return Err(err);
+		}
+		let result = card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req);
+		if result.is_ok() {
+			if created {
+				let old = self.mode_blob.replace((*mode, blob));
+				if let Some((_, old_blob)) = old
+					&& old_blob != 0
+				{
+					let _ = card.destroy_property_blob(old_blob);
+				}
+			}
+		} else if created && blob != 0 {
+			let _ = card.destroy_property_blob(blob);
+		}
+		result
 	}
 
 	/// Disable the CRTC, unlink the connector, detach primary and cursor

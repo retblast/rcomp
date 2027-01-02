@@ -94,7 +94,6 @@ pub(super) struct Cursor {
 	forced: bool,
 	next_seq: u64,
 	pending_seq: Option<u64>,
-	hw_ready: bool,
 	pub(super) dirty: bool,
 	pub(super) overlay: Option<crate::scanout::Overlay>,
 }
@@ -125,11 +124,9 @@ impl Cursor {
 		self.initialized = false;
 		self.failed = false;
 		self.pending_seq = None;
-		self.hw_ready = false;
 	}
 	pub fn disable(&mut self, card: &Card) -> Result<()> {
 		self.pending_seq = None;
-		self.hw_ready = false;
 		self.active_slot = None;
 		for slot in self.slots.drain(..) {
 			card.destroy_framebuffer(slot.fb)?;
@@ -155,7 +152,6 @@ impl Cursor {
 			}
 			self.active_slot = Some(committed_idx);
 		}
-		self.hw_ready = true;
 		!self.failed && !self.forced
 	}
 	pub fn mark_failed(&mut self, _card: &Card, output_name: &str, cursor_seq: u64, error: &str) {
@@ -188,8 +184,12 @@ impl Cursor {
 			}
 			let (w, h) = output.mode.size();
 			Some((
-				(x * scale).round().clamp(0., f64::from(w - 1)) as i32,
-				(y * scale).round().clamp(0., f64::from(h - 1)) as i32,
+				(x * scale)
+					.round()
+					.clamp(0., f64::from(w.saturating_sub(1))) as i32,
+				(y * scale)
+					.round()
+					.clamp(0., f64::from(h.saturating_sub(1))) as i32,
 			))
 		});
 		if self.initialized
@@ -326,7 +326,12 @@ impl Cursor {
 					let fb = match card.add_framebuffer(&buffer, 32, 32) {
 						Ok(fb) => fb,
 						Err(err) => {
-							let _ = card.destroy_dumb_buffer(buffer);
+							if let Err(destroy_err) = card.destroy_dumb_buffer(buffer) {
+								eprintln!(
+									"{} failed to destroy cursor dumb buffer: {destroy_err}",
+									output.name
+								);
+							}
 							return Err(err.into());
 						}
 					};

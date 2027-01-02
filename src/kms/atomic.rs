@@ -62,8 +62,8 @@ pub(super) fn probe_plane_caps(
 				b"max bpc" => {
 					caps.has_max_bpc_prop = true;
 					if let property::ValueType::UnsignedRange(min, max) = info.value_type() {
-						caps.min_bpc = (min as u8).max(6);
-						caps.max_bpc = (max as u8).max(8);
+						caps.min_bpc = u8::try_from(min).unwrap_or(u8::MAX).max(6);
+						caps.max_bpc = u8::try_from(max).unwrap_or(u8::MAX).max(8);
 					}
 				}
 				b"Colorspace" => {
@@ -100,13 +100,31 @@ pub(super) fn probe_plane_caps(
 		caps.supports_hw_csc = has_ctm;
 		caps.supports_hw_lut = has_lut;
 	}
-	if let Ok(planes) = card.plane_handles() {
+	if let Some(crtc_handle) = crtc
+		&& let Ok(res) = card.resource_handles()
+		&& let Ok(planes) = card.plane_handles()
+	{
 		caps.supports_10bit_buffer = planes.iter().any(|&plane| {
-			card.get_plane(plane).is_ok_and(|info| {
-				info.formats().iter().any(|&fmt| {
+			let Ok(info) = card.get_plane(plane) else {
+				return false;
+			};
+			if !res
+				.filter_crtcs(info.possible_crtcs())
+				.contains(&crtc_handle)
+			{
+				return false;
+			}
+			let is_primary = card.get_properties(plane).is_ok_and(|props| {
+				props.iter().any(|(&prop, &value)| {
+					card.get_property(prop)
+						.is_ok_and(|p| p.name().to_bytes() == b"type")
+						&& value == drm::control::PlaneType::Primary as u64
+				})
+			});
+			is_primary
+				&& info.formats().iter().any(|&fmt| {
 					fmt == DrmFourcc::Xrgb2101010 as u32 || fmt == DrmFourcc::Argb2101010 as u32
 				})
-			})
 		});
 	}
 	// i915/xe, amdgpu, and recent nvidia-drm perform hardware pipe dithering when
@@ -209,7 +227,7 @@ impl<'a> DrmColorBackend<'a> {
 			.colorspace_prop
 			.and_then(|(prop, default_val, bt2020_val)| {
 				let value = match state.colorspace {
-					ConnectorColorspace::Bt2020Rgb => bt2020_val.or(default_val),
+					ConnectorColorspace::Bt2020Rgb => bt2020_val,
 					ConnectorColorspace::Default => default_val,
 				};
 				value.map(|v| (prop, v))

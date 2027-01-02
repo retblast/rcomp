@@ -391,15 +391,18 @@ impl Scene {
 			.or_else(|| self.panel_hit(x, y, false))
 	}
 	fn x11_overlay_hit(&self, x: f64, y: f64) -> Option<(WlSurface, (f64, f64))> {
-		let output_x = f64::from(self.output.current_location().x);
+		let location = self.output.current_location();
+		let output_x = f64::from(location.x);
+		let output_y = f64::from(location.y);
 		self.x11_overlays.iter().rev().find_map(|overlay| {
 			let local_x = x - output_x;
-			if !overlay.rect.contains(local_x, y) {
+			let local_y = y - output_y;
+			if !overlay.rect.contains(local_x, local_y) {
 				return None;
 			}
 			let origin = (
 				output_x + f64::from(overlay.rect.x),
-				f64::from(overlay.rect.y),
+				output_y + f64::from(overlay.rect.y),
 			);
 			let point = ((x - origin.0).floor() as i32, (y - origin.1).floor() as i32);
 			crate::layers::popups::accepts(&overlay.surface, point)

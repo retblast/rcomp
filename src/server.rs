@@ -286,10 +286,15 @@ impl SeatHandler for App {
 				top.send_pending_configure();
 			}
 		}
-		let x11_surfaces = self.xwayland.surfaces();
-		for surface in x11_surfaces {
-			let active = focused == Some(&surface);
-			self.set_window_activated(&surface, active);
+		let next_x11 = focused.filter(|s| self.xwayland.is_x11_surface(s)).cloned();
+		if self.active_x11 != next_x11 {
+			if let Some(prev) = self.active_x11.take() {
+				self.set_window_activated(&prev, false);
+			}
+			if let Some(next) = &next_x11 {
+				self.set_window_activated(next, true);
+			}
+			self.active_x11 = next_x11;
 		}
 	}
 	fn cursor_image(
@@ -327,6 +332,7 @@ pub struct App {
 	>,
 	pub(crate) shortcuts: crate::shortcuts::Shortcuts,
 	pub xwayland: crate::xwayland::XWaylandState,
+	pub(crate) active_x11: Option<WlSurface>,
 	pub captured: Option<WlSurface>,
 	pub(crate) constraint_focus_dirty: bool,
 	pub(crate) cursor_capture_dirty: bool,
@@ -468,6 +474,7 @@ fn init_state(
 			relay: None,
 			dmabuf: smithay::wayland::dmabuf::DmabufState::new(),
 			xwayland: crate::xwayland::XWaylandState::new(&dh, standalone),
+			active_x11: None,
 			dh: dh.clone(),
 		}
 	};

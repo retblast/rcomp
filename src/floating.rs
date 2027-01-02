@@ -442,8 +442,9 @@ impl App {
 			1 => 272,
 			2 => 274,
 			3 => 273,
-			n if n >= 4 => 271 + n,
-			_ => button,
+			8 => 275,
+			9 => 276,
+			_ => return,
 		};
 		if !self.standalone || self.floating.drag.is_some() {
 			return;

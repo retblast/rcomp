@@ -389,27 +389,36 @@ fn enable(
 	let locked = app.is_locked();
 	let resources = card.resource_handles()?;
 	let mut claimed = std::collections::HashSet::new();
-	outputs
-		.into_iter()
-		.zip(&mut app.scenes)
-		.map(|(output, scene)| {
-			let generation = *next_generation;
-			*next_generation = next_generation.wrapping_add(1);
-			if *next_generation == 0 {
-				*next_generation = 1;
+	let mut heads = Vec::with_capacity(outputs.len());
+	for (output, scene) in outputs.into_iter().zip(&mut app.scenes) {
+		let generation = *next_generation;
+		*next_generation = next_generation.wrapping_add(1);
+		if *next_generation == 0 {
+			*next_generation = 1;
+		}
+		match DisplayHead::enable(
+			card,
+			commit,
+			&resources,
+			&mut claimed,
+			generation,
+			output,
+			scene,
+			locked,
+		) {
+			Ok(head) => heads.push(head),
+			Err(err) => {
+				for head in heads {
+					let name = head.output.name.clone();
+					if let Err(disable_err) = head.disable(card, commit) {
+						eprintln!("KMS failed to unwind head {name}: {disable_err}");
+					}
+				}
+				return Err(err);
 			}
-			DisplayHead::enable(
-				card,
-				commit,
-				&resources,
-				&mut claimed,
-				generation,
-				output,
-				scene,
-				locked,
-			)
-		})
-		.collect()
+		}
+	}
+	Ok(heads)
 }
 
 pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -> Result<()> {
@@ -671,6 +680,11 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			}
 		}
 		if ready[0].intersects(PollFlags::ERR | PollFlags::HUP) {
+			for event in commit.drain_events() {
+				if let thread::KmsEvent::DeviceLost(msg) = event {
+					return Err(msg.into());
+				}
+			}
 			return Err("DRM device lost".into());
 		}
 		if active && ready[0].contains(PollFlags::IN) {
@@ -851,8 +865,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		{
 			if let Err(error) = rt.dispatch(&mut app) {
 				eprintln!("XWayland dispatch failed: {error}");
-				app.xwayland.clear_runtime();
-				app.shortcuts.set_x11_display(None);
+				app.teardown_xwayland();
 				xwayland = None;
 			} else {
 				feed.mark_dirty();

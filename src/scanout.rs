@@ -1774,6 +1774,7 @@ impl Scanout {
 	}
 	fn paint_x11_overlays(&mut self, scene: &crate::outputs::Scene) {
 		let px = |n: i32| (f64::from(n) * scene.scale.factor()).round() as i32;
+		let mut encoder = None;
 		for overlay in &scene.x11_overlays {
 			let Some(frame) = overlay.frame.as_ref() else {
 				continue;
@@ -1802,17 +1803,20 @@ impl Scanout {
 				self.panels
 					.texture(source, scaler, &self.device, &self.queue, self.stats)
 			{
-				let mut encoder = self.device.create_command_encoder(&Default::default());
+				let enc = encoder
+					.get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
 				scaler.paint(
-					&mut encoder,
+					enc,
 					&self.queue,
 					&self.image_view,
 					(self.image.width(), self.image.height()),
 					&group,
 					blit,
 				);
-				self.queue.submit([encoder.finish()]);
 			}
+		}
+		if let Some(encoder) = encoder {
+			self.queue.submit([encoder.finish()]);
 		}
 	}
 	/// Toplevel popups draw above every window and below the upper panels.

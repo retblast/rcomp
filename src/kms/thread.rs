@@ -17,12 +17,14 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+const EBUSY_RETRY_DELAY: Duration = Duration::from_millis(4);
 const EBUSY_RETRY_TIMEOUT: Timespec = Timespec {
 	tv_sec: 0,
 	tv_nsec: 4_000_000,
 };
+const MAX_CURSOR_EBUSY_RETRIES: u32 = 8;
 
 /// A queued primary-plane page-flip request for one CRTC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +157,8 @@ struct CrtcMailbox {
 	pending_primary: VecDeque<PrimaryCommit>,
 	pending_cursor: Option<(u64, CursorPlaneUpdate)>,
 	retry_pending: bool,
+	retry_after: Option<Instant>,
+	cursor_ebusy_retries: u32,
 }
 
 impl CrtcMailbox {
@@ -164,10 +168,16 @@ impl CrtcMailbox {
 
 	fn submit_cursor(&mut self, cursor_seq: u64, update: CursorPlaneUpdate) {
 		self.pending_cursor = Some((cursor_seq, update));
+		self.cursor_ebusy_retries = 0;
 	}
 
 	fn clear_cursor(&mut self) {
 		self.pending_cursor = None;
+		self.cursor_ebusy_retries = 0;
+		if self.pending_primary.is_empty() {
+			self.retry_pending = false;
+			self.retry_after = None;
+		}
 	}
 
 	fn next_action(&self) -> Option<FlushAction> {
@@ -192,30 +202,48 @@ impl CrtcMailbox {
 		}
 		if cursor_seq.is_some() {
 			self.pending_cursor = None;
+			self.cursor_ebusy_retries = 0;
 		}
 		self.in_flight = true;
 		self.in_flight_seq = Some(seq);
 		self.in_flight_cursor_seq = cursor_seq;
 		self.retry_pending = false;
+		self.retry_after = None;
 	}
 
 	fn mark_cursor_submitted(&mut self) {
 		self.pending_cursor = None;
+		self.cursor_ebusy_retries = 0;
 		self.retry_pending = false;
+		self.retry_after = None;
 	}
 
-	fn on_ebusy(&mut self) {
+	fn on_ebusy(&mut self, now: Instant) {
 		self.retry_pending = true;
+		self.retry_after = Some(now + EBUSY_RETRY_DELAY);
+	}
+
+	fn on_cursor_ebusy(&mut self, now: Instant) -> bool {
+		self.cursor_ebusy_retries = self.cursor_ebusy_retries.saturating_add(1);
+		if self.cursor_ebusy_retries >= MAX_CURSOR_EBUSY_RETRIES {
+			self.on_cursor_failed();
+			return false;
+		}
+		self.on_ebusy(now);
+		true
 	}
 
 	fn on_primary_failed(&mut self) {
 		self.pending_primary.pop_front();
 		self.retry_pending = false;
+		self.retry_after = None;
 	}
 
 	fn on_cursor_failed(&mut self) {
 		self.pending_cursor = None;
+		self.cursor_ebusy_retries = 0;
 		self.retry_pending = false;
+		self.retry_after = None;
 	}
 
 	fn on_page_flip(&mut self) -> (Option<u64>, Option<u64>) {
@@ -229,7 +257,9 @@ impl CrtcMailbox {
 		self.in_flight_cursor_seq = None;
 		self.pending_primary.clear();
 		self.pending_cursor = None;
+		self.cursor_ebusy_retries = 0;
 		self.retry_pending = false;
+		self.retry_after = None;
 	}
 }
 
@@ -495,7 +525,7 @@ fn run_kms_thread(
 						atomic,
 						ack,
 					} => {
-						outputs.insert(
+						if let Some(mut previous) = outputs.insert(
 							crtc,
 							OutputSlot {
 								generation,
@@ -503,7 +533,9 @@ fn run_kms_thread(
 								atomic: *atomic,
 								mailbox: CrtcMailbox::default(),
 							},
-						);
+						) {
+							previous.atomic.destroy_mode_blob(&card);
+						}
 						let _ = ack.send(Ok(()));
 					}
 					Command::ResetOutput { crtc, ack } => {
@@ -536,7 +568,11 @@ fn run_kms_thread(
 						let res = if let Some(mut slot) = outputs.remove(&crtc) {
 							slot.powered = false;
 							slot.mailbox.clear_in_flight();
-							slot.atomic.disable(&card)
+							let res = slot.atomic.disable(&card);
+							if res.is_err() {
+								slot.atomic.destroy_mode_blob(&card);
+							}
+							res
 						} else {
 							Ok(())
 						};
@@ -616,6 +652,7 @@ fn run_kms_thread(
 		}
 
 		if drm_ready {
+			let now = Instant::now();
 			match card.receive_events() {
 				Ok(events) => {
 					for event in events {
@@ -636,7 +673,7 @@ fn run_kms_thread(
 									},
 								);
 								if active {
-									flush_slot(&card, crtc, slot, &evt_tx, &evt_wake_wr);
+									flush_slot(&card, crtc, slot, now, &evt_tx, &evt_wake_wr);
 								}
 							}
 						}
@@ -655,8 +692,9 @@ fn run_kms_thread(
 		}
 
 		if active {
+			let now = Instant::now();
 			for (&crtc, slot) in &mut outputs {
-				flush_slot(&card, crtc, slot, &evt_tx, &evt_wake_wr);
+				flush_slot(&card, crtc, slot, now, &evt_tx, &evt_wake_wr);
 			}
 		}
 	}
@@ -690,13 +728,19 @@ fn flush_slot(
 	card: &Card,
 	crtc: crtc::Handle,
 	slot: &mut OutputSlot,
+	now: Instant,
 	evt_tx: &Sender<KmsEvent>,
 	evt_wake_wr: &OwnedFd,
 ) {
 	if !slot.powered {
 		return;
 	}
+	if slot.mailbox.retry_after.is_some_and(|after| now < after) {
+		return;
+	}
 	let Some(action) = slot.mailbox.next_action() else {
+		slot.mailbox.retry_pending = false;
+		slot.mailbox.retry_after = None;
 		return;
 	};
 	let generation = slot.generation;
@@ -712,9 +756,46 @@ fn flush_slot(
 					slot.mailbox.mark_primary_submitted(commit.seq, cursor_seq);
 				}
 				Err(err) if is_busy(&err) => {
-					slot.mailbox.on_ebusy();
+					slot.mailbox.on_ebusy(now);
 				}
 				Err(err) => {
+					if let Some(cs) = cursor_seq {
+						match slot.atomic.flip_with_cursor(card, &commit.rect, None) {
+							Ok(()) => {
+								slot.mailbox.on_cursor_failed();
+								slot.mailbox.mark_primary_submitted(commit.seq, None);
+								emit_event(
+									evt_tx,
+									evt_wake_wr,
+									KmsEvent::CursorFailed {
+										crtc,
+										generation,
+										cursor_seq: cs,
+										error: err.to_string(),
+									},
+								);
+								return;
+							}
+							Err(primary_err) if is_busy(&primary_err) => {
+								slot.mailbox.on_ebusy(now);
+								return;
+							}
+							Err(primary_err) => {
+								slot.mailbox.on_primary_failed();
+								emit_event(
+									evt_tx,
+									evt_wake_wr,
+									KmsEvent::PrimaryFailed {
+										crtc,
+										generation,
+										seq: commit.seq,
+										error: primary_err.to_string(),
+									},
+								);
+								return;
+							}
+						}
+					}
 					slot.mailbox.on_primary_failed();
 					emit_event(
 						evt_tx,
@@ -747,7 +828,20 @@ fn flush_slot(
 					);
 				}
 				Err(err) if is_busy(&err) => {
-					slot.mailbox.on_ebusy();
+					if !slot.mailbox.on_cursor_ebusy(now) {
+						emit_event(
+							evt_tx,
+							evt_wake_wr,
+							KmsEvent::CursorFailed {
+								crtc,
+								generation,
+								cursor_seq,
+								error: format!(
+									"cursor plane busy after {MAX_CURSOR_EBUSY_RETRIES} retries: {err}"
+								),
+							},
+						);
+					}
 				}
 				Err(err) => {
 					slot.mailbox.on_cursor_failed();
@@ -769,10 +863,11 @@ fn flush_slot(
 
 #[cfg(test)]
 mod tests {
-	use super::{CrtcMailbox, FlushAction, PrimaryCommit};
+	use super::{CrtcMailbox, FlushAction, MAX_CURSOR_EBUSY_RETRIES, PrimaryCommit};
 	use crate::kms::plane::{CursorPlaneUpdate, PlaneRect};
 	use drm::control::framebuffer;
 	use std::num::NonZeroU32;
+	use std::time::Instant;
 
 	fn sample_rect() -> PlaneRect {
 		let fb = framebuffer::Handle::from(NonZeroU32::MIN);
@@ -825,7 +920,7 @@ mod tests {
 			rect: sample_rect(),
 		};
 		mailbox.submit_primary(first);
-		mailbox.on_ebusy();
+		mailbox.on_ebusy(Instant::now());
 		mailbox.submit_primary(second);
 
 		assert!(mailbox.retry_pending);
@@ -904,7 +999,7 @@ mod tests {
 			rect: sample_rect(),
 		};
 		mailbox.submit_primary(commit);
-		mailbox.on_ebusy();
+		mailbox.on_ebusy(Instant::now());
 
 		assert!(mailbox.retry_pending);
 		assert_eq!(
@@ -931,7 +1026,7 @@ mod tests {
 		mailbox.mark_primary_submitted(1, None);
 		mailbox.submit_primary(second);
 		mailbox.submit_cursor(9, sample_cursor((2, 3)));
-		mailbox.on_ebusy();
+		mailbox.on_ebusy(Instant::now());
 
 		mailbox.clear_in_flight();
 
@@ -941,6 +1036,41 @@ mod tests {
 		assert!(mailbox.pending_primary.is_empty());
 		assert_eq!(mailbox.pending_cursor, None);
 		assert!(!mailbox.retry_pending);
+		assert_eq!(mailbox.next_action(), None);
+	}
+
+	#[test]
+	fn test_kms_thread_mailbox_clear_cursor_resets_retry_when_no_primary() {
+		let mut mailbox = CrtcMailbox::default();
+		mailbox.submit_cursor(1, sample_cursor((0, 0)));
+		mailbox.on_ebusy(Instant::now());
+		assert!(mailbox.retry_pending);
+		assert!(mailbox.retry_after.is_some());
+
+		mailbox.clear_cursor();
+		assert_eq!(mailbox.pending_cursor, None);
+		assert!(!mailbox.retry_pending);
+		assert!(mailbox.retry_after.is_none());
+		assert_eq!(mailbox.next_action(), None);
+	}
+
+	#[test]
+	fn test_kms_thread_mailbox_cursor_ebusy_caps_retries() {
+		let mut mailbox = CrtcMailbox::default();
+		let now = Instant::now();
+		mailbox.submit_cursor(1, sample_cursor((2, 4)));
+
+		for _ in 0..MAX_CURSOR_EBUSY_RETRIES - 1 {
+			assert!(mailbox.on_cursor_ebusy(now));
+			assert!(mailbox.retry_pending);
+			assert!(mailbox.retry_after.is_some());
+			assert!(mailbox.pending_cursor.is_some());
+		}
+
+		assert!(!mailbox.on_cursor_ebusy(now));
+		assert!(!mailbox.retry_pending);
+		assert!(mailbox.retry_after.is_none());
+		assert_eq!(mailbox.pending_cursor, None);
 		assert_eq!(mailbox.next_action(), None);
 	}
 }

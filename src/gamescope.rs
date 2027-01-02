@@ -214,6 +214,15 @@ pub fn select(scene: &Scene, children: &WindowChildren, output: (u32, u32)) -> O
 			.and_then(|sub| sub.direct.clone()),
 		_ => None,
 	};
+	let decision = match (&decision, &frame) {
+		(Decision::Scanout(_) | Decision::Scaled(_), None) => Decision::Compose("no_dmabuf"),
+		_ => decision,
+	};
+	let scaled = if matches!(decision, Decision::Scaled(_)) {
+		scaled
+	} else {
+		None
+	};
 	Outcome {
 		decision,
 		frame,

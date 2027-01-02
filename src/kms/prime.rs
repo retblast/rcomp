@@ -84,6 +84,7 @@ struct Imported<'a> {
 	frame: &'a Frame,
 	handle: buffer::Handle,
 	format: DrmFourcc,
+	pitch: u32,
 }
 impl Buffer for Imported<'_> {
 	fn size(&self) -> (u32, u32) {
@@ -93,7 +94,7 @@ impl Buffer for Imported<'_> {
 		self.format
 	}
 	fn pitch(&self) -> u32 {
-		self.frame.dma.strides().next().unwrap_or_default()
+		self.pitch
 	}
 	fn handle(&self) -> buffer::Handle {
 		self.handle
@@ -203,18 +204,23 @@ impl DisplayHead {
 		make_rect: impl FnOnce(framebuffer::Handle) -> Option<PlaneRect>,
 	) -> Result<Option<ScanoutBuffer>> {
 		let fd = frame.dma.handles().next().ok_or("missing DMA-BUF plane")?;
+		let pitch = frame.dma.strides().next().ok_or("missing DMA-BUF stride")?;
 		let handle = card.prime_fd_to_buffer(fd)?;
 		let result = card.add_framebuffer(
 			&Imported {
 				frame,
 				handle,
 				format,
+				pitch,
 			},
 			depth,
 			32,
 		);
-		card.close_buffer(handle)?;
+		let close_err = card.close_buffer(handle).err();
 		let fb = result?;
+		if let Some(err) = close_err {
+			eprintln!("KMS prime close_buffer failed: {err}");
+		}
 		let Some(rect) = make_rect(fb) else {
 			card.destroy_framebuffer(fb)?;
 			return Ok(None);

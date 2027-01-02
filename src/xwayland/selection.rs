@@ -219,11 +219,12 @@ impl smithay::xwayland::XwmHandler for App {
 	) {
 		let geometry = window.geometry();
 		let granted = if window.is_override_redirect() || self.is_floating_scene_for(&window) {
+			let clamp_i32 = |v: u32| v.min(i32::MAX as u32) as i32;
 			Some(smithay::utils::Rectangle::new(
 				(x.unwrap_or(geometry.loc.x), y.unwrap_or(geometry.loc.y)).into(),
 				(
-					w.map_or(geometry.size.w, |v| v as i32),
-					h.map_or(geometry.size.h, |v| v as i32),
+					w.map_or(geometry.size.w, clamp_i32),
+					h.map_or(geometry.size.h, clamp_i32),
 				)
 					.into(),
 			))

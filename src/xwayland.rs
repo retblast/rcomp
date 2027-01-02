@@ -181,6 +181,8 @@ impl XWaylandState {
 			return;
 		}
 		self.pending.retain(|w| w.window_id() != window.window_id());
+		self.override_redirect
+			.retain(|w| w.window_id() != window.window_id());
 		self.windows.push(window);
 	}
 
@@ -370,16 +372,28 @@ impl App {
 		{
 			self.sync_override_redirect_to_scenes();
 		}
-		if frame.is_none() {
+		let Some(mut frame) = frame else {
 			return;
+		};
+		let mut matches: Vec<usize> = Vec::new();
+		for (idx, scene) in self.scenes.iter().enumerate() {
+			if scene.x11_overlays.iter().any(|o| &o.surface == surface) {
+				matches.push(idx);
+			}
 		}
-		for scene in &mut self.scenes {
+		for (pos, idx) in matches.iter().enumerate() {
+			let scene = &mut self.scenes[*idx];
 			if let Some(overlay) = scene
 				.x11_overlays
 				.iter_mut()
 				.find(|o| &o.surface == surface)
 			{
-				overlay.frame = frame.clone();
+				let is_last = pos + 1 == matches.len();
+				overlay.frame = Some(if is_last {
+					std::mem::take(&mut frame)
+				} else {
+					frame.clone()
+				});
 				overlay.revision = overlay.revision.wrapping_add(1);
 				scene.invalidate();
 			}
@@ -407,6 +421,7 @@ impl App {
 		if self.xwayland.selection.owns(SelectionTarget::Primary) {
 			clear_primary_selection::<App>(&self.dh, &self.seat);
 		}
+		self.active_x11 = None;
 		self.xwayland.clear_runtime();
 		for scene in &mut self.scenes {
 			scene.x11_overlays.clear();

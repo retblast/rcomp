@@ -160,8 +160,7 @@ pub fn run(config: HeadlessConfig) -> Result<()> {
 			&& let Err(error) = rt.dispatch(&mut app)
 		{
 			eprintln!("XWayland dispatch failed: {error}");
-			app.xwayland.clear_runtime();
-			app.shortcuts.set_x11_display(None);
+			app.teardown_xwayland();
 			xwayland = None;
 		}
 		crate::color::protocol::flush_pending_info(&mut app.pending_color_info);
