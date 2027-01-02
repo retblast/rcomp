@@ -2,8 +2,9 @@
 use crate::server::App;
 use smithay::{
 	reexports::wayland_server::protocol::{wl_output::Transform, wl_surface::WlSurface},
+	utils::{Logical, Rectangle, Size},
 	wayland::{
-		compositor::{SurfaceAttributes, with_states},
+		compositor::{RectangleKind, RegionAttributes, SurfaceAttributes, with_states},
 		fractional_scale::{FractionalScaleHandler, with_fractional_scale},
 		viewporter::{ViewportCachedState, ensure_viewport_valid},
 	},
@@ -123,6 +124,32 @@ pub fn mark_x11_opaque(surface: &WlSurface) {
 	});
 }
 
+fn opaque_region_covers(region: Option<&RegionAttributes>, size: Size<i32, Logical>) -> bool {
+	if size.w <= 0 || size.h <= 0 {
+		return false;
+	}
+	let Some(region) = region else {
+		return false;
+	};
+	let bounds = Rectangle::new((0, 0).into(), size);
+	let mut covered = false;
+	for &(kind, rect) in &region.rects {
+		match kind {
+			RectangleKind::Add => {
+				if rect.contains_rect(bounds) {
+					covered = true;
+				}
+			}
+			RectangleKind::Subtract => {
+				if rect.overlaps(bounds) {
+					covered = false;
+				}
+			}
+		}
+	}
+	covered
+}
+
 /// Convert a viewport source rectangle from post-transform logical surface
 /// coordinates back into pre-transform logical buffer coordinates.
 fn src_to_buffer(rect: [f64; 4], surface_size: (f64, f64), transform: Transform) -> [f64; 4] {
@@ -148,13 +175,16 @@ impl crate::outputs::Scene {
 	}
 	pub fn surface_blit(&self, surface: &WlSurface, w: u32, h: u32) -> Option<Blit> {
 		with_states(surface, |s| {
-			let (scale, transform) = {
+			let (scale, transform, opaque_region) = {
 				let mut attrs = s.cached_state.get::<SurfaceAttributes>();
 				let current = attrs.current();
-				(current.buffer_scale.max(1), current.buffer_transform)
+				(
+					current.buffer_scale.max(1),
+					current.buffer_transform,
+					current.opaque_region.clone(),
+				)
 			};
-			let raw_size: smithay::utils::Size<i32, smithay::utils::Logical> =
-				(w as i32 / scale, h as i32 / scale).into();
+			let raw_size: Size<i32, Logical> = (w as i32 / scale, h as i32 / scale).into();
 			let surface_size = smithay::utils::Transform::from(transform).transform_size(raw_size);
 			if !ensure_viewport_valid(s, surface_size) {
 				return None;
@@ -175,7 +205,8 @@ impl crate::outputs::Scene {
 			let dst = [logical.w, logical.h]
 				.map(|v| (f64::from(v) * self.scale.factor()).round().max(1.) as u32);
 			Some(Blit {
-				opaque: s.data_map.get::<Opaque>().is_some_and(|v| v.0.get()),
+				opaque: s.data_map.get::<Opaque>().is_some_and(|v| v.0.get())
+					|| opaque_region_covers(opaque_region.as_ref(), logical),
 				src,
 				dst,
 				origin: [0, 0],
@@ -330,4 +361,72 @@ fn test_scale_src_to_buffer_all_transforms() {
 			"transform={transform:?}"
 		);
 	}
+}
+
+#[test]
+fn test_scale_opaque_region_covers_full() {
+	let size: Size<i32, Logical> = (1920, 1080).into();
+	let mut exact = RegionAttributes::default();
+	exact
+		.rects
+		.push((RectangleKind::Add, Rectangle::new((0, 0).into(), size)));
+	assert!(opaque_region_covers(Some(&exact), size));
+
+	let mut oversized = RegionAttributes::default();
+	oversized.rects.push((
+		RectangleKind::Add,
+		Rectangle::new((-10, -10).into(), (2000, 1200).into()),
+	));
+	assert!(opaque_region_covers(Some(&oversized), size));
+
+	// Subtract outside bounds does not invalidate coverage.
+	oversized.rects.push((
+		RectangleKind::Subtract,
+		Rectangle::new((1920, 0).into(), (100, 1080).into()),
+	));
+	assert!(opaque_region_covers(Some(&oversized), size));
+
+	// A later full Add restores coverage after an earlier Subtract.
+	let mut restored = RegionAttributes::default();
+	restored
+		.rects
+		.push((RectangleKind::Add, Rectangle::new((0, 0).into(), size)));
+	restored.rects.push((
+		RectangleKind::Subtract,
+		Rectangle::new((0, 0).into(), (10, 10).into()),
+	));
+	restored
+		.rects
+		.push((RectangleKind::Add, Rectangle::new((0, 0).into(), size)));
+	assert!(opaque_region_covers(Some(&restored), size));
+}
+
+#[test]
+fn test_scale_opaque_region_rejects_partial_and_subtract() {
+	let size: Size<i32, Logical> = (1920, 1080).into();
+	assert!(!opaque_region_covers(None, size));
+	assert!(!opaque_region_covers(
+		Some(&RegionAttributes::default()),
+		size
+	));
+
+	let mut full = RegionAttributes::default();
+	full.rects
+		.push((RectangleKind::Add, Rectangle::new((0, 0).into(), size)));
+	assert!(!opaque_region_covers(Some(&full), (0, 1080).into()));
+	assert!(!opaque_region_covers(Some(&full), (1920, 0).into()));
+
+	let mut partial = RegionAttributes::default();
+	partial.rects.push((
+		RectangleKind::Add,
+		Rectangle::new((0, 0).into(), (1919, 1080).into()),
+	));
+	assert!(!opaque_region_covers(Some(&partial), size));
+
+	let mut subtracted = full;
+	subtracted.rects.push((
+		RectangleKind::Subtract,
+		Rectangle::new((100, 100).into(), (10, 10).into()),
+	));
+	assert!(!opaque_region_covers(Some(&subtracted), size));
 }
