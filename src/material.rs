@@ -18,6 +18,8 @@ use smithay::{
 mod background;
 mod profiles;
 mod tone;
+#[cfg(test)]
+mod wire_tests;
 pub use profiles::{FxProfile, MotionProfile, ProfileTable, ShadowProfile};
 pub use tone::{ToneSample, quantize_summary};
 mod wire {
