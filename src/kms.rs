@@ -207,8 +207,7 @@ struct DisplayHead {
 	next_flip_seq: u64,
 	pending: Option<PendingFlip>,
 	queued: Option<PendingFlip>,
-	front: Option<prime::ScanoutBuffer>,
-	retired: Option<prime::ScanoutBuffer>,
+	direct: prime::DirectBuffers,
 	output: Output,
 	color_props: atomic::ColorProps,
 	renderer: Scanout,
@@ -317,8 +316,7 @@ impl DisplayHead {
 			next_flip_seq: 1,
 			pending: None,
 			queued: None,
-			front: None,
-			retired: None,
+			direct: prime::DirectBuffers::default(),
 			output,
 			color_props,
 			renderer,
@@ -334,10 +332,10 @@ impl DisplayHead {
 
 	fn restore(&mut self, commit: &thread::CommitHandle) -> Result<()> {
 		let (w, h) = self.output.mode.size();
-		let fb = self.front.as_ref().map_or(
-			self.buffers[(self.back + BUFFER_COUNT - 1) % BUFFER_COUNT].1,
-			|front| front.fb,
-		);
+		let fb = self
+			.direct
+			.active_fb()
+			.unwrap_or(self.buffers[(self.back + BUFFER_COUNT - 1) % BUFFER_COUNT].1);
 		let rect = plane::PlaneRect::full(fb, (u32::from(w), u32::from(h)));
 		commit.enable_output(self.output.crtc, self.output.mode, rect)?;
 		Ok(())
@@ -346,13 +344,10 @@ impl DisplayHead {
 	fn disable(mut self, card: &Card, commit: &thread::CommitHandle) -> Result<()> {
 		self.queued = None;
 		commit.clear_cursor(self.output.crtc);
+		commit.disable_output(self.output.crtc)?;
 		self.cursor.disable(card)?;
 		self.color_props.destroy_previous_blob(card);
-		commit.disable_output(self.output.crtc)?;
-		self.retire(card)?;
-		if let Some(front) = self.front.take() {
-			card.destroy_framebuffer(front.fb)?;
-		}
+		self.direct.clear_all(card)?;
 		for (buffer, fb) in self.buffers {
 			card.destroy_framebuffer(fb)?;
 			card.destroy_dumb_buffer(buffer)?;
@@ -621,7 +616,6 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						head.asleep = !app.scenes[index].enabled;
 						head.power_failed = false;
 						head.cursor.invalidate();
-						head.retire(&card)?;
 					}
 					if let Some(flip_data) = head.pending.take() {
 						flip_data
@@ -663,7 +657,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 							.enumerate()
 							.find(|(_, h)| h.output.crtc == crtc)
 						{
-							head.retire(&card)?;
+							head.direct.on_flip_complete(&card, seq)?;
 							if let Some(cs) = cursor_seq
 								&& head.cursor.mark_committed(cs)
 							{
@@ -690,7 +684,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 									monotonic.then_some(duration),
 									head.sequence.advance(frame),
 									head.refresh,
-									head.front.is_some(),
+									head.direct.has_on_screen(),
 								);
 								flip_data
 									.callbacks
@@ -743,6 +737,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 							.find(|(_, h)| h.output.crtc == crtc)
 						{
 							eprintln!("KMS primary flip failed on {}: {error}", head.output.name);
+							head.direct.on_primary_failed(&card, seq)?;
 							if head.pending.as_ref().is_some_and(|p| p.seq == seq) {
 								if let Some(flip_data) = head.pending.take() {
 									flip_data

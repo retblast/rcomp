@@ -824,7 +824,6 @@ impl App {
 		let top = self.is_window_surface(surface);
 		if self.standalone && self.xwayland.is_override_redirect(surface) {
 			crate::scale::record_format(surface, &buffer);
-			crate::scale::mark_x11_opaque(surface);
 			let frame = copy_shm(&buffer, None).or_else(|| {
 				crate::direct::Frame::attach(&buffer, plain, &None)
 					.and_then(|direct| direct.copy().ok())
@@ -837,7 +836,9 @@ impl App {
 			if self.standalone {
 				crate::scanout::slide::new_buffer(surface);
 				crate::scale::record_format(surface, &buffer);
-				crate::scale::mark_x11_opaque(surface);
+				if self.xwayland.is_x11_surface(surface) {
+					crate::scale::mark_x11_opaque(surface);
+				}
 				if !self.scenes[i].contains(surface)
 					&& !self.parked.iter().any(|p| p.surface == *surface)
 				{

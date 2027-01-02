@@ -72,10 +72,21 @@ fn draw(data: &mut [u8], pitch: usize, size: usize) {
 	}
 }
 
+const MAX_CURSOR_SLOTS: usize = 4;
+
+struct CursorBuffer {
+	buffer: DumbBuffer,
+	fb: framebuffer::Handle,
+	/// Sequence of the commit using this buffer, if still in flight or pending.
+	in_use_seq: Option<u64>,
+	/// True if this buffer is the most recently committed on-screen cursor FB.
+	on_screen: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Cursor {
-	buffer: Option<(DumbBuffer, framebuffer::Handle)>,
-	spare: Option<(DumbBuffer, framebuffer::Handle)>,
+	slots: Vec<CursorBuffer>,
+	active_slot: Option<usize>,
 	image: Option<Image>,
 	position: Option<(i32, i32)>,
 	initialized: bool,
@@ -119,13 +130,10 @@ impl Cursor {
 	pub fn disable(&mut self, card: &Card) -> Result<()> {
 		self.pending_seq = None;
 		self.hw_ready = false;
-		if let Some((spare, fb)) = self.spare.take() {
-			card.destroy_framebuffer(fb)?;
-			card.destroy_dumb_buffer(spare)?;
-		}
-		if let Some((buffer, fb)) = self.buffer.take() {
-			card.destroy_framebuffer(fb)?;
-			card.destroy_dumb_buffer(buffer)?;
+		self.active_slot = None;
+		for slot in self.slots.drain(..) {
+			card.destroy_framebuffer(slot.fb)?;
+			card.destroy_dumb_buffer(slot.buffer)?;
 		}
 		Ok(())
 	}
@@ -133,10 +141,23 @@ impl Cursor {
 		if self.pending_seq == Some(cursor_seq) {
 			self.pending_seq = None;
 		}
+		if let Some(committed_idx) = self
+			.slots
+			.iter()
+			.position(|slot| slot.in_use_seq == Some(cursor_seq))
+		{
+			for (idx, slot) in self.slots.iter_mut().enumerate() {
+				slot.on_screen = idx == committed_idx;
+				if slot.in_use_seq.is_some() {
+					slot.in_use_seq = None;
+				}
+			}
+			self.active_slot = Some(committed_idx);
+		}
 		self.hw_ready = true;
 		!self.failed && !self.forced
 	}
-	pub fn mark_failed(&mut self, card: &Card, output_name: &str, cursor_seq: u64, error: &str) {
+	pub fn mark_failed(&mut self, _card: &Card, output_name: &str, cursor_seq: u64, error: &str) {
 		if self
 			.pending_seq
 			.is_some_and(|pending| pending != cursor_seq)
@@ -146,7 +167,7 @@ impl Cursor {
 		eprintln!("{output_name} hardware cursor unavailable: {error}");
 		self.failed = true;
 		self.pending_seq = None;
-		let _ = self.disable(card);
+		self.initialized = false;
 	}
 	pub fn stage(
 		&mut self,
@@ -190,26 +211,31 @@ impl Cursor {
 				output.name
 			);
 			self.failed = true;
-			let _ = self.disable(card);
+			self.initialized = false;
 		}
 		let mut staged = None;
+		let mut retry_needed = false;
 		if !self.failed && !self.forced {
 			match self.prepare_plane_update(card, output, pos, image, hotspot) {
-				Ok(update) => {
-					if let Some(update) = update {
-						self.next_seq = self.next_seq.wrapping_add(1);
-						if self.next_seq == 0 {
-							self.next_seq = 1;
-						}
-						let seq = self.next_seq;
-						self.pending_seq = Some(seq);
-						staged = Some((seq, update));
+				Ok(Some((slot_idx, update))) => {
+					self.next_seq = self.next_seq.wrapping_add(1);
+					if self.next_seq == 0 {
+						self.next_seq = 1;
+					}
+					let seq = self.next_seq;
+					self.pending_seq = Some(seq);
+					self.slots[slot_idx].in_use_seq = Some(seq);
+					staged = Some((seq, update));
+				}
+				Ok(None) => {
+					if pos.is_some() && (self.active_slot.is_none() || changed) {
+						retry_needed = true;
 					}
 				}
 				Err(err) => {
 					eprintln!("{} hardware cursor unavailable: {err}", output.name);
 					self.failed = true;
-					let _ = self.disable(card);
+					self.initialized = false;
 				}
 			}
 		}
@@ -250,8 +276,10 @@ impl Cursor {
 		if stats && (!self.initialized || self.position.is_some() != pos.is_some()) {
 			eprintln!("cursor {} visible={}", output.name, pos.is_some());
 		}
-		self.position = pos;
-		self.initialized = true;
+		if !retry_needed {
+			self.position = pos;
+		}
+		self.initialized = !retry_needed;
 		staged
 	}
 	fn prepare_plane_update(
@@ -261,43 +289,61 @@ impl Cursor {
 		pos: Option<(i32, i32)>,
 		image: Option<&Image>,
 		hotspot: (i32, i32),
-	) -> Result<Option<CursorPlaneUpdate>> {
+	) -> Result<Option<(usize, CursorPlaneUpdate)>> {
 		let side = SIDE as u32;
 		let Some(pos) = pos else {
-			if let Some((_, fb)) = self.buffer.as_ref()
+			if let Some(slot_idx) = self.active_slot
 				&& self.position.is_some()
 			{
+				let fb = self.slots[slot_idx].fb;
 				// Park the cursor plane off-screen to avoid plane-toggle flicker.
 				let rect = PlaneRect::from_pixels(
-					*fb,
+					fb,
 					(0, 0, side, side),
 					(-(SIDE as i32), -(SIDE as i32), side, side),
 				);
-				return Ok(Some(CursorPlaneUpdate {
-					rect: Some(rect),
-					hotspot: (0, 0),
-				}));
+				return Ok(Some((
+					slot_idx,
+					CursorPlaneUpdate {
+						rect: Some(rect),
+						hotspot: (0, 0),
+					},
+				)));
 			}
 			return Ok(None);
 		};
 		let scale = output.scale.factor();
-		let changed = self.buffer.is_none() || self.image.as_ref() != image;
-		if changed {
-			if self.spare.is_none() {
-				let buffer = card.create_dumb_buffer((side, side), DrmFourcc::Argb8888, 32)?;
-				let fb = match card.add_framebuffer(&buffer, 32, 32) {
-					Ok(fb) => fb,
-					Err(err) => {
-						let _ = card.destroy_dumb_buffer(buffer);
-						return Err(err.into());
-					}
-				};
-				self.spare = Some((buffer, fb));
-			}
-			let (buffer, _) = self.spare.as_mut().ok_or("missing cursor buffer")?;
-			let pitch = buffer.pitch() as usize;
+		let changed = self.active_slot.is_none() || self.image.as_ref() != image;
+		let slot_idx = if changed {
+			let free = self
+				.slots
+				.iter()
+				.position(|slot| !slot.on_screen && slot.in_use_seq.is_none());
+			let idx = match free {
+				Some(idx) => idx,
+				None if self.slots.len() < MAX_CURSOR_SLOTS => {
+					let buffer = card.create_dumb_buffer((side, side), DrmFourcc::Argb8888, 32)?;
+					let fb = match card.add_framebuffer(&buffer, 32, 32) {
+						Ok(fb) => fb,
+						Err(err) => {
+							let _ = card.destroy_dumb_buffer(buffer);
+							return Err(err.into());
+						}
+					};
+					let idx = self.slots.len();
+					self.slots.push(CursorBuffer {
+						buffer,
+						fb,
+						in_use_seq: None,
+						on_screen: false,
+					});
+					idx
+				}
+				None => return Ok(None),
+			};
+			let pitch = self.slots[idx].buffer.pitch() as usize;
 			{
-				let mut mapping = card.map_dumb_buffer(buffer)?;
+				let mut mapping = card.map_dumb_buffer(&mut self.slots[idx].buffer)?;
 				if let Some(image) = image {
 					draw_client(mapping.as_mut(), pitch, image, scale);
 				} else {
@@ -308,12 +354,15 @@ impl Cursor {
 					);
 				}
 			}
-			std::mem::swap(&mut self.spare, &mut self.buffer);
+			self.active_slot = Some(idx);
 			self.image = image.cloned();
-		}
-		let (_, fb) = self.buffer.as_ref().ok_or("missing cursor buffer")?;
+			idx
+		} else {
+			self.active_slot.ok_or("missing cursor buffer")?
+		};
+		let fb = self.slots[slot_idx].fb;
 		let rect = PlaneRect::from_pixels(
-			*fb,
+			fb,
 			(0, 0, side, side),
 			(
 				pos.0.saturating_sub(hotspot.0),
@@ -322,10 +371,13 @@ impl Cursor {
 				side,
 			),
 		);
-		Ok(Some(CursorPlaneUpdate {
-			rect: Some(rect),
-			hotspot,
-		}))
+		Ok(Some((
+			slot_idx,
+			CursorPlaneUpdate {
+				rect: Some(rect),
+				hotspot,
+			},
+		)))
 	}
 }
 

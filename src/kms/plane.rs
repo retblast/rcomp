@@ -41,6 +41,11 @@ const REFLECT_X: u64 = 16;
 
 /// Map a `wl_output` transform to a DRM plane rotation bitmask.
 ///
+/// Wayland `wl_surface.set_buffer_transform` specifies the transform already
+/// applied by the client, so the compositor applies its inverse. `_90` and
+/// `_270` swap to `ROTATE_270` and `ROTATE_90`; `Normal`, `_180`, and all
+/// `Flipped*` variants are involutions.
+///
 /// `wl_output::Transform::Flipped` is a horizontal flip around the vertical
 /// axis, matching `DRM_MODE_REFLECT_X`.
 pub(super) const fn drm_rotation(
@@ -49,9 +54,9 @@ pub(super) const fn drm_rotation(
 	use smithay::reexports::wayland_server::protocol::wl_output::Transform;
 	match transform {
 		Transform::Normal => Some(ROTATE_0),
-		Transform::_90 => Some(ROTATE_90),
+		Transform::_90 => Some(ROTATE_270),
 		Transform::_180 => Some(ROTATE_180),
-		Transform::_270 => Some(ROTATE_270),
+		Transform::_270 => Some(ROTATE_90),
 		Transform::Flipped => Some(REFLECT_X | ROTATE_0),
 		Transform::Flipped90 => Some(REFLECT_X | ROTATE_90),
 		Transform::Flipped180 => Some(REFLECT_X | ROTATE_180),
@@ -730,9 +735,9 @@ mod tests {
 	#[test]
 	fn test_plane_drm_rotation_maps_all_transforms() {
 		assert_eq!(drm_rotation(Transform::Normal), Some(ROTATE_0));
-		assert_eq!(drm_rotation(Transform::_90), Some(2));
+		assert_eq!(drm_rotation(Transform::_90), Some(8));
 		assert_eq!(drm_rotation(Transform::_180), Some(4));
-		assert_eq!(drm_rotation(Transform::_270), Some(8));
+		assert_eq!(drm_rotation(Transform::_270), Some(2));
 		assert_eq!(drm_rotation(Transform::Flipped), Some(REFLECT_X | ROTATE_0));
 		assert_eq!(drm_rotation(Transform::Flipped90), Some(REFLECT_X | 2));
 		assert_eq!(drm_rotation(Transform::Flipped180), Some(REFLECT_X | 4));

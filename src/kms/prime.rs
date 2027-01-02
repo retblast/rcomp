@@ -11,6 +11,7 @@ use drm::{
 };
 use smithay::backend::allocator::Buffer as _;
 use smithay::backend::allocator::{Format, Fourcc, Modifier};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 fn direct_skip_reason(
@@ -102,6 +103,89 @@ impl Buffer for Imported<'_> {
 pub(super) struct ScanoutBuffer {
 	pub fb: framebuffer::Handle,
 	_frame: Rc<Frame>,
+}
+
+/// Tracks the direct-scanout buffer currently on the CRTC and any submitted
+/// primary-plane commits awaiting page-flip completion.
+#[derive(Default)]
+pub(super) struct DirectBuffers {
+	on_screen: Option<ScanoutBuffer>,
+	in_flight: VecDeque<(u64, Option<ScanoutBuffer>)>,
+}
+
+impl DirectBuffers {
+	pub(super) fn has_on_screen(&self) -> bool {
+		self.on_screen.is_some()
+	}
+
+	pub(super) fn active_frame(&self) -> Option<&ScanoutBuffer> {
+		self.on_screen.as_ref()
+	}
+
+	pub(super) fn active_fb(&self) -> Option<framebuffer::Handle> {
+		self.on_screen.as_ref().map(|buf| buf.fb)
+	}
+
+	pub(super) fn push_submitted(&mut self, seq: u64, direct: Option<ScanoutBuffer>) {
+		self.in_flight.push_back((seq, direct));
+	}
+
+	pub(super) fn on_flip_complete(&mut self, card: &Card, seq: Option<u64>) -> Result<()> {
+		let next = match seq {
+			Some(target) => {
+				let Some(pos) = self.in_flight.iter().position(|(s, _)| *s == target) else {
+					return Ok(());
+				};
+				for _ in 0..pos {
+					if let Some((_, Some(skipped))) = self.in_flight.pop_front() {
+						card.destroy_framebuffer(skipped.fb)?;
+					}
+				}
+				self.in_flight.pop_front().and_then(|(_, buf)| buf)
+			}
+			None => match self.in_flight.pop_front() {
+				Some((_, buf)) => buf,
+				None => return Ok(()),
+			},
+		};
+		let old = std::mem::replace(&mut self.on_screen, next);
+		if let Some(old) = old {
+			card.destroy_framebuffer(old.fb)?;
+		}
+		Ok(())
+	}
+
+	pub(super) fn on_primary_failed(&mut self, card: &Card, seq: u64) -> Result<()> {
+		let Some(pos) = self.in_flight.iter().position(|(s, _)| *s == seq) else {
+			return Ok(());
+		};
+		if let Some((_, Some(failed))) = self.in_flight.remove(pos) {
+			card.destroy_framebuffer(failed.fb)?;
+		}
+		Ok(())
+	}
+
+	pub(super) fn clear_all(&mut self, card: &Card) -> Result<()> {
+		let mut first_err = None;
+		if let Some(old) = self.on_screen.take()
+			&& let Err(err) = card.destroy_framebuffer(old.fb)
+			&& first_err.is_none()
+		{
+			first_err = Some(err);
+		}
+		while let Some((_, direct)) = self.in_flight.pop_front() {
+			if let Some(old) = direct
+				&& let Err(err) = card.destroy_framebuffer(old.fb)
+				&& first_err.is_none()
+			{
+				first_err = Some(err);
+			}
+		}
+		if let Some(err) = first_err {
+			return Err(err.into());
+		}
+		Ok(())
+	}
 }
 
 pub(super) enum SubmitResult {
@@ -205,7 +289,7 @@ impl DisplayHead {
 			let (w, h) = self.output.mode.size();
 			let rect = PlaneRect::full(ready_fb, (u32::from(w), u32::from(h)));
 			commit.submit_primary(self.output.crtc, PrimaryCommit { seq, rect });
-			self.retired = self.front.take();
+			self.direct.push_submitted(seq, None);
 			self.back = (self.back + 1) % super::BUFFER_COUNT;
 			return Ok(SubmitResult::Submitted);
 		}
@@ -320,7 +404,7 @@ impl DisplayHead {
 					Some(rect)
 				}) {
 					Ok(Some(next)) => {
-						self.retired = self.front.replace(next);
+						self.direct.push_submitted(seq, Some(next));
 						if stats {
 							eprintln!("KMS gamescope direct upload_bytes=0");
 						}
@@ -354,7 +438,7 @@ impl DisplayHead {
 					Some(PlaneRect::full(fb, output_size))
 				}) {
 					Ok(Some(next)) => {
-						self.retired = self.front.replace(next);
+						self.direct.push_submitted(seq, Some(next));
 						if stats {
 							eprintln!("KMS direct upload_bytes=0");
 						}
@@ -439,16 +523,9 @@ impl DisplayHead {
 		let ready_fb = *fb;
 		let rect = PlaneRect::full(ready_fb, (u32::from(w), u32::from(h)));
 		commit.submit_primary(self.output.crtc, PrimaryCommit { seq, rect });
-		self.retired = self.front.take();
+		self.direct.push_submitted(seq, None);
 		self.back = (self.back + 1) % super::BUFFER_COUNT;
 		Ok(SubmitResult::Submitted)
-	}
-
-	pub(super) fn retire(&mut self, card: &Card) -> Result<()> {
-		if let Some(old) = self.retired.take() {
-			card.destroy_framebuffer(old.fb)?;
-		}
-		Ok(())
 	}
 
 	pub(super) fn copy_to(
@@ -460,12 +537,12 @@ impl DisplayHead {
 	) -> Result<()> {
 		let cursor = if overlay_cursor {
 			self.cursor.capture(self.output.scale.factor())
-		} else if self.front.is_none() {
+		} else if !self.direct.has_on_screen() {
 			self.renderer.saved_underlay(region)?
 		} else {
 			None
 		};
-		if let Some(front) = &self.front {
+		if let Some(front) = self.direct.active_frame() {
 			let (_, _, pixels) = front._frame.copy()?;
 			let pitch = front._frame.dma.width() as usize * 4;
 			crate::screencopy::copy_region(&pixels, pitch, region, dst, cursor.as_ref())?;
