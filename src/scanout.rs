@@ -1123,7 +1123,7 @@ impl Scanout {
 					* scene.scale.factor() as f32
 			};
 			let tile_rounding =
-				(!is_fullscreen && window_radius > 0.0).then_some((bounds, window_radius));
+				tile_rounding_region(bounds, blit.dst, window_radius, is_fullscreen);
 			let scaler = self
 				.overlay
 				.get_or_insert_with(|| blit::Scaler::new(&self.device, true));
@@ -2104,6 +2104,47 @@ fn test_damage_scoped_rects_fractional_scale() {
 	// Empty damage falls back to the full panel bounds.
 	let rects = Scanout::damage_scoped_rects(5, 3, bounds, &[]);
 	assert_eq!(rects, [bounds]);
+}
+
+fn tile_rounding_region(
+	bounds: region::Region,
+	blit_dst: [u32; 2],
+	window_radius: f32,
+	is_fullscreen: bool,
+) -> Option<(region::Region, f32)> {
+	(!is_fullscreen && window_radius > 0.0).then_some((bounds.footprint(blit_dst), window_radius))
+}
+
+#[test]
+fn test_scanout_tile_rounding_tracks_buffer_footprint_during_resize() {
+	let tile = region::Region {
+		x: 10,
+		y: 20,
+		right: 1010,
+		bottom: 820,
+	};
+	// Growing tile: committed buffer is smaller than the allocated tile slot.
+	// Rounding must follow the buffer footprint so corners stay rounded.
+	assert_eq!(
+		tile_rounding_region(tile, [800, 600], 12.0, false),
+		Some((
+			region::Region {
+				x: 10,
+				y: 20,
+				right: 810,
+				bottom: 620,
+			},
+			12.0
+		))
+	);
+	// Shrinking tile: committed buffer exceeds the tile slot and clamps to it.
+	assert_eq!(
+		tile_rounding_region(tile, [1200, 900], 12.0, false),
+		Some((tile, 12.0))
+	);
+	// Fullscreen and zero-radius windows skip rounding.
+	assert_eq!(tile_rounding_region(tile, [800, 600], 12.0, true), None);
+	assert_eq!(tile_rounding_region(tile, [800, 600], 0.0, false), None);
 }
 
 #[test]
