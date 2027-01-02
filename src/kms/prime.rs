@@ -52,6 +52,45 @@ fn scanout_format(format: Format) -> Option<(DrmFourcc, u32)> {
 		_ => None,
 	}
 }
+
+fn valid_direct_layout(dma: &smithay::backend::allocator::dmabuf::Dmabuf) -> bool {
+	!dma.y_inverted()
+		&& dma.num_planes() == 1
+		&& dma.offsets().next() == Some(0)
+		&& dma.strides().next().is_some_and(|s| s >= dma.width() * 4)
+}
+
+#[expect(
+	clippy::too_many_arguments,
+	reason = "mirrors PlaneRect::clipped_scaled parameters plus log context"
+)]
+fn scaled_plane_rect(
+	fb: framebuffer::Handle,
+	src: [f64; 4],
+	buffer: (u32, u32),
+	origin: (i32, i32),
+	size: (u32, u32),
+	output_size: (u32, u32),
+	transform: smithay::reexports::wayland_server::protocol::wl_output::Transform,
+	label: &str,
+	stats: bool,
+) -> Option<PlaneRect> {
+	let Some(rotation) = super::plane::drm_rotation(transform) else {
+		if stats {
+			eprintln!("{label} skipped reason=unsupported_transform");
+		}
+		return None;
+	};
+	let Some(rect) =
+		PlaneRect::clipped_scaled(fb, src, buffer, origin, size, output_size, rotation)
+	else {
+		if stats {
+			eprintln!("{label} skipped reason=scaled_clip");
+		}
+		return None;
+	};
+	Some(rect)
+}
 /// True when a lone mapped toplevel owns the whole output with nothing else
 /// competing: no panels, popups, X11 overlays, or floating state, and the single
 /// tile covers the full area. Child subsurfaces are allowed; gamescope relies on
@@ -374,14 +413,7 @@ impl DisplayHead {
 					eprintln!("KMS gamescope direct skipped reason={reason}");
 				}
 			} else if let Some(frame) = outcome.frame {
-				let layout_ok = !frame.dma.y_inverted()
-					&& frame.dma.num_planes() == 1
-					&& frame.dma.offsets().next() == Some(0)
-					&& frame
-						.dma
-						.strides()
-						.next()
-						.is_some_and(|s| s >= frame.dma.width() * 4);
+				let layout_ok = valid_direct_layout(&frame.dma);
 				if !layout_ok {
 					if stats {
 						eprintln!("KMS gamescope direct skipped reason=layout");
@@ -397,29 +429,17 @@ impl DisplayHead {
 						} else {
 							return Some(PlaneRect::full(fb, output_size));
 						};
-						let Some(rotation) = super::plane::drm_rotation(layer.transform) else {
-							if stats {
-								eprintln!(
-									"KMS gamescope direct skipped reason=unsupported_transform"
-								);
-							}
-							return None;
-						};
-						let Some(rect) = PlaneRect::clipped_scaled(
+						scaled_plane_rect(
 							fb,
 							layer.src,
 							layer.buffer,
 							layer.origin,
 							layer.size,
 							output_size,
-							rotation,
-						) else {
-							if stats {
-								eprintln!("KMS gamescope direct skipped reason=scaled_clip");
-							}
-							return None;
-						};
-						Some(rect)
+							layer.transform,
+							"KMS gamescope direct",
+							stats,
+						)
 					}) {
 						Ok(Some(next)) => {
 							self.direct.push_submitted(seq, Some(next));
@@ -448,32 +468,83 @@ impl DisplayHead {
 			let size_matches =
 				frame.dma.width() == u32::from(w) && frame.dma.height() == u32::from(h);
 			let direct_format = scanout_format(frame.dma.format());
+			let output_size = (u32::from(w), u32::from(h));
 			if scanout_ok
 				&& !composed && self.cursor.overlay.is_none()
-				&& frame.plain
-				&& !scaled && size_matches
 				&& let Some(direct_format) = direct_format
 			{
-				let output_size = (u32::from(w), u32::from(h));
-				match self.submit_direct(card, commit, seq, frame, direct_format, |fb| {
-					Some(PlaneRect::full(fb, output_size))
-				}) {
-					Ok(Some(next)) => {
-						self.direct.push_submitted(seq, Some(next));
-						if stats {
-							eprintln!("KMS direct upload_bytes=0");
+				if frame.plain && !scaled && size_matches {
+					match self.submit_direct(card, commit, seq, frame, direct_format, |fb| {
+						Some(PlaneRect::full(fb, output_size))
+					}) {
+						Ok(Some(next)) => {
+							self.direct.push_submitted(seq, Some(next));
+							if stats {
+								eprintln!("KMS direct upload_bytes=0");
+							}
+							return Ok(SubmitResult::Submitted);
 						}
-						return Ok(SubmitResult::Submitted);
+						Ok(None) => {}
+						Err(error) => eprintln!("KMS direct scanout unavailable: {error}"),
 					}
-					Ok(None) => {}
-					Err(error) => eprintln!("KMS direct scanout unavailable: {error}"),
+				} else if !valid_direct_layout(&frame.dma) {
+					if stats {
+						eprintln!("KMS direct skipped reason=layout");
+					}
+				} else if let Some(surface) = app.mapped.as_ref()
+					&& !crate::material::has_hint_tree(surface)
+					&& let Some(blit) =
+						app.surface_blit(surface, frame.dma.width(), frame.dma.height())
+					&& blit.opaque && blit.origin[0] <= 0
+					&& blit.origin[1] <= 0
+					&& blit.origin[0].saturating_add_unsigned(blit.dst[0]) >= i32::from(w)
+					&& blit.origin[1].saturating_add_unsigned(blit.dst[1]) >= i32::from(h)
+				{
+					let src = blit.src.map(f64::from);
+					let buffer = (frame.dma.width(), frame.dma.height());
+					let origin = (blit.origin[0], blit.origin[1]);
+					let dst = (blit.dst[0], blit.dst[1]);
+					let transform = crate::gamescope::surface_transform(surface);
+					match self.submit_direct(card, commit, seq, frame, direct_format, |fb| {
+						scaled_plane_rect(
+							fb,
+							src,
+							buffer,
+							origin,
+							dst,
+							output_size,
+							transform,
+							"KMS direct",
+							stats,
+						)
+					}) {
+						Ok(Some(next)) => {
+							self.direct.push_submitted(seq, Some(next));
+							if stats {
+								eprintln!("KMS direct upload_bytes=0");
+							}
+							return Ok(SubmitResult::Submitted);
+						}
+						Ok(None) => {}
+						Err(error) => eprintln!("KMS direct scanout unavailable: {error}"),
+					}
+				} else if stats {
+					let reason = direct_skip_reason(
+						scanout_ok,
+						self.cursor.overlay.is_some(),
+						frame.plain,
+						true,
+						scaled,
+						size_matches,
+					);
+					eprintln!("KMS direct skipped reason={reason}");
 				}
 			} else if stats && !composed {
 				let reason = direct_skip_reason(
 					scanout_ok,
 					self.cursor.overlay.is_some(),
 					frame.plain,
-					scanout_format(frame.dma.format()).is_some(),
+					direct_format.is_some(),
 					scaled,
 					size_matches,
 				);
@@ -634,5 +705,39 @@ fn test_prime_scanout_format_accepts_linear_bgra_orders() {
 			modifier: Modifier::Invalid,
 		}),
 		None
+	);
+}
+
+#[test]
+fn test_prime_scaled_plane_rect_rejects_invalid_src() {
+	let fb = framebuffer::Handle::from(std::num::NonZeroU32::MIN);
+	let transform = smithay::reexports::wayland_server::protocol::wl_output::Transform::Normal;
+	assert_eq!(
+		scaled_plane_rect(
+			fb,
+			[0.0, 0.0, 0.0, 100.0],
+			(100, 100),
+			(0, 0),
+			(100, 100),
+			(100, 100),
+			transform,
+			"KMS direct",
+			false,
+		),
+		None
+	);
+	assert!(
+		scaled_plane_rect(
+			fb,
+			[0.0, 0.0, 2614.0, 1610.0],
+			(2614, 1610),
+			(0, 0),
+			(2560, 1600),
+			(2560, 1600),
+			transform,
+			"KMS direct",
+			false,
+		)
+		.is_some()
 	);
 }
