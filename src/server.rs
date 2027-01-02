@@ -779,6 +779,7 @@ impl App {
 				surface: surface.clone(),
 				direct: None,
 				frame: None,
+				gamescope: false,
 			});
 			if let Some(top) = top {
 				top.with_pending_state(|s| s.states.unset(xdg_toplevel::State::Activated));
@@ -1574,6 +1575,11 @@ impl App {
 				self.windows
 					.map_x11(surface, &title, &app_id, self.fullscreen.contains(surface));
 			}
+			self.scenes[i].gamescope = self
+				.windows
+				.get(surface)
+				.is_some_and(|w| crate::gamescope::is_gamescope(&w.app_id));
+			self.scenes[i].scale.notify(surface);
 		}
 		self.configure_windows();
 		self.focus_window(Some(surface.clone()));

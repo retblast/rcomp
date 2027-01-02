@@ -219,10 +219,14 @@ impl DisplayHead {
 			card.destroy_framebuffer(fb)?;
 			return Ok(None);
 		};
-		if let Err(err) = commit.test_plane(self.output.crtc, rect)
-			&& !super::plane::is_busy(&err)
-		{
-			eprintln!("KMS direct scanout unavailable: {err}");
+		if let Err(err) = commit.test_plane(self.output.crtc, rect) {
+			if super::plane::is_busy(&err) {
+				if self.renderer.stats {
+					eprintln!("KMS direct scanout skipped reason=busy");
+				}
+			} else {
+				eprintln!("KMS direct scanout unavailable: {err}");
+			}
 			card.destroy_framebuffer(fb)?;
 			return Ok(None);
 		}
@@ -363,57 +367,68 @@ impl DisplayHead {
 				if stats {
 					eprintln!("KMS gamescope direct skipped reason={reason}");
 				}
-			} else if let Some(frame) = outcome.frame
-				&& let Some(direct_format) = scanout_format(frame.dma.format())
-			{
-				let output_size = (u32::from(w), u32::from(h));
-				let scaled_layer = outcome.scaled;
-				let is_scaled = matches!(outcome.decision, crate::gamescope::Decision::Scaled(_));
-				match self.submit_direct(card, commit, seq, &frame, direct_format, |fb| {
-					let layer = if is_scaled {
-						scaled_layer?
-					} else {
-						return Some(PlaneRect::full(fb, output_size));
-					};
-					let Some(rotation) = super::plane::drm_rotation(layer.transform) else {
-						if stats {
-							eprintln!("KMS gamescope direct skipped reason=unsupported_transform");
-						}
-						return None;
-					};
-					let Some(rect) = PlaneRect::clipped_scaled(
-						fb,
-						layer.src,
-						layer.buffer,
-						layer.origin,
-						layer.size,
-						output_size,
-						rotation,
-					) else {
-						if stats {
-							eprintln!("KMS gamescope direct skipped reason=scaled_clip");
-						}
-						return None;
-					};
-					if let Err(err) = commit.test_plane(self.output.crtc, rect) {
-						if stats {
-							eprintln!("KMS gamescope direct skipped reason=scaled_test {err}");
-						}
-						return None;
+			} else if let Some(frame) = outcome.frame {
+				let layout_ok = !frame.dma.y_inverted()
+					&& frame.dma.num_planes() == 1
+					&& frame.dma.offsets().next() == Some(0)
+					&& frame
+						.dma
+						.strides()
+						.next()
+						.is_some_and(|s| s >= frame.dma.width() * 4);
+				if !layout_ok {
+					if stats {
+						eprintln!("KMS gamescope direct skipped reason=layout");
 					}
-					Some(rect)
-				}) {
-					Ok(Some(next)) => {
-						self.direct.push_submitted(seq, Some(next));
-						if stats {
-							eprintln!("KMS gamescope direct upload_bytes=0");
+				} else if let Some(direct_format) = scanout_format(frame.dma.format()) {
+					let output_size = (u32::from(w), u32::from(h));
+					let scaled_layer = outcome.scaled;
+					let is_scaled =
+						matches!(outcome.decision, crate::gamescope::Decision::Scaled(_));
+					match self.submit_direct(card, commit, seq, &frame, direct_format, |fb| {
+						let layer = if is_scaled {
+							scaled_layer?
+						} else {
+							return Some(PlaneRect::full(fb, output_size));
+						};
+						let Some(rotation) = super::plane::drm_rotation(layer.transform) else {
+							if stats {
+								eprintln!(
+									"KMS gamescope direct skipped reason=unsupported_transform"
+								);
+							}
+							return None;
+						};
+						let Some(rect) = PlaneRect::clipped_scaled(
+							fb,
+							layer.src,
+							layer.buffer,
+							layer.origin,
+							layer.size,
+							output_size,
+							rotation,
+						) else {
+							if stats {
+								eprintln!("KMS gamescope direct skipped reason=scaled_clip");
+							}
+							return None;
+						};
+						Some(rect)
+					}) {
+						Ok(Some(next)) => {
+							self.direct.push_submitted(seq, Some(next));
+							if stats {
+								eprintln!("KMS gamescope direct upload_bytes=0");
+							}
+							return Ok(SubmitResult::Submitted);
 						}
-						return Ok(SubmitResult::Submitted);
+						Ok(None) => {}
+						Err(error) => {
+							eprintln!("KMS gamescope direct scanout unavailable: {error}");
+						}
 					}
-					Ok(None) => {}
-					Err(error) => {
-						eprintln!("KMS gamescope direct scanout unavailable: {error}");
-					}
+				} else if stats {
+					eprintln!("KMS gamescope direct skipped reason=format");
 				}
 			} else if stats {
 				eprintln!("KMS gamescope direct skipped reason=format");

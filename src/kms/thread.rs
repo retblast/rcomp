@@ -47,6 +47,7 @@ pub(super) enum RawColorOp {
 pub(super) enum KmsEvent {
 	Flipped {
 		crtc: crtc::Handle,
+		generation: u64,
 		seq: Option<u64>,
 		cursor_seq: Option<u64>,
 		frame: u32,
@@ -54,15 +55,18 @@ pub(super) enum KmsEvent {
 	},
 	CursorCommitted {
 		crtc: crtc::Handle,
+		generation: u64,
 		cursor_seq: u64,
 	},
 	PrimaryFailed {
 		crtc: crtc::Handle,
+		generation: u64,
 		seq: u64,
 		error: String,
 	},
 	CursorFailed {
 		crtc: crtc::Handle,
+		generation: u64,
 		cursor_seq: u64,
 		error: String,
 	},
@@ -76,7 +80,12 @@ enum Command {
 	},
 	RegisterOutput {
 		crtc: crtc::Handle,
+		generation: u64,
 		atomic: Box<AtomicOutput>,
+		ack: SyncSender<io::Result<()>>,
+	},
+	ResetOutput {
+		crtc: crtc::Handle,
 		ack: SyncSender<io::Result<()>>,
 	},
 	EnableOutput {
@@ -218,11 +227,15 @@ impl CrtcMailbox {
 		self.in_flight = false;
 		self.in_flight_seq = None;
 		self.in_flight_cursor_seq = None;
+		self.pending_primary.clear();
+		self.pending_cursor = None;
 		self.retry_pending = false;
 	}
 }
 
 struct OutputSlot {
+	generation: u64,
+	powered: bool,
 	atomic: AtomicOutput,
 	mailbox: CrtcMailbox,
 }
@@ -282,13 +295,19 @@ impl CommitHandle {
 	pub(super) fn register_output(
 		&self,
 		crtc: crtc::Handle,
+		generation: u64,
 		atomic: AtomicOutput,
 	) -> io::Result<()> {
 		self.send_sync(|ack| Command::RegisterOutput {
 			crtc,
+			generation,
 			atomic: Box::new(atomic),
 			ack,
 		})
+	}
+
+	pub(super) fn reset_output(&self, crtc: crtc::Handle) -> io::Result<()> {
+		self.send_sync(|ack| Command::ResetOutput { crtc, ack })
 	}
 
 	pub(super) fn enable_output(
@@ -429,7 +448,10 @@ fn run_kms_thread(
 	let mut running = true;
 
 	while running {
-		let needs_retry = active && outputs.values().any(|slot| slot.mailbox.retry_pending);
+		let needs_retry = active
+			&& outputs
+				.values()
+				.any(|slot| slot.powered && slot.mailbox.retry_pending);
 		let timeout = if needs_retry {
 			Some(&EBUSY_RETRY_TIMEOUT)
 		} else {
@@ -467,14 +489,27 @@ fn run_kms_thread(
 						active = new_active;
 						let _ = ack.send(Ok(()));
 					}
-					Command::RegisterOutput { crtc, atomic, ack } => {
+					Command::RegisterOutput {
+						crtc,
+						generation,
+						atomic,
+						ack,
+					} => {
 						outputs.insert(
 							crtc,
 							OutputSlot {
+								generation,
+								powered: false,
 								atomic: *atomic,
 								mailbox: CrtcMailbox::default(),
 							},
 						);
+						let _ = ack.send(Ok(()));
+					}
+					Command::ResetOutput { crtc, ack } => {
+						if let Some(slot) = outputs.get_mut(&crtc) {
+							slot.mailbox.clear_in_flight();
+						}
 						let _ = ack.send(Ok(()));
 					}
 					Command::EnableOutput {
@@ -484,7 +519,11 @@ fn run_kms_thread(
 						ack,
 					} => {
 						let res = if let Some(slot) = outputs.get_mut(&crtc) {
-							slot.atomic.enable(&card, &mode, &rect)
+							let res = slot.atomic.enable(&card, &mode, &rect);
+							if res.is_ok() {
+								slot.powered = true;
+							}
+							res
 						} else {
 							Err(io::Error::new(
 								io::ErrorKind::NotFound,
@@ -495,6 +534,7 @@ fn run_kms_thread(
 					}
 					Command::DisableOutput { crtc, ack } => {
 						let res = if let Some(mut slot) = outputs.remove(&crtc) {
+							slot.powered = false;
 							slot.mailbox.clear_in_flight();
 							slot.atomic.disable(&card)
 						} else {
@@ -507,8 +547,15 @@ fn run_kms_thread(
 						active: power_on,
 						ack,
 					} => {
-						let res = if let Some(slot) = outputs.get(&crtc) {
-							slot.atomic.set_active(&card, power_on)
+						let res = if let Some(slot) = outputs.get_mut(&crtc) {
+							let res = slot.atomic.set_active(&card, power_on);
+							if res.is_ok() {
+								slot.powered = power_on;
+								if !power_on {
+									slot.mailbox.clear_in_flight();
+								}
+							}
+							res
 						} else {
 							Err(io::Error::new(
 								io::ErrorKind::NotFound,
@@ -581,6 +628,7 @@ fn run_kms_thread(
 									&evt_wake_wr,
 									KmsEvent::Flipped {
 										crtc,
+										generation: slot.generation,
 										seq,
 										cursor_seq,
 										frame: flip.frame,
@@ -645,9 +693,13 @@ fn flush_slot(
 	evt_tx: &Sender<KmsEvent>,
 	evt_wake_wr: &OwnedFd,
 ) {
+	if !slot.powered {
+		return;
+	}
 	let Some(action) = slot.mailbox.next_action() else {
 		return;
 	};
+	let generation = slot.generation;
 	match action {
 		FlushAction::Primary { commit, cursor } => {
 			let cursor_seq = cursor.map(|(seq, _)| seq);
@@ -669,6 +721,7 @@ fn flush_slot(
 						evt_wake_wr,
 						KmsEvent::PrimaryFailed {
 							crtc,
+							generation,
 							seq: commit.seq,
 							error: err.to_string(),
 						},
@@ -686,7 +739,11 @@ fn flush_slot(
 					emit_event(
 						evt_tx,
 						evt_wake_wr,
-						KmsEvent::CursorCommitted { crtc, cursor_seq },
+						KmsEvent::CursorCommitted {
+							crtc,
+							generation,
+							cursor_seq,
+						},
 					);
 				}
 				Err(err) if is_busy(&err) => {
@@ -699,6 +756,7 @@ fn flush_slot(
 						evt_wake_wr,
 						KmsEvent::CursorFailed {
 							crtc,
+							generation,
 							cursor_seq,
 							error: err.to_string(),
 						},
@@ -856,5 +914,33 @@ mod tests {
 				cursor: None,
 			})
 		);
+	}
+
+	#[test]
+	fn test_kms_thread_mailbox_clear_in_flight_drops_pending_commits() {
+		let mut mailbox = CrtcMailbox::default();
+		let first = PrimaryCommit {
+			seq: 1,
+			rect: sample_rect(),
+		};
+		let second = PrimaryCommit {
+			seq: 2,
+			rect: sample_rect(),
+		};
+		mailbox.submit_primary(first);
+		mailbox.mark_primary_submitted(1, None);
+		mailbox.submit_primary(second);
+		mailbox.submit_cursor(9, sample_cursor((2, 3)));
+		mailbox.on_ebusy();
+
+		mailbox.clear_in_flight();
+
+		assert!(!mailbox.in_flight);
+		assert_eq!(mailbox.in_flight_seq, None);
+		assert_eq!(mailbox.in_flight_cursor_seq, None);
+		assert!(mailbox.pending_primary.is_empty());
+		assert_eq!(mailbox.pending_cursor, None);
+		assert!(!mailbox.retry_pending);
+		assert_eq!(mailbox.next_action(), None);
 	}
 }

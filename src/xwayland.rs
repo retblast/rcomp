@@ -156,6 +156,7 @@ impl XWaylandState {
 		self.windows.clear();
 		self.pending.clear();
 		self.override_redirect.clear();
+		self.selection = SelectionState::default();
 	}
 
 	// Tracking helpers used by the XWM and shell handlers.
@@ -287,13 +288,12 @@ impl Runtime {
 					}
 					Err(error) => {
 						eprintln!("XWayland window manager failed: {error}");
-						app.xwayland.clear_runtime();
+						app.teardown_xwayland();
 					}
 				},
 				XWaylandEvent::Error => {
 					eprintln!("XWayland exited during startup");
-					app.xwayland.clear_runtime();
-					app.shortcuts.set_x11_display(None);
+					app.teardown_xwayland();
 				}
 			});
 		insert?;
@@ -395,6 +395,25 @@ impl App {
 			}
 		}
 	}
+
+	pub fn teardown_xwayland(&mut self) {
+		use smithay::wayland::selection::{
+			SelectionTarget, data_device::clear_data_device_selection,
+			primary_selection::clear_primary_selection,
+		};
+		if self.xwayland.selection.owns(SelectionTarget::Clipboard) {
+			clear_data_device_selection::<App>(&self.dh, &self.seat);
+		}
+		if self.xwayland.selection.owns(SelectionTarget::Primary) {
+			clear_primary_selection::<App>(&self.dh, &self.seat);
+		}
+		self.xwayland.clear_runtime();
+		for scene in &mut self.scenes {
+			scene.x11_overlays.clear();
+			scene.invalidate();
+		}
+		self.shortcuts.set_x11_display(None);
+	}
 }
 
 impl XWaylandShellHandler for App {
@@ -408,12 +427,20 @@ impl XWaylandShellHandler for App {
 		wl_surface: WlSurface,
 		surface: X11Surface,
 	) {
-		// Record the association in pending if not yet tracked.
-		if self.xwayland.find_by_x11_id(surface.window_id()).is_none() {
-			self.xwayland.track_pending(surface.clone());
+		if surface.is_override_redirect() {
+			if surface.is_mapped() {
+				self.xwayland.track_override_redirect(surface);
+				self.sync_override_redirect_to_scenes();
+			} else if self.xwayland.find_by_x11_id(surface.window_id()).is_none() {
+				self.xwayland.track_pending(surface);
+			}
+			return;
 		}
-		if !surface.is_override_redirect() && surface.is_mapped() {
+		if surface.is_mapped() {
+			self.xwayland.track_window(surface);
 			self.map_x11_surface(&wl_surface);
+		} else if self.xwayland.find_by_x11_id(surface.window_id()).is_none() {
+			self.xwayland.track_pending(surface);
 		}
 	}
 }

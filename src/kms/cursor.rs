@@ -138,9 +138,10 @@ impl Cursor {
 		Ok(())
 	}
 	pub fn mark_committed(&mut self, cursor_seq: u64) -> bool {
-		if self.pending_seq == Some(cursor_seq) {
-			self.pending_seq = None;
+		if self.pending_seq != Some(cursor_seq) {
+			return false;
 		}
+		self.pending_seq = None;
 		if let Some(committed_idx) = self
 			.slots
 			.iter()
@@ -158,16 +159,16 @@ impl Cursor {
 		!self.failed && !self.forced
 	}
 	pub fn mark_failed(&mut self, _card: &Card, output_name: &str, cursor_seq: u64, error: &str) {
-		if self
-			.pending_seq
-			.is_some_and(|pending| pending != cursor_seq)
-		{
+		if self.pending_seq != Some(cursor_seq) {
 			return;
 		}
 		eprintln!("{output_name} hardware cursor unavailable: {error}");
 		self.failed = true;
 		self.pending_seq = None;
 		self.initialized = false;
+		if self.position.is_some() {
+			self.dirty = true;
+		}
 	}
 	pub fn stage(
 		&mut self,
@@ -192,7 +193,6 @@ impl Cursor {
 			))
 		});
 		if self.initialized
-			&& self.pending_seq.is_none()
 			&& self.position == pos
 			&& (pos.is_none() || self.image.as_ref() == image)
 		{

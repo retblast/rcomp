@@ -235,6 +235,7 @@ fn content_layer(
 		return None;
 	};
 	let blit = scene.surface_blit(&sub.surface, w, h)?;
+	let transform = surface_transform(&sub.surface);
 	Some((
 		ContentLayer {
 			origin: (px(sub.location.0), px(sub.location.1)),
@@ -244,7 +245,7 @@ fn content_layer(
 			buffer: (w, h),
 			full_source: blit.src == [0., 0., w as f32, h as f32],
 			plain: surface_plain(&sub.surface),
-			transform: surface_transform(&sub.surface),
+			transform,
 		},
 		[
 			f64::from(blit.src[0]),
@@ -252,7 +253,7 @@ fn content_layer(
 			f64::from(blit.src[2]),
 			f64::from(blit.src[3]),
 		],
-		surface_transform(&sub.surface),
+		transform,
 	))
 }
 

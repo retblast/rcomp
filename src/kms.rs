@@ -197,6 +197,7 @@ fn flip_stalled(started: Instant, now: Instant) -> bool {
 }
 
 struct DisplayHead {
+	generation: u64,
 	sequence: presentation::Sequence,
 	refresh: smithay::wayland::presentation::Refresh,
 	capture: capture::Revisions,
@@ -217,18 +218,23 @@ struct DisplayHead {
 }
 
 impl DisplayHead {
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "DisplayHead::enable wires per-output resources, commit thread handle, and generation"
+	)]
 	fn enable(
 		card: &Card,
 		commit: &thread::CommitHandle,
 		resources: &drm::control::ResourceHandles,
 		claimed: &mut std::collections::HashSet<drm_plane::Handle>,
+		generation: u64,
 		output: Output,
 		app: &mut crate::outputs::Scene,
 		locked: bool,
 	) -> Result<Self> {
 		let atomic = card.atomic_output(resources, output.crtc, output.connector, claimed)?;
 		let has_hw_cursor = atomic.has_cursor_plane();
-		commit.register_output(output.crtc, atomic)?;
+		commit.register_output(output.crtc, generation, atomic)?;
 		let (w, h) = output.mode.size();
 		let size = (u32::from(w), u32::from(h));
 		app.scale = output.scale;
@@ -306,6 +312,7 @@ impl DisplayHead {
 			true,
 		)?;
 		let mut head = Self {
+			generation,
 			sequence: Default::default(),
 			refresh: presentation::refresh(output.mode),
 			capture: Default::default(),
@@ -359,6 +366,7 @@ impl DisplayHead {
 fn enable(
 	card: &Card,
 	commit: &thread::CommitHandle,
+	next_generation: &mut u64,
 	outputs: Vec<Output>,
 	app: &mut server::App,
 ) -> Result<Vec<DisplayHead>> {
@@ -385,11 +393,17 @@ fn enable(
 		.into_iter()
 		.zip(&mut app.scenes)
 		.map(|(output, scene)| {
+			let generation = *next_generation;
+			*next_generation = next_generation.wrapping_add(1);
+			if *next_generation == 0 {
+				*next_generation = 1;
+			}
 			DisplayHead::enable(
 				card,
 				commit,
 				&resources,
 				&mut claimed,
+				generation,
 				output,
 				scene,
 				locked,
@@ -470,7 +484,14 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 	app.image_capture.set_dmabuf_device(dmabuf_device);
 	app.dmabuf
 		.create_global_with_default_feedback::<server::App>(&app.dh, &feedback);
-	let mut heads = enable(&card, &commit, card.outputs()?, &mut app)?;
+	let mut next_generation: u64 = 1;
+	let mut heads = enable(
+		&card,
+		&commit,
+		&mut next_generation,
+		card.outputs()?,
+		&mut app,
+	)?;
 	let mut size = app.output_size();
 	println!(
 		"WAYLAND_DISPLAY={}",
@@ -488,8 +509,8 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 	let mut animation = crate::pointer_image::Animation::default();
 	loop {
 		let x11_ready = app.shortcuts.x11_display().is_some();
-		let x11_failed =
-			!app.xwayland.wm_ready() && start.elapsed() > std::time::Duration::from_secs(2);
+		let x11_failed = xwayland.is_none()
+			|| (!app.xwayland.wm_ready() && start.elapsed() > Duration::from_secs(2));
 		if start_shell && active && !heads.is_empty() && (x11_ready || x11_failed) {
 			app.start_rshell();
 			start_shell = false;
@@ -532,11 +553,17 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 		} else {
 			None
 		};
+		let x11_wait = if start_shell && !x11_ready && !x11_failed {
+			Some(Duration::from_secs(2).saturating_sub(start.elapsed()))
+		} else {
+			None
+		};
 		let idle_wait = app
 			.idle
 			.timeout(now)
 			.into_iter()
 			.chain(power_wait)
+			.chain(x11_wait)
 			.min()
 			.map(|wait| rustix::event::Timespec {
 				tv_sec: wait.as_secs() as i64,
@@ -584,7 +611,6 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					SessionEvent::ActivateSession if !active => {
 						input.resume().map_err(|_| "input resume failed")?;
 						crate::devices::dispatch(&mut input, &mut app, size, &mut session)?;
-						commit.set_active(true)?;
 						resumed = true;
 						active = true;
 						for scene in &mut app.scenes {
@@ -612,7 +638,10 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 			if replace || resumed {
 				for (index, head) in heads.iter_mut().enumerate() {
 					if !replace {
-						head.restore(&commit)?;
+						commit.reset_output(head.output.crtc)?;
+						if app.scenes[index].enabled {
+							head.restore(&commit)?;
+						}
 						head.asleep = !app.scenes[index].enabled;
 						head.power_failed = false;
 						head.cursor.invalidate();
@@ -632,10 +661,13 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					for head in heads.drain(..) {
 						head.disable(&card, &commit)?;
 					}
-					heads = enable(&card, &commit, next, &mut app)?;
+					heads = enable(&card, &commit, &mut next_generation, next, &mut app)?;
 					size = app.output_size();
 					feed.mark_dirty();
 				}
+			}
+			if resumed {
+				commit.set_active(true)?;
 			}
 		}
 		if ready[0].intersects(PollFlags::ERR | PollFlags::HUP) {
@@ -647,6 +679,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					thread::KmsEvent::DeviceLost(msg) => return Err(msg.into()),
 					thread::KmsEvent::Flipped {
 						crtc,
+						generation,
 						seq,
 						cursor_seq,
 						frame,
@@ -655,7 +688,7 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 						if let Some((index, head)) = heads
 							.iter_mut()
 							.enumerate()
-							.find(|(_, h)| h.output.crtc == crtc)
+							.find(|(_, h)| h.output.crtc == crtc && h.generation == generation)
 						{
 							head.direct.on_flip_complete(&card, seq)?;
 							if let Some(cs) = cursor_seq
@@ -674,7 +707,6 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 										}
 										head.queued.take()
 									}
-									(Some(_), _, None) => head.pending.take(),
 									_ => None,
 								};
 							if let Some(flip_data) = matched_flip {
@@ -708,8 +740,14 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 							}
 						}
 					}
-					thread::KmsEvent::CursorCommitted { crtc, cursor_seq } => {
-						if let Some(head) = heads.iter_mut().find(|h| h.output.crtc == crtc)
+					thread::KmsEvent::CursorCommitted {
+						crtc,
+						generation,
+						cursor_seq,
+					} => {
+						if let Some(head) = heads
+							.iter_mut()
+							.find(|h| h.output.crtc == crtc && h.generation == generation)
 							&& head.cursor.mark_committed(cursor_seq)
 						{
 							head.capture.pointer_moved();
@@ -717,24 +755,30 @@ pub fn run(path: &Path, devices: &[std::ffi::OsString], mut start_shell: bool) -
 					}
 					thread::KmsEvent::CursorFailed {
 						crtc,
+						generation,
 						cursor_seq,
 						error,
 					} => {
 						if let Some((index, head)) = heads
 							.iter_mut()
 							.enumerate()
-							.find(|(_, h)| h.output.crtc == crtc)
+							.find(|(_, h)| h.output.crtc == crtc && h.generation == generation)
 						{
 							head.cursor
 								.mark_failed(&card, &head.output.name, cursor_seq, &error);
 							app.scenes[index].invalidate();
 						}
 					}
-					thread::KmsEvent::PrimaryFailed { crtc, seq, error } => {
+					thread::KmsEvent::PrimaryFailed {
+						crtc,
+						generation,
+						seq,
+						error,
+					} => {
 						if let Some((index, head)) = heads
 							.iter_mut()
 							.enumerate()
-							.find(|(_, h)| h.output.crtc == crtc)
+							.find(|(_, h)| h.output.crtc == crtc && h.generation == generation)
 						{
 							eprintln!("KMS primary flip failed on {}: {error}", head.output.name);
 							head.direct.on_primary_failed(&card, seq)?;

@@ -333,6 +333,7 @@ pub struct Parked {
 	pub surface: WlSurface,
 	pub direct: Option<std::rc::Rc<crate::direct::Frame>>,
 	pub frame: Option<(u32, u32, Vec<u8>)>,
+	pub gamescope: bool,
 }
 impl Scene {
 	pub fn park(&mut self, workspace: crate::workspace::Id) -> Option<Parked> {
@@ -343,6 +344,7 @@ impl Scene {
 			surface,
 			direct: self.direct.take(),
 			frame: self.frame.take(),
+			gamescope: std::mem::take(&mut self.gamescope),
 		})
 	}
 }
@@ -408,6 +410,7 @@ impl Scene {
 		self.mapped = Some(window.surface);
 		self.frame = window.frame;
 		self.direct = window.direct;
+		self.gamescope = window.gamescope;
 		self.invalidate();
 	}
 }

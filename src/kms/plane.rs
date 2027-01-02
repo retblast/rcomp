@@ -169,20 +169,22 @@ impl PlaneRect {
 			src[2] * width_frac,
 			src[3] * height_frac,
 		];
-		let src_w = f64_to_fixed(clipped_src[2]);
-		let src_h = f64_to_fixed(clipped_src[3]);
+		let src_x = f64_to_fixed(clipped_src[0]).min(to_fixed(buffer.0));
+		let src_y = f64_to_fixed(clipped_src[1]).min(to_fixed(buffer.1));
+		let src_w = f64_to_fixed(clipped_src[2]).min(to_fixed(buffer.0) - src_x);
+		let src_h = f64_to_fixed(clipped_src[3]).min(to_fixed(buffer.1) - src_y);
 		if src_w == 0 || src_h == 0 {
 			return None;
 		}
 		Some(Self {
 			fb,
-			src: (
-				f64_to_fixed(clipped_src[0]),
-				f64_to_fixed(clipped_src[1]),
-				src_w,
-				src_h,
+			src: (src_x, src_y, src_w, src_h),
+			crtc: (
+				i32::try_from(x0).ok()?,
+				i32::try_from(y0).ok()?,
+				visible_w,
+				visible_h,
 			),
-			crtc: (x0 as i32, y0 as i32, visible_w, visible_h),
 			rotation,
 		})
 	}
@@ -775,5 +777,23 @@ mod tests {
 	fn test_plane_is_busy_detects_ebusy() {
 		assert!(is_busy(&io::Error::from_raw_os_error(16)));
 		assert!(!is_busy(&io::Error::from_raw_os_error(22)));
+	}
+
+	#[test]
+	fn test_plane_clipped_scaled_clamps_epsilon_overshoot() {
+		let fb = framebuffer::Handle::from(NonZeroU32::MIN);
+		let rect = PlaneRect::clipped_scaled(
+			fb,
+			[0.0, 0.0, 1200.005, 800.0],
+			(1200, 800),
+			(0, 0),
+			(2560, 1600),
+			(2560, 1600),
+			ROTATE_0,
+		);
+		assert_eq!(
+			rect.map(|r| r.src),
+			Some((0, 0, to_fixed(1200), to_fixed(800)))
+		);
 	}
 }

@@ -27,7 +27,6 @@ pub(crate) struct SelectionState {
 }
 
 impl SelectionState {
-	#[cfg(test)]
 	fn slot(&self, ty: SelectionTarget) -> bool {
 		match ty {
 			SelectionTarget::Clipboard => self.clipboard,
@@ -42,8 +41,7 @@ impl SelectionState {
 		}
 	}
 
-	#[cfg(test)]
-	fn owns(&self, ty: SelectionTarget) -> bool {
+	pub(super) fn owns(&self, ty: SelectionTarget) -> bool {
 		self.slot(ty)
 	}
 
@@ -194,6 +192,7 @@ impl smithay::xwayland::XwmHandler for App {
 			self.remove_x11_overlay(&surface);
 			self.unmap_window_surface(&surface);
 		}
+		self.sync_override_redirect_to_scenes();
 		self.invalidate_scenes();
 	}
 
@@ -204,6 +203,7 @@ impl smithay::xwayland::XwmHandler for App {
 			self.remove_x11_overlay(&surface);
 			self.unmap_window_surface(&surface);
 		}
+		self.sync_override_redirect_to_scenes();
 		self.invalidate_scenes();
 	}
 
@@ -351,9 +351,7 @@ impl smithay::xwayland::XwmHandler for App {
 	}
 
 	fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
-		if !self.xwayland.selection.claim(selection) {
-			return;
-		}
+		self.xwayland.selection.claim(selection);
 		match selection {
 			SelectionTarget::Clipboard => {
 				set_data_device_selection::<App>(&self.dh, &self.seat, mime_types, ());
@@ -365,6 +363,9 @@ impl smithay::xwayland::XwmHandler for App {
 	}
 
 	fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
+		if !self.xwayland.selection.owns(selection) {
+			return;
+		}
 		self.xwayland.selection.release(selection);
 		match selection {
 			SelectionTarget::Clipboard => {
@@ -377,8 +378,7 @@ impl smithay::xwayland::XwmHandler for App {
 	}
 
 	fn disconnected(&mut self, _xwm: XwmId) {
-		self.xwayland.clear_runtime();
-		self.shortcuts.set_x11_display(None);
+		self.teardown_xwayland();
 	}
 }
 
